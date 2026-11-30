@@ -18,6 +18,13 @@ const ATTACHMENT_HINT_LINE_PATTERNS: [&str; 2] = [
   "The user attached a file named \"",
 ];
 
+/// 运行期注入的图片通知段（与用户 prompt 以 `\n\n` 拼在同一条 user text），
+/// 标题派生时从首个通知行起整段剥除，避免「这是什么 （系统提示：…）」泄进列表。
+const IMAGE_NOTICE_LINE_PREFIXES: [&str; 2] = [
+  "（系统提示：用户本次还发送了",
+  "（系统提示：当前端点不支持图像输入",
+];
+
 /// 标题派生用：在 `strip_runtime_context` 之上再剥附件注入段。
 ///
 /// 这些段与用户输入拼在同一条 user text 里（桌面发送组装），可能是「仅说明
@@ -57,6 +64,14 @@ pub fn strip_runtime_context_for_title(text: &str) -> String {
       )
     {
       continue;
+    }
+    // 图片通知是运行期注入，不是用户输入：从首个通知行起整段丢弃
+    // （通知由 send_prompt 拼在 prompt 之后的最后一个 \n\n 段）。
+    if IMAGE_NOTICE_LINE_PREFIXES
+      .iter()
+      .any(|prefix| trimmed.starts_with(prefix))
+    {
+      break;
     }
     kept.push(line);
   }

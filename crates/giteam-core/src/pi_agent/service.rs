@@ -2177,9 +2177,27 @@ impl PiAgentService {
             let record = records.get(session_id)?;
             (record.provider.clone(), record.model.clone())
         };
-        self.find_model(&provider, &model)
+        match self
+            .find_model(&provider, &model)
             .ok()?
             .map(|info| info.image_input)
+        {
+            // 保险层：models.json 行缺 `input` 且 catalog 判 false 时（0.3.4 之前
+            // 旧版只写 {id,name}），再查 pi 路由缺省——kimi-for-coding 的
+            // provider_metadata 路由 input=[text, image]，避免误判纯文本后丢图+注入提示。
+            Some(true) => Some(true),
+            other => {
+                let routing_supports_image = pi::provider_metadata::provider_routing_defaults(
+                    provider.trim(),
+                )
+                .is_some_and(|routing| routing.input.contains(&pi::sdk::InputType::Image));
+                if routing_supports_image {
+                    Some(true)
+                } else {
+                    other
+                }
+            }
+        }
     }
 
     /// 保存 provider 的 api key 到统一 vault（0600，原子写）。
@@ -4218,6 +4236,42 @@ mod title_tests {
             derive_agent_session_title(&agent_messages).as_deref(),
             Some("spec.pdf")
         );
+    }
+
+    /// 回归（2026-11-30）：图片降级通知与用户 prompt 拼在同一条 user text，
+    /// 标题派生必须剥掉「（系统提示：…图片…）」段，只保留真实输入；
+    /// 否则侧栏泄露「这是什么 （系统提示：用户本次还发送了 1 张图片…」。
+    #[test]
+    fn title_strips_image_fallback_notices() {
+        let notice = "（系统提示：用户本次还发送了 1 张图片，但当前模型不支持图像输入，你无法看到这些图片的内容。请在回复中如实告知用户你看不到图片，并建议切换到支持视觉的模型后重试；不要假装看到了图片，也不要忽略这条提示去自行猜测图片内容或做其它事情。）";
+        let raw = format!("这是什么\n\n{notice}");
+        let messages = vec![pi::sdk::Message::User(pi::sdk::UserMessage {
+            content: pi::sdk::UserContent::Text(raw.clone()),
+            timestamp: 1,
+        })];
+        assert_eq!(derive_session_title(&messages).as_deref(), Some("这是什么"));
+
+        let agent_messages = vec![AgentMessage {
+            id: "u1".to_string(),
+            role: AgentRole::User,
+            created_at_ms: 1,
+            parts: vec![AgentPart::Text { text: raw }],
+            usage: None,
+            session_usage: None,
+            context_breakdown: None,
+        }];
+        assert_eq!(
+            derive_agent_session_title(&agent_messages).as_deref(),
+            Some("这是什么")
+        );
+
+        // 纯通知消息（无正文）：没有可作标题的用户输入 → None（UI 兜底）。
+        let notice_only = "（系统提示：当前端点不支持图像输入，本次附图已被移除；请基于上述文字内容正常回复，并简要告知用户图片未能处理，建议切换到支持视觉的模型。）";
+        let notice_messages = vec![pi::sdk::Message::User(pi::sdk::UserMessage {
+            content: pi::sdk::UserContent::Text(notice_only.to_string()),
+            timestamp: 1,
+        })];
+        assert_eq!(derive_session_title(&notice_messages), None);
     }
 }
 

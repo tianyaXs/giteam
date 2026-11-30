@@ -306,19 +306,20 @@ impl ProviderCatalog {
             .unwrap_or_else(|| model_id.to_string());
         // 模态声明随条目落库：新用户/新模型不再依赖 pi 的 [text] 缺省，避免
         // 第三方端点图片在内核层被占位符替换（与 connect_openai_compatible 同规则）。
-        let input_types = declared_input_types(
-            models
-                .iter()
-                .find(|model| model.get("id").and_then(serde_json::Value::as_str) == Some(model_id))
-                .and_then(|model| model.get("input"))
-                .and_then(|value| value.as_array())
-                .map(|rows| -> &[pi::sdk::InputType] {
-                    // 借用不了临时 Vec；空数组即「条目未声明」，走乐观判定。
-                    &[]
-                }),
-            provider,
-            &input.base_url,
-        );
+        // 旧版条目可能整行缺 input（只写过 id/name），这里必须与「显式声明」区分：
+        // 缺 input 走乐观/路由回填，已声明则原样保留（显式 [text] 不被收窄成 image）。
+        let existing_declared_input = models
+            .iter()
+            .find(|model| model.get("id").and_then(serde_json::Value::as_str) == Some(model_id))
+            .and_then(|model| model.get("input"))
+            .and_then(|value| value.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.as_str().and_then(pi::sdk::InputType::parse))
+                    .collect::<Vec<pi::sdk::InputType>>()
+            });
+        let input_types =
+            declared_input_types(existing_declared_input.as_deref(), provider, &input.base_url);
         let new_model = serde_json::json!({
             "id": model_id,
             "name": model_name,
@@ -334,6 +335,8 @@ impl ProviderCatalog {
                     serde_json::Value::String(model_id.to_string()),
                 );
                 obj.insert("name".to_string(), serde_json::Value::String(model_name));
+                // 旧版行缺 input 时一并回填，否则 pi 内核永远按 [text] 缺省丢图。
+                obj.insert("input".to_string(), serde_json::json!(input_types));
             } else {
                 *existing = new_model;
             }
@@ -1097,6 +1100,25 @@ impl ProviderCatalog {
             return Ok(());
         }
         let registry = self.registry()?;
+        // seed 行同样落库 input 声明：registry 条目带 pi 清单的模态；缺省时按
+        // declared_input_types 回填（kimi-for-coding 的路由缺省是 [text, image]），
+        // 避免新用户 models.json 整表缺 input 后内核按 [text] 缺省丢图。
+        // 注意 catalog_provider 可能是 alias（models.json 里存 kimi-coding，
+        // canonical 是 kimi-for-coding），provider_metadata 按别名也能解析路由缺省。
+        let provider_input_types = declared_input_types(None, catalog_provider, base_url);
+        let to_input_value = |entry: Option<&pi::sdk::ModelEntry>| {
+            let types = entry
+                .map(|entry| entry.model.input.as_slice())
+                .unwrap_or(&[]);
+            if types.is_empty() {
+                serde_json::json!(provider_input_types)
+            } else {
+                serde_json::json!(types
+                    .iter()
+                    .map(|input| input.as_str())
+                    .collect::<Vec<&'static str>>())
+            }
+        };
         let catalog_models: Vec<(String, String)> = registry
             .models()
             .iter()
@@ -1109,12 +1131,21 @@ impl ProviderCatalog {
         let models = if catalog_models.is_empty() {
             vec![serde_json::json!({
                 "id": template_entry.model.id,
-                "name": template_entry.model.name
+                "name": template_entry.model.name,
+                "input": to_input_value(Some(template_entry)),
             })]
         } else {
             catalog_models
                 .into_iter()
-                .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+                .map(|(id, name)| {
+                    let registry_entry =
+                        registry.models().iter().find(|entry| entry.model.id == id);
+                    serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "input": to_input_value(registry_entry),
+                    })
+                })
                 .collect::<Vec<_>>()
         };
         let mut entry = serde_json::json!({
@@ -1246,9 +1277,15 @@ impl ProviderCatalog {
             // 域名判断，覆盖这类「id 像内置、实连第三方」的 provider。官方纯文本（deepseek
             // api.deepseek.com 等）base_url 在官方白名单→不乐观，按 pi 清单 [Text] 判。
             // 误乐观（端点真不支持图）由 service.rs image 降级兜底（provider 拒收→去图纯文本重试，不报错）。
+            // 第四轨：provider 路由缺省声明 Image（kimi-for-coding 的
+            // provider_metadata 路由 input=[text, image]）。0.3.4 及之前 seed/save
+            // 只写 {id,name}，旧用户 models.json 行缺 input 后内核回退路由缺省
+            // [text,image]，而 giteam 三轨全 miss（canonical id、官方域名、非
+            // is_removable）误判纯文本 → 注入"看不到图"提示。
             image_input: model.input.contains(&pi::sdk::InputType::Image)
                 || is_removable_custom_provider_id(&model.provider)
-                || is_third_party_endpoint(&model.base_url),
+                || is_third_party_endpoint(&model.base_url)
+                || declared_input_types(None, &model.provider, &model.base_url).contains(&"image"),
             context_window: model.context_window,
             max_tokens: model.max_tokens,
             cost: Some(AgentModelCost {
@@ -1407,6 +1444,12 @@ pub(crate) fn declared_input_types(
         None => {
             is_removable_custom_provider_id(provider)
                 || is_third_party_endpoint(base_url)
+                // 路由缺省轨：kimi-for-coding 这类「内置 provider 但 pi 清单不标
+                // Image、官方域名白名单 miss」的条目，provider_metadata 的路由
+                // input=[text, image] 即内核实际回退值，giteam 必须与之一致。
+                // 别名（kimi-coding）经 provider_metadata 同样命中。
+                || pi::provider_metadata::provider_routing_defaults(provider)
+                    .is_some_and(|routing| routing.input.contains(&pi::sdk::InputType::Image))
         }
     };
     if supports_images {
@@ -1607,6 +1650,16 @@ mod tests {
             declared_input_types(None, "deepseek", "https://api.deepseek.com"),
             vec!["text"]
         );
+        // 回归（2026-11-30）：kimi-for-coding 旧版条目缺 input。条目缺声明时
+        // 必须回查 pi 路由缺省——其路由 input=[text, image]，别名同样命中。
+        assert_eq!(
+            declared_input_types(None, "kimi-for-coding", "https://api.kimi.com/coding/v1/messages"),
+            vec!["text", "image"]
+        );
+        assert_eq!(
+            declared_input_types(None, "kimi-coding", "https://api.kimi.com/coding"),
+            vec!["text", "image"]
+        );
     }
 
     /// 端到端回归：新用户连接 OpenAI 兼容端点（/v1/models 发现）后，
@@ -1736,6 +1789,65 @@ mod tests {
                 "custom endpoint entry must declare input modalities"
             );
         }
+    }
+
+    /// 端到端回归（2026-11-30）：0.3.4 之前 seed/save_custom_provider 只写
+    /// {id,name}，旧用户的 models.json 里 kimi-coding 条目整行缺 input。
+    /// find_model 必须按 pi 路由缺省判支持图片（与内核 provider_metadata 一致），
+    /// save_custom_provider 更新该行时必须回填 input=[text, image]。
+    #[test]
+    fn legacy_kimi_entry_without_input_is_optimistic_and_backfilled_on_save() {
+        let (catalog, models_path) = temp_catalog("kimi-legacy");
+        std::fs::write(
+            &models_path,
+            serde_json::json!({
+                "providers": {
+                    "kimi-coding": {
+                        "name": "Kimi for Coding",
+                        "baseUrl": "https://api.kimi.com/coding/v1/messages",
+                        "api": "anthropic-messages",
+                        "models": [
+                            {"id": "kimi-for-coding", "name": "Kimi for Coding"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write legacy models.json");
+
+        let found = catalog
+            .find_model("kimi-coding", "kimi-for-coding")
+            .expect("find kimi")
+            .expect("kimi model should exist");
+        assert!(
+            found.image_input,
+            "legacy kimi entry must resolve image support from pi routing defaults"
+        );
+
+        catalog
+            .save_custom_provider(&CustomProviderInput {
+                provider: "kimi-coding".to_string(),
+                name: "Kimi for Coding".to_string(),
+                base_url: "https://api.kimi.com/coding/v1/messages".to_string(),
+                api: Some("anthropic-messages".to_string()),
+                model_id: "kimi-for-coding".to_string(),
+                model_name: Some("Kimi for Coding".to_string()),
+                headers: None,
+                api_key: None,
+            })
+            .expect("save kimi provider");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).expect("read"))
+                .expect("parse models.json");
+        let model = &value["providers"]["kimi-coding"]["models"][0];
+        assert_eq!(
+            model["input"],
+            serde_json::json!(["text", "image"]),
+            "legacy row missing input must be backfilled on save, got {model}"
+        );
+        let _ = std::fs::remove_file(models_path);
     }
 
     #[test]
