@@ -343,6 +343,14 @@ pub enum PiAgentError {
     Interaction(String),
 }
 
+/// 把 giteam 侧的图片能力判定同步进 pi 内核。pi 的 `model_accepts_images` 初始值
+/// 来自 models.json 目录条目的 `input` 字段，自定义/未收录模型缺省为 `false`，会把
+/// 出站 image block 替换成“不支持图片”占位符。giteam 对第三方端点采用乐观判定，
+/// 两者不一致时以 giteam 为准（端点真不支持时仍由图片降级重试兜底）。
+pub(crate) fn sync_model_image_support(agent: &mut pi::sdk::Agent, supports_images: bool) {
+    agent.set_model_accepts_images(supports_images);
+}
+
 struct ManagedSession {
     repo_path: PathBuf,
     handle: AsyncMutex<AgentSessionHandle>,
@@ -1606,6 +1614,16 @@ impl PiAgentService {
             ensure_tool_call_id_sanitizer(
                 &mut handle.session_mut().agent,
                 &session_for_run.sanitized_provider,
+            );
+            // 根修：pi 内核的 model_accepts_images 来自 models.json 目录条目的
+            // input 字段（自定义 provider 缺省 input=[Text]），而 giteam 的
+            // session_supports_images 对第三方端点采用乐观判定。二者不一致时，
+            // pi 会在出站消息里把 image block 替换成“不支持图片”占位符，模型
+            // 实际收到了图却被告知看不到。这里把 giteam 的判定同步进内核；
+            // 端点真不支持时仍走下方图片降级重试兜底。
+            sync_model_image_support(
+                &mut handle.session_mut().agent,
+                supports_images,
             );
             // 发送前清洗历史里的“空文本块”：pi 的 anthropic-messages convert 不过滤空 text
             // （pi src/providers/anthropic.rs convert_content_block_to_anthropic），流式占位/截断
@@ -4358,6 +4376,80 @@ mod tests {
 
         service.shutdown();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 回归：自定义/目录外模型在 pi 内核初始 `model_accepts_images=false`
+    /// （models.json 缺 input 字段），giteam 的 `session_supports_images`
+    /// 乐观判定为 true。prompt 前必须把该判定同步进内核，否则 pi 会把
+    /// image block 替换成“模型不支持图片”占位符，模型回复“看不到图片”
+    /// （GLM 视觉模型经 indemind 中转的实测故障）。直接断言内核 flag 被
+    /// giteam 判定覆盖，不依赖网络。
+    #[test]
+    fn sync_model_image_support_overrides_core_default() {
+        struct NoopProvider;
+        #[async_trait::async_trait]
+        impl pi::sdk::Provider for NoopProvider {
+            fn name(&self) -> &str {
+                "noop"
+            }
+            fn api(&self) -> &str {
+                "noop"
+            }
+            fn model_id(&self) -> &str {
+                "noop-model"
+            }
+            async fn stream(
+                &self,
+                _context: &pi::sdk::ProviderContext<'_>,
+                _options: &pi::sdk::StreamOptions,
+            ) -> pi::sdk::Result<
+                std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<
+                                Item = pi::sdk::Result<pi::sdk::StreamEvent>,
+                            > + Send,
+                    >,
+                >,
+            > {
+                Err(pi::sdk::Error::provider("noop", "stream unused"))
+            }
+        }
+        let mut agent = pi::sdk::Agent::new(
+            std::sync::Arc::new(NoopProvider),
+            pi::sdk::ToolRegistry::new(&[], std::path::Path::new("/tmp"), None),
+            pi::sdk::AgentConfig {
+                system_prompt: None,
+                max_tool_iterations: 10,
+                stream_options: pi::sdk::StreamOptions::default(),
+                block_images: false,
+                // pi 对目录未收录模型的缺省：input 缺 Image → false。
+                model_accepts_images: false,
+                fail_closed_hooks: false,
+                tool_approval: None,
+                keyword_settings: None,
+                max_time: None,
+                cost_budget: None,
+                turn_recovery: pi::turn_recovery::TurnRecoveryMode::default(),
+                approval_state: None,
+                bash_settings: None,
+                secrets: None,
+            },
+        );
+        assert!(
+            !agent.model_accepts_images(),
+            "前置条件：pi 内核对未知模型初始为不支持图片"
+        );
+
+        // giteam 乐观判定 true（自定义视觉模型）→ 必须覆盖内核缺省。
+        sync_model_image_support(&mut agent, true);
+        assert!(
+            agent.model_accepts_images(),
+            "giteam 乐观判定必须同步进内核，否则图片块会被占位符替换"
+        );
+
+        // 端点真不支持（目录判定 false）→ 保持关闭，走降级重试。
+        sync_model_image_support(&mut agent, false);
+        assert!(!agent.model_accepts_images());
     }
 
     #[test]

@@ -304,7 +304,26 @@ impl ProviderCatalog {
             .map(str::to_string)
             .or(existing_model_name)
             .unwrap_or_else(|| model_id.to_string());
-        let new_model = serde_json::json!({ "id": model_id, "name": model_name });
+        // 模态声明随条目落库：新用户/新模型不再依赖 pi 的 [text] 缺省，避免
+        // 第三方端点图片在内核层被占位符替换（与 connect_openai_compatible 同规则）。
+        let input_types = declared_input_types(
+            models
+                .iter()
+                .find(|model| model.get("id").and_then(serde_json::Value::as_str) == Some(model_id))
+                .and_then(|model| model.get("input"))
+                .and_then(|value| value.as_array())
+                .map(|rows| -> &[pi::sdk::InputType] {
+                    // 借用不了临时 Vec；空数组即「条目未声明」，走乐观判定。
+                    &[]
+                }),
+            provider,
+            &input.base_url,
+        );
+        let new_model = serde_json::json!({
+            "id": model_id,
+            "name": model_name,
+            "input": input_types,
+        });
         if let Some(existing) = models
             .iter_mut()
             .find(|model| model.get("id").and_then(serde_json::Value::as_str) == Some(model_id))
@@ -449,9 +468,11 @@ impl ProviderCatalog {
             _ => allocate_openai_compatible_provider_id(display_name, providers),
         };
 
-        // 重连合并：保留已有模型的品牌 name，并保留本次未返回但仍在列表中的条目。
+        // 重连合并：保留已有模型的品牌 name、模态声明，并保留本次未返回但仍在
+        // 列表中的条目；缺 input 的旧条目按当前乐观规则回填（老用户升级路径）。
         let previous = providers.get(&provider_id).cloned();
         let mut name_by_id = std::collections::HashMap::<String, String>::new();
+        let mut input_by_id = std::collections::HashMap::<String, Vec<String>>::new();
         let mut kept: Vec<serde_json::Value> = Vec::new();
         if let Some(prev_models) = previous
             .as_ref()
@@ -477,16 +498,39 @@ impl ProviderCatalog {
                 {
                     name_by_id.insert(id.to_string(), name.to_string());
                 }
+                // 已声明模态的条目原样保留（用户声明优先于重连重算）。
+                if let Some(rows) = model.get("input").and_then(|value| value.as_array()) {
+                    let types: Vec<String> = rows
+                        .iter()
+                        .filter_map(|row| row.as_str())
+                        .map(str::to_string)
+                        .collect();
+                    if !types.is_empty() {
+                        input_by_id.insert(id.to_string(), types);
+                    }
+                }
                 if !ids.iter().any(|live| live == id) {
                     kept.push(model.clone());
                 }
             }
         }
+        // 新用户连接/老用户重连都落模态声明：openai-compatible.* 恒为自定义
+        // provider，与 session_supports_images 的乐观判定一致，pi 内核不再把
+        // image block 替换成"不支持图片"占位符。已有显式声明优先保留。
+        let default_input_types = declared_input_types(None, &provider_id, base_url);
         let mut models = ids
             .iter()
             .map(|id| {
                 let name = name_by_id.get(id).cloned().unwrap_or_else(|| id.clone());
-                serde_json::json!({ "id": id, "name": name })
+                let input_types = input_by_id
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| default_input_types.iter().map(|s| s.to_string()).collect());
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "input": input_types,
+                })
             })
             .collect::<Vec<_>>();
         models.extend(kept);
@@ -1344,6 +1388,34 @@ fn allocate_openai_compatible_provider_id(
 /// `…/v1/messages` —— 剥掉 `/messages` 后请求 `…/v1/models`。Kimi Coding
 /// 等 Anthropic-messages 路由 provider 实际仍暴露该列表端点。
 /// 也兼容 legacy `https://api.kimi.com/coding`（无 `/v1`）。
+/// 按 giteam 的模态乐观规则生成 pi 模型 `input` 字段（DSH 语义：条目缺省
+/// 才回退路由缺省，路由缺省缺省才是 [text]；giteam 无路由级缺省可写，所以
+/// 在生成 models.json 条目时直接落库，保证新用户连接第三方端点后新会话的
+/// 内核 image 能力与 `session_supports_images` 的乐观判定一致）。
+/// ① pi 清单明确标 image 的内置模型 → 保留 [text, image]；
+/// ② 自定义 openai-compatible provider（is_removable）→ 乐观 [text, image]；
+/// ③ 第三方 endpoint（base_url 非官方域名）→ 乐观 [text, image]；
+/// ④ 其余按 pi 目录（含 GLM-5 家族等）原样透传，绝不收窄。
+/// 误乐观由 service 层图片降级重试兜底。
+pub(crate) fn declared_input_types(
+    known_input: Option<&[pi::sdk::InputType]>,
+    provider: &str,
+    base_url: &str,
+) -> Vec<&'static str> {
+    let supports_images = match known_input {
+        Some(types) => types.contains(&pi::sdk::InputType::Image),
+        None => {
+            is_removable_custom_provider_id(provider)
+                || is_third_party_endpoint(base_url)
+        }
+    };
+    if supports_images {
+        vec!["text", "image"]
+    } else {
+        vec!["text"]
+    }
+}
+
 fn openai_compat_models_url(base_url: &str) -> Option<String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -1448,14 +1520,16 @@ mod tests {
     use super::*;
 
     fn temp_catalog(name: &str) -> (ProviderCatalog, PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "giteam-provider-test-{}-{}-{name}.json",
+        // 并发测试共享 /tmp 根目录时，models.json 原子 rename 交叉会把对方刚写
+        // 的文件读成半截 JSON。为每个测试分配独立子目录（auth 与 models 同目录）。
+        let dir = std::env::temp_dir().join(format!(
+            "giteam-provider-test-{}-{}-{name}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_millis())
+            format!("{:?}", std::thread::current().id())
         ));
-        (ProviderCatalog::new(SecretStore::new(path.clone())), path)
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let auth_path = dir.join("auth.json");
+        (ProviderCatalog::new(SecretStore::new(auth_path)), dir.join("models.json"))
     }
 
     #[test]
@@ -1504,6 +1578,164 @@ mod tests {
         assert!(!debug.contains("sk-catalog-secret"));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn declared_input_types_follows_optimistic_rules() {
+        use pi::sdk::InputType;
+        // 清单已明确声明 image → 透传 [text, image]。
+        assert_eq!(
+            declared_input_types(
+                Some(&[InputType::Text, InputType::Image]),
+                "openai",
+                "https://api.openai.com/v1"
+            ),
+            vec!["text", "image"]
+        );
+        // 清单明确未声明 image（如 deepseek 官方端点）→ [text]，不乐观。
+        assert_eq!(
+            declared_input_types(Some(&[InputType::Text]), "deepseek", "https://api.deepseek.com"),
+            vec!["text"]
+        );
+        // 清单未描述（新用户自定义 openai-compatible 端点）→ 乐观 [text, image]。
+        assert_eq!(
+            declared_input_types(None, "openai-compatible.indemind", "https://api.indemind.com/v1"),
+            vec!["text", "image"]
+        );
+        // 官方内置厂商且清单未描述 → [text]，不乐观。
+        assert_eq!(
+            declared_input_types(None, "deepseek", "https://api.deepseek.com"),
+            vec!["text"]
+        );
+    }
+
+    /// 端到端回归：新用户连接 OpenAI 兼容端点（/v1/models 发现）后，
+    /// models.json 每个条目都必须带 input 声明（含重连回填），否则 pi 内核
+    /// 按 [text] 缺省把 image block 换成"不支持图片"占位符。
+    #[test]
+    fn connect_openai_compatible_writes_input_for_new_and_reconnect() {
+        let (catalog, auth_path) = temp_catalog("connect-http");
+        let dir = auth_path.parent().expect("auth parent").to_path_buf();
+        let models_path = dir.join("models.json");
+        let catalog = catalog.with_models_path(models_path.clone());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let body = serde_json::json!({
+                "data": [
+                    {"id": "glm-5.3-flash"},
+                    {"id": "glm-5.3"},
+                    {"id": "deepseek-v4.1-flash"}
+                ]
+            })
+            .to_string();
+            // 首连成功后每次 connect 只发一次 GET /models：首连 + 重连共 2 次。
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept() else { break };
+                let mut stream = stream;
+                use std::io::{Read as _, Write as _};
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let base_url = format!("http://{addr}/v1");
+        let (provider_id, ids) = catalog
+            .connect_openai_compatible(&base_url, "sk-test", "Acme", None)
+            .expect("connect");
+        assert!(provider_id.starts_with("openai-compatible."));
+        assert_eq!(ids.len(), 3);
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).expect("read"))
+                .expect("parse models.json");
+        let models = value["providers"][&provider_id]["models"]
+            .as_array()
+            .expect("models array")
+            .clone();
+        assert_eq!(models.len(), 3);
+        for model in &models {
+            assert_eq!(
+                model["input"],
+                serde_json::json!(["text", "image"]),
+                "new-user entry must declare image input, got {}",
+                model
+            );
+        }
+
+        // 重连（服务端再多响应一次）：显式声明保留、缺 input 的条目回填。
+        let (provider_id2, _) = catalog
+            .connect_openai_compatible(&base_url, "sk-test", "Acme", Some(&provider_id))
+            .expect("reconnect");
+        assert_eq!(provider_id2, provider_id);
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).expect("read"))
+                .expect("parse models.json after reconnect");
+        let models = value["providers"][&provider_id]["models"]
+            .as_array()
+            .expect("models array");
+        assert_eq!(models.len(), 3);
+        for model in models {
+            assert_eq!(
+                model["input"],
+                serde_json::json!(["text", "image"]),
+                "reconnect must keep or backfill input, got {}",
+                model
+            );
+        }
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn connect_openai_compatible_declares_input_modalities() {
+        let (catalog, auth_path) = temp_catalog("connect-input");
+        let dir = auth_path.parent().expect("auth parent").to_path_buf();
+        let models_path = dir.join("models.json");
+        let catalog = catalog.with_models_path(models_path.clone());
+
+        let mut input = CustomProviderInput {
+            provider: "openai-compatible.acme".to_string(),
+            name: "Acme".to_string(),
+            base_url: "https://acme.example/v1".to_string(),
+            api: None,
+            model_id: "acme-chat".to_string(),
+            model_name: None,
+            headers: None,
+            api_key: None,
+        };
+        catalog
+            .save_custom_provider(&input)
+            .expect("save custom provider");
+        input.model_id = "acme-vision".to_string();
+        catalog
+            .save_custom_provider(&input)
+            .expect("save second model");
+
+        let found = catalog
+            .find_model("openai-compatible.acme", "acme-chat")
+            .expect("find acme-chat")
+            .expect("acme-chat should exist");
+        assert!(found.image_input, "custom endpoint must be image-optimistic");
+
+        let raw = std::fs::read_to_string(&models_path).expect("read models.json");
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("parse models.json");
+        let models = value["providers"]["openai-compatible.acme"]["models"]
+            .as_array()
+            .expect("models array");
+        for model in models {
+            assert_eq!(
+                model["input"],
+                serde_json::json!(["text", "image"]),
+                "custom endpoint entry must declare input modalities"
+            );
+        }
     }
 
     #[test]
