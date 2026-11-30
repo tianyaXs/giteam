@@ -1382,8 +1382,12 @@ impl PiAgentService {
         });
         let event_translator = Arc::clone(&translator);
         let event_sink = Arc::clone(&sink);
+        // 通知降级重试路径（async 块内 publish）也要用，提前多克隆一份。
         let subscribers = Arc::clone(&self.subscribers);
         let event_buffers = Arc::clone(&self.event_buffers);
+        let degraded_subscribers = Arc::clone(&self.subscribers);
+        let degraded_event_buffers = Arc::clone(&self.event_buffers);
+        let degraded_translator = Arc::clone(&translator);
         let message_snapshot = Arc::clone(&session.message_snapshot);
         let usage_projection = Arc::clone(&session.usage_projection);
         let pending_context_breakdown = Arc::clone(&session.pending_context_breakdown);
@@ -1516,28 +1520,26 @@ impl PiAgentService {
             }
             Some(blocks)
         };
-        // 纯文本模型收不到图片（text-only API 在请求层拒收 image，是不可绕过的硬限制），
-        // 但必须如实告知用户"看不到图"，而不是假装没收到、跑去干别的（如探索目录答非所问）。
-        // 注意：这不是"文本降级"——绝不描述/猜测图片内容，只声明看不到，由模型转达并建议切换视觉模型。
-        let effective_prompt = if dropped_image_count > 0 {
-            let notice = format!(
-                "（系统提示：用户本次还发送了 {dropped_image_count} 张图片，但当前模型不支持图像输入，你无法看到这些图片的内容。请在回复中如实告知用户你看不到图片，并建议切换到支持视觉的模型后重试；不要假装看到了图片，也不要忽略这条提示去自行猜测图片内容或做其它事情。）"
+        // 纯文本模型收不到图片（text-only API 在请求层拒收 image，是不可绕过的硬限制）。
+        // DSH 语义：能力拒绝是结构化通知，不是 prompt 注入——绝不把说明拼进用户
+        // 正文/历史，标题派生、上下文抽取、模型回复都不会被运行期文案污染。
+        // 用户可见反馈只经 runtime.notice 事件下发，模型侧拿到的是干净的原文。
+        if dropped_image_count > 0 {
+            let notice = AgentEvent::RuntimeNotice {
+                kind: "image-unsupported".to_string(),
+                message: format!(
+                    "当前模型不支持图像输入，本次发送的 {dropped_image_count} 张图片已被忽略；请切换到支持视觉的模型后重试。"
+                ),
+            };
+            publish_event(
+                &self.subscribers,
+                &self.event_buffers,
+                &translator.envelope(notice),
             );
-            if prompt.trim().is_empty() {
-                notice
-            } else {
-                format!("{prompt}\n\n{notice}")
-            }
-        } else {
-            prompt.clone()
-        };
-        // 图片降级重试用的纯文本 prompt：乐观直传图片后若 provider 拒收（不支持 image），
-        // 去图用此 prompt 重试一次，附加软说明让模型如实告知用户，而非报错中断。
-        let degraded_image_prompt = if prompt.trim().is_empty() {
-            "（用户发送了图片，但当前端点不支持图像输入，图片已被忽略。请告知用户该端点无法处理图片，建议切换到支持视觉的模型后重试。）".to_string()
-        } else {
-            format!("{prompt}\n\n（系统提示：当前端点不支持图像输入，本次附图已被移除；请基于上述文字内容正常回复，并简要告知用户图片未能处理，建议切换到支持视觉的模型。）")
-        };
+        }
+        // 图片降级重试用纯文本原文重发（不带任何运行期注入文案）：乐观直传后
+        // provider 拒收 image 时去图重试一次；拒收通知同样走 runtime.notice 事件。
+        let degraded_image_prompt = prompt.clone();
 
         // 瞬时失败外层重试（配额/鉴权错误立即失败）。产品特例：图片降级、
         // tool-call-id 溢出后再清洗一试。settings.json retry.enabled=false 时
@@ -1678,10 +1680,8 @@ impl PiAgentService {
                         } else if retry_count == 0 {
                             match &content_blocks {
                                 None => {
-                                    let turn = handle.prompt_controlled(
-                                        effective_prompt.clone(),
-                                        on_event_cb,
-                                    );
+                                    let turn =
+                                        handle.prompt_controlled(prompt.clone(), on_event_cb);
                                     await_controlled_turn(&session_for_run, turn).await
                                 }
                                 Some(blocks) => {
@@ -1756,6 +1756,16 @@ impl PiAgentService {
                             content_blocks.is_some() && is_image_unsupported_error(&err_msg);
                         if image_unsup {
                             image_degraded_retry = true;
+                            let notice = AgentEvent::RuntimeNotice {
+                                kind: "image-degraded".to_string(),
+                                message: "当前端点拒绝了图片输入，已去除图片后自动重试。"
+                                    .to_string(),
+                            };
+                            publish_event(
+                                &degraded_subscribers,
+                                &degraded_event_buffers,
+                                &degraded_translator.envelope(notice),
+                            );
                         }
                         let tool_overflow = is_tool_call_id_overflow_error(&err_msg);
                         let product_special = image_unsup || tool_overflow;
@@ -1791,6 +1801,16 @@ impl PiAgentService {
                             content_blocks.is_some() && is_image_unsupported_error(&err_str);
                         if image_unsup {
                             image_degraded_retry = true;
+                            let notice = AgentEvent::RuntimeNotice {
+                                kind: "image-degraded".to_string(),
+                                message: "当前端点拒绝了图片输入，已去除图片后自动重试。"
+                                    .to_string(),
+                            };
+                            publish_event(
+                                &degraded_subscribers,
+                                &degraded_event_buffers,
+                                &degraded_translator.envelope(notice),
+                            );
                         }
                         let tool_overflow = is_tool_call_id_overflow_error(&err_str);
                         let product_special = image_unsup || tool_overflow;
@@ -4238,11 +4258,11 @@ mod title_tests {
         );
     }
 
-    /// 回归（2026-11-30）：图片降级通知与用户 prompt 拼在同一条 user text，
-    /// 标题派生必须剥掉「（系统提示：…图片…）」段，只保留真实输入；
-    /// 否则侧栏泄露「这是什么 （系统提示：用户本次还发送了 1 张图片…」。
+    /// 回归（2026-11-30 根修）：图片能力通知改走 runtime.notice 结构化事件，
+    /// 不再拼进 user prompt。历史里残留的旧版注入文案（0.3.5 之前产生的会话）
+    /// 仍需被标题派生剥掉，防止旧会话列表继续泄露；新写入的历史保证干净。
     #[test]
-    fn title_strips_image_fallback_notices() {
+    fn title_strips_legacy_image_fallback_notices() {
         let notice = "（系统提示：用户本次还发送了 1 张图片，但当前模型不支持图像输入，你无法看到这些图片的内容。请在回复中如实告知用户你看不到图片，并建议切换到支持视觉的模型后重试；不要假装看到了图片，也不要忽略这条提示去自行猜测图片内容或做其它事情。）";
         let raw = format!("这是什么\n\n{notice}");
         let messages = vec![pi::sdk::Message::User(pi::sdk::UserMessage {
@@ -4272,6 +4292,17 @@ mod title_tests {
             timestamp: 1,
         })];
         assert_eq!(derive_session_title(&notice_messages), None);
+
+        // 新写入路径：user 正文就是用户原文，标题直接取原文，无通知段可剥。
+        let clean = "这是什么";
+        let clean_messages = vec![pi::sdk::Message::User(pi::sdk::UserMessage {
+            content: pi::sdk::UserContent::Text(clean.to_string()),
+            timestamp: 1,
+        })];
+        assert_eq!(
+            derive_session_title(&clean_messages).as_deref(),
+            Some("这是什么")
+        );
     }
 }
 

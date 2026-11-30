@@ -148,6 +148,15 @@ pub enum AgentEvent {
     },
     #[serde(rename = "runtime.warning")]
     RuntimeWarning { message: String },
+    /// 运行期给用户看的通知（如「当前模型不支持图片输入」）。DSH 语义：通知
+    /// 只走事件通道，绝不拼进 prompt/history——标题、摘要、抽取都不会被污染。
+    #[serde(rename = "runtime.notice")]
+    RuntimeNotice {
+        /// 稳定的通知类别（前端/标题派生按类别处理，不依赖中文文案前缀）。
+        kind: String,
+        /// 用户可读文本。
+        message: String,
+    },
     /// 工具执行前等待用户裁决（permission/question）。
     #[serde(rename = "interaction.requested")]
     InteractionRequested { interaction: AgentInteraction },

@@ -18,9 +18,10 @@ const ATTACHMENT_HINT_LINE_PATTERNS: [&str; 2] = [
   "The user attached a file named \"",
 ];
 
-/// 运行期注入的图片通知段（与用户 prompt 以 `\n\n` 拼在同一条 user text），
-/// 标题派生时从首个通知行起整段剥除，避免「这是什么 （系统提示：…）」泄进列表。
-const IMAGE_NOTICE_LINE_PREFIXES: [&str; 2] = [
+/// 遗留数据兼容（2026-11-30 根修前的会话）：旧版把图片通知拼进 user text
+/// 落了盘，标题派生仍需从首个通知行起剥除，防止旧会话列表继续泄露。
+/// 新写入路径已改走 runtime.notice 事件，历史不再产生此类段。
+const LEGACY_IMAGE_NOTICE_LINE_PREFIXES: [&str; 2] = [
   "（系统提示：用户本次还发送了",
   "（系统提示：当前端点不支持图像输入",
 ];
@@ -65,9 +66,9 @@ pub fn strip_runtime_context_for_title(text: &str) -> String {
     {
       continue;
     }
-    // 图片通知是运行期注入，不是用户输入：从首个通知行起整段丢弃
-    // （通知由 send_prompt 拼在 prompt 之后的最后一个 \n\n 段）。
-    if IMAGE_NOTICE_LINE_PREFIXES
+    // 遗留注入段（根修前落盘的会话）：从首个通知行起整段丢弃。新写入的
+    // user text 不再含通知，此分支只服务旧数据。
+    if LEGACY_IMAGE_NOTICE_LINE_PREFIXES
       .iter()
       .any(|prefix| trimmed.starts_with(prefix))
     {

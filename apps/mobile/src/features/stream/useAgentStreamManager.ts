@@ -586,6 +586,10 @@ export function useAgentStreamManager(deps: AgentStreamManagerDeps) {
         case 'runtime.warning':
           d.pushConnLog(`runtime.warning ${toText(event.message)}`, 'info');
           return;
+        case 'runtime.notice':
+          // 结构化运行期通知：不进消息历史，仅连接日志可见。
+          d.pushConnLog(`runtime.notice ${toText(event.message)}`, 'info');
+          return;
         case 'run.completed':
           finalizeRun(sid);
           return;

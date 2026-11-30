@@ -186,8 +186,10 @@ export type AgentEvent = {
     delta?: string;
     /** 块级 partial 快照（replace 语义，优先于 delta 拼接）。 */
     partial?: string;
-    /** message.completed 为 AgentMessage；runtime.warning 为 string。 */
+    /** message.completed 为 AgentMessage；runtime.warning/runtime.notice 为 string。 */
     message?: AgentMessage | string;
+    /** runtime.notice 的稳定通知类别（如 image-unsupported / image-degraded）。 */
+    kind?: string;
     toolCallId?: string;
     toolName?: string;
     input?: unknown;

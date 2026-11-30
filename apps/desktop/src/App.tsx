@@ -7775,6 +7775,13 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
                 : "上下文压缩完成"
           );
           break;
+        case "runtime.notice":
+          // 结构化运行期通知（如图片能力拒绝）：只在状态栏提示用户，不进入
+          // 消息历史/标题，也不打扰助手气泡的正文流。
+          if (typeof event.message === "string" && event.message) {
+            setMessage(event.message);
+          }
+          break;
         case "runtime.warning":
           if (typeof event.message === "string" && event.message) {
             appendAgentDebugLog(`runtime.warning ${event.message}`);
