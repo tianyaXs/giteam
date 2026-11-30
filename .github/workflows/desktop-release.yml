@@ -80,7 +80,10 @@ jobs:
   publish:
     name: Build ${{ matrix.name }}
     needs: create-release
-    timeout-minutes: 70
+    # 0.3.4 首跑与 rerun 的 macOS job 都在 70:00 整点被取消（旧缓存冷启动
+    # 约 67 分钟，codesign/上传稍有波动就撞上限）。提到 90 分钟，其余平台
+    # 用不满不受影响。
+    timeout-minutes: 90
     permissions:
       contents: write
     strategy:
