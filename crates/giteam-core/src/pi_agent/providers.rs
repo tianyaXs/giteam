@@ -122,6 +122,10 @@ impl ProviderCatalog {
 
     /// 按 provider 聚合的目录视图，供设置页与选择器使用。
     pub fn list_providers(&self) -> Result<Vec<AgentProviderInfo>, PiAgentError> {
+        // 存量 models.json 修复：0.3.5 之前的 seed/live-refresh 只写 {id, name}，
+        // 行缺 input 时 pi 按 provider 路由缺省回退（zai → [text]），视觉模型
+        // （glm-4.6v 等）被误判纯文本。升级后无需用户重连 provider 即可修复。
+        let _ = self.repair_legacy_missing_input_declarations();
         // 修复历史错误配置：openai-codex 等 OAuth 原生 provider 被写成自定义
         // baseUrl 后若仍保留 openai-codex-responses，会校验 chatgpt_account_id。
         // 此处原地把非官方端点的 api 修正为 openai-completions，保持原 provider id。
@@ -777,6 +781,106 @@ impl ProviderCatalog {
             obj.insert("authHeader".to_string(), serde_json::Value::Bool(true));
             repaired.push(provider_id.clone());
         }
+        if !repaired.is_empty() {
+            write_models_json(&path, &root)?;
+        }
+        Ok(repaired)
+    }
+
+    /// 修复存量 models.json 中缺失的 input 声明。
+    ///
+    /// 0.3.5 之前的 seed/live-refresh 只写 `{id, name}`；pi 内核对缺 input 的
+    /// 条目按 provider 路由缺省回退（zai/zai-coding-plan → [text]），导致
+    /// models.json 里后来通过 live discovery 合入的视觉模型（glm-4.5v、
+    /// glm-4.6v）在内核层被降级成纯文本，giteam 判定再乐观也救不回请求层丢图。
+    ///
+    /// 只回填「整行缺 input」的条目：取该行在 pi 内置 registry 中的声明；
+    /// 不在清单里（live discovery 合入的 id）时按 declared_input_types 的
+    /// 路由缺省 + 乐观轨回填。显式声明（包括显式 ["text"]）一律原样保留，
+    /// 不做任何收窄或放宽——用户/上层声明的语义必须尊重。
+    fn repair_legacy_missing_input_declarations(&self) -> Result<Vec<String>, PiAgentError> {
+        let path = self.models_json_path()?;
+        let mut root = read_models_json(&path)?;
+        let Some(providers) = root
+            .as_object_mut()
+            .and_then(|root| root.get_mut("providers"))
+            .and_then(|value| value.as_object_mut())
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut repaired = Vec::new();
+        for (provider_id, entry) in providers.iter_mut() {
+            let provider_id = provider_id.clone();
+            let needs_repair = entry
+                .get("models")
+                .and_then(|value| value.as_array())
+                .is_some_and(|models| {
+                    models
+                        .iter()
+                        .any(|model| model.get("input").and_then(serde_json::Value::as_array).is_none())
+                });
+            if !needs_repair {
+                continue;
+            }
+            // 关键：修复源必须是「纯内置清单」（不传 models.json）。
+            // self.registry() 加载的是 models.json 覆盖层——而覆盖层正是要修复
+            // 的对象；一旦 provider 有 models 数组，pi 会整表替换内置条目，
+            // 缺 input 的覆盖行按路由缺省回退 [text]，查回去永远是错的。
+            // load_for_listing(auth, None) 只含 pi 内置 catalog，glm-4.6v 在
+            // 其中声明 [text, image]，才是权威模态来源。
+            let auth = pi::auth::AuthStorage::load(self.secrets.auth_file_path().to_path_buf())
+                .map_err(|error| PiAgentError::Provider(error.to_string()))?;
+            let builtin_registry = pi::sdk::ModelRegistry::load_for_listing(&auth, None);
+            let base_url = entry
+                .get("baseUrl")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            let Some(models) = entry
+                .get_mut("models")
+                .and_then(|value| value.as_array_mut())
+            else {
+                continue;
+            };
+            for model in models.iter_mut() {
+                let Some(obj) = model.as_object_mut() else {
+                    continue;
+                };
+                if obj.get("input").and_then(serde_json::Value::as_array).is_some() {
+                    continue;
+                }
+                let Some(model_id) = obj
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                let matched = builtin_registry
+                    .models()
+                    .iter()
+                    .find(|candidate| {
+                        candidate.model.provider.eq_ignore_ascii_case(&provider_id)
+                            && candidate.model.id.eq_ignore_ascii_case(&model_id)
+                    });
+                let input_value = matched
+                    .map(|found| {
+                        serde_json::json!(found
+                            .model
+                            .input
+                            .iter()
+                            .map(|input| input.as_str())
+                            .collect::<Vec<&'static str>>())
+                    })
+                    .unwrap_or_else(|| {
+                        serde_json::json!(declared_input_types(None, &provider_id, &base_url))
+                    });
+                obj.insert("input".to_string(), input_value);
+            }
+            repaired.push(provider_id.clone());
+        }
+
         if !repaired.is_empty() {
             write_models_json(&path, &root)?;
         }
@@ -1894,6 +1998,89 @@ mod tests {
         let _ = std::fs::remove_file(models_path);
     }
 
+    /// 端到端回归（2026-12-01）：0.3.5 只修了 save/seed 路径，存量 models.json
+    /// 里 live-discovery 合入的裸 `{id, name}` 行永远不会被回填。pi 内核对缺
+    /// input 的条目按 provider 路由缺省回退（zai → [text]），导致 glm-4.6v 这类
+    /// 视觉模型在内核层被降级成纯文本。list_providers 必须自动修复存量行：
+    /// 内置清单命中的按清单声明回填，未命中的按路由缺省 + 乐观轨回填；
+    /// 显式声明（包括显式 ["text"]）必须原样保留。
+    #[test]
+    fn list_providers_repairs_legacy_rows_missing_input() {
+        let (catalog, models_path) = temp_catalog("legacy-missing-input");
+        std::fs::write(
+            &models_path,
+            serde_json::json!({
+                "providers": {
+                    "zai": {
+                        "name": "zai",
+                        "baseUrl": "https://api.z.ai/api/paas/v4",
+                        "api": "openai-completions",
+                        "models": [
+                            {"id": "glm-4.6v", "name": "GLM-4.6V"},
+                            {"id": "glm-live-custom", "name": "live-custom"},
+                            {"id": "glm-5.2", "name": "glm-5.2", "input": ["text"]},
+                            {"id": "glm-5.1", "name": "glm-5.1"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write legacy models.json");
+
+        catalog
+            .list_providers()
+            .expect("list providers triggers legacy repair");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).expect("read"))
+                .expect("parse models.json");
+        let models = value["providers"]["zai"]["models"]
+            .as_array()
+            .expect("models array");
+
+        let find = |id: &str| {
+            models
+                .iter()
+                .find(|model| model["id"] == serde_json::json!(id))
+                .unwrap_or_else(|| panic!("model {id} missing"))
+        };
+
+        // 内置清单声明的视觉模型按清单回填（glm-4.6v 在 pi 内置 catalog 中是
+        // [text, image]，修复后内核层不再按 zai 路由缺省降级成纯文本）。
+        assert_eq!(
+            find("glm-4.6v")["input"],
+            serde_json::json!(["text", "image"]),
+            "builtin visual model must be backfilled from the pi catalog"
+        );
+        // live-discovery 合入、不在内置清单的条目按路由缺省 + 乐观轨回填
+        //（zai 官方域名不在乐观白名单，保持路由缺省 [text]）。
+        assert_eq!(
+            find("glm-live-custom")["input"],
+            serde_json::json!(["text"]),
+            "unknown live-discovery id follows routing defaults"
+        );
+        // 显式 ["text"] 不被收窄或放宽。
+        assert_eq!(
+            find("glm-5.2")["input"],
+            serde_json::json!(["text"]),
+            "explicit declaration must be preserved verbatim"
+        );
+        // 内置纯文本模型按清单回填 [text]，不会被乐观轨误放大。
+        assert_eq!(
+            find("glm-5.1")
+                .get("input")
+                .and_then(|value| value.as_array())
+                .map(|rows| rows
+                    .iter()
+                    .map(|row| row.as_str().unwrap_or_default())
+                    .collect::<Vec<_>>()),
+            Some(vec!["text"]),
+            "builtin text-only model stays text-only"
+        );
+        let _ = std::fs::remove_file(models_path);
+    }
+
     #[test]
     fn custom_provider_round_trips_through_models_json_without_key_material() {
         let (catalog, auth_path) = temp_catalog("custom");
@@ -2043,3 +2230,4 @@ mod tests {
         let _ = std::fs::remove_file(auth_path);
     }
 }
+

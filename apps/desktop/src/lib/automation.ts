@@ -188,7 +188,18 @@ export function formatScheduleLabel(task: Pick<AutomationTask, "scheduleKind" | 
     return `每 ${Math.round(secs / 3600)} 小时`;
   }
   if (task.scheduleKind === "once_at") {
-    return `一次 · ${task.scheduleExpr}`;
+    const m = task.scheduleExpr.trim().match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})/);
+    if (m) {
+      const [_, y, mo, dd, hh, mm] = m;
+      return `单次 · ${y}-${mo}-${dd} ${hh.padStart(2, "0")}:${mm}`;
+    }
+    const ms = Date.parse(task.scheduleExpr.trim());
+    if (Number.isFinite(ms)) {
+      const d = new Date(ms);
+      const pad = (n: number) => String(n).padStart(2, "0");
+      return `单次 · ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    return `单次 · ${task.scheduleExpr}`;
   }
   const parts = task.scheduleExpr.trim().split(/\s+/);
   if (parts.length === 5) {

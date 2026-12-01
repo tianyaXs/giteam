@@ -69,7 +69,7 @@ type Props = {
   modelInfoByRef?: Record<string, AgentModelInfo>;
 };
 
-type SchedulePreset = "interval" | "daily" | "weekdays" | "weekly" | "custom";
+type SchedulePreset = "interval" | "once" | "daily" | "weekdays" | "weekly" | "custom";
 type CustomUnit = "day" | "week";
 type NotifyLevel = "all" | "important";
 type NotifyChannelOption = "none" | "desktop" | "dingtalk";
@@ -86,6 +86,8 @@ type DraftForm = {
   thinkingLevel: AgentThinkingLevel;
   schedulePreset: SchedulePreset;
   time: string;
+  /** 单次任务的目标日期（本地 YYYY-MM-DD）；null=由时间推最近一次 */
+  onceDate: string | null;
   intervalMinutes: string;
   /** 自定义：重复单位 */
   customUnit: CustomUnit;
@@ -120,10 +122,11 @@ const EMPTY_DRAFT: DraftForm = {
   thinkingLevel: "off",
   schedulePreset: "daily",
   time: "09:00",
+  onceDate: null,
   intervalMinutes: "60",
   customUnit: "week",
   customEvery: "1",
-  customDays: [1, 2, 3, 4, 5, 6, 0],
+  customDays: [1],
   notifyChannelOption: "desktop",
   notifyLevel: "all",
   dingtalkWebhookUrl: "",
@@ -193,6 +196,27 @@ function resolveSchedule(draft: DraftForm): { scheduleKind: ScheduleKind; schedu
   const hour = Number(hRaw) || 0;
   const minute = Number(mRaw) || 0;
   switch (draft.schedulePreset) {
+    case "once": {
+      // 单次：本地时区 RFC3339（无秒），后端 parse_once_at_ms 兼容该格式。
+      // onceDate 来自日历点击/编辑回显；null 时按「今天+该时刻」，已过则顺延到明天。
+      const [y, m, d] = (() => {
+        if (draft.onceDate && /^\d{4}-\d{2}-\d{2}$/.test(draft.onceDate)) {
+          const [yy, mm, dd] = draft.onceDate.split("-").map(Number);
+          if (Number.isFinite(yy) && Number.isFinite(mm) && Number.isFinite(dd)) {
+            return [yy, mm, dd] as const;
+          }
+        }
+        const now = new Date();
+        const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0, 0);
+        if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
+        return [target.getFullYear(), target.getMonth() + 1, target.getDate()] as const;
+      })();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      return {
+        scheduleKind: "once_at",
+        scheduleExpr: `${y}-${pad(m)}-${pad(d)}T${pad(hour)}:${pad(minute)}`,
+      };
+    }
     case "daily":
       return { scheduleKind: "cron", scheduleExpr: `${minute} ${hour} * * *` };
     case "weekdays":
@@ -217,6 +241,7 @@ function resolveSchedule(draft: DraftForm): { scheduleKind: ScheduleKind; schedu
 function taskToDraft(task: AutomationTask): DraftForm {
   let schedulePreset: SchedulePreset = "custom";
   let time = "09:00";
+  let onceDate: string | null = null;
   let intervalMinutes = "60";
   let customDays = [1, 2, 3, 4, 5, 6, 0];
   let customUnit: CustomUnit = "week";
@@ -224,6 +249,22 @@ function taskToDraft(task: AutomationTask): DraftForm {
   if (task.scheduleKind === "interval") {
     schedulePreset = "interval";
     intervalMinutes = String(Math.max(1, Math.round(Number(task.scheduleExpr) / 60) || 60));
+  } else if (task.scheduleKind === "once_at") {
+    // 单次：解析回 HH:MM 与 Y-M-D 供编辑；编辑保存时必须原样带回日期，
+    // 否则只改标题也会把目标时刻悄悄挪到今天。
+    schedulePreset = "once";
+    const m = task.scheduleExpr.trim().match(
+      /^(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})/
+    );
+    if (m) {
+      onceDate = `${m[1]}-${m[2]}-${m[3]}`;
+      time = `${m[4].padStart(2, "0")}:${m[5]}`;
+    } else if (task.nextRunAtMs) {
+      const d = new Date(task.nextRunAtMs);
+      const pad = (n: number) => String(n).padStart(2, "0");
+      onceDate = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
   } else if (task.scheduleKind === "cron") {
     const parts = task.scheduleExpr.trim().split(/\s+/);
     if (parts.length === 5) {
@@ -275,6 +316,7 @@ function taskToDraft(task: AutomationTask): DraftForm {
     thinkingLevel: normalizeThinkingLevel(task.thinkingLevel || "off"),
     schedulePreset,
     time,
+    onceDate,
     intervalMinutes,
     customUnit,
     customEvery: "1",
@@ -746,18 +788,20 @@ export function AutomationView(props: Props) {
     startCreate();
   }
 
-  /** 点击日历空白格：带入该日该时创建任务 */
+  /** 点击日历空白格：带入该日该时创建「单次」任务（只跑这一次，不默认每周重复） */
   function handleSlotCreate(day: number, hour: number) {
     if (repos.length === 0) {
       onOpenImportProject();
       return;
     }
     const time = `${String(hour).padStart(2, "0")}:00`;
+    const start = new Date(weekStartMs);
+    const target = new Date(start);
+    target.setDate(start.getDate() + day);
+    const pad = (n: number) => String(n).padStart(2, "0");
     startCreate({
-      schedulePreset: "custom",
-      customUnit: "week",
-      customDays: [day],
-      customEvery: "1",
+      schedulePreset: "once",
+      onceDate: `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}`,
       time,
     });
   }
@@ -961,6 +1005,7 @@ export function AutomationView(props: Props) {
                     (
                       {
                         interval: "间隔",
+                        once: "单次",
                         daily: "每天",
                         weekdays: "工作日",
                         weekly: "每周",
@@ -970,6 +1015,7 @@ export function AutomationView(props: Props) {
                   }
                   options={[
                     { value: "interval", label: "间隔" },
+                    { value: "once", label: "单次" },
                     { value: "daily", label: "每天" },
                     { value: "weekdays", label: "工作日" },
                     { value: "weekly", label: "每周" },
@@ -998,20 +1044,10 @@ export function AutomationView(props: Props) {
 
                 {draft.schedulePreset === "custom" ? (
                   <>
-                    <OptionRow
-                      label="重复"
-                      value={draft.customUnit}
-                      display={draft.customUnit === "week" ? "每周" : "每天"}
-                      options={[
-                        { value: "day", label: "每天" },
-                        { value: "week", label: "每周" },
-                      ]}
-                      onChange={(v) => setDraft((d) => ({ ...d, customUnit: v as CustomUnit }))}
-                    />
                     <NumberSettingRow
                       label="每隔"
                       value={draft.customEvery}
-                      suffix={draft.customUnit === "week" ? "周" : "天"}
+                      suffix="周"
                       onChange={(v) => setDraft((d) => ({ ...d, customEvery: v }))}
                     />
                     <DayPickerRow

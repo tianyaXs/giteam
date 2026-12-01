@@ -3243,6 +3243,8 @@ function mountDeepAgentComposer(target, options = {}) {
       const [switching, setSwitching] = (0, import_react20.useState)(false);
       const [slashResults, setSlashResults] = (0, import_react20.useState)([]);
       const [slashSelected, setSlashSelected] = (0, import_react20.useState)(0);
+      const composingRef = (0, import_react20.useRef)(false);
+      const compositionEndAtRef = (0, import_react20.useRef)(0);
       const [atSections, setAtSections] = (0, import_react20.useState)([]);
       const [atSelected, setAtSelected] = (0, import_react20.useState)(0);
       const [selectedSkills, setSelectedSkills] = (0, import_react20.useState)([]);
@@ -4224,7 +4226,15 @@ function mountDeepAgentComposer(target, options = {}) {
         });
       };
       const onKeyDown = (e) => {
-        if (e.nativeEvent.isComposing) return;
+        // macOS WKWebView：确认拼音的 Enter 会先派发 compositionend 再派发
+        // keydown，此处 isComposing 已被重置。用窗口期 + 229 兜底识别这类
+        // 「确认键」Enter，避免输入法选词时误发送。真正的编辑 Enter 按下时
+        // composing 仍为 true，不会被这个窗口误伤。
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter" && !e.shiftKey) {
+          if (composingRef.current) return;
+          if (performance.now() - compositionEndAtRef.current < 120) return;
+        }
         if (atOpen && e.key === "ArrowDown") {
           e.preventDefault();
           setAtSelected((s) => Math.min(s + 1, atEntries.length - 1));
@@ -4375,6 +4385,14 @@ function mountDeepAgentComposer(target, options = {}) {
                     placeholder: editorPlaceholder,
                     value: draftValue,
                     onChange: handleEditorChange,
+                    onCompositionEnd: () => {
+                      composingRef.current = false;
+                      compositionEndAtRef.current = performance.now();
+                    },
+                    onCompositionStart: () => {
+                      composingRef.current = true;
+                      compositionEndAtRef.current = 0;
+                    },
                     onPaste,
                     onCopy: handleCopy,
                     onCut: handleCut,
