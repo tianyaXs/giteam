@@ -1,1 +1,46 @@
 /* Reserved for theme-specific overrides that cannot live beside a feature. */
+
+/*
+ * MarkdownLite 流式/结束态块间距一致性。
+ *
+ * Streamdown 的 streaming 模式把每个顶层块包在 display:contents 的 dir 载体里，
+ * 导致父级 space-y-4 加给直接子块（wrapper）的 margin 不产生盒模型；结束后切回
+ * static，块成为直接子元素、margin 突然生效，表现为输出中更紧凑、完成后间距跳大。
+ * 与 DSH 的 mdast 管线类似，这里改为把块级间距声明在块元素自身，两种 DOM 结构都命中；
+ * 相邻块 margin 折叠后为 1rem，与 static 模式的 space-y-4 一致。table/blockquote/hr
+ * 的组件映射已带自身间距，无需重复覆盖。
+ */
+/* Streamdown 默认依赖父级 space-y-4 的块：fence 会被 Giteam 的 FlatFenceBlock
+   覆盖掉官方 my-4，其余三类是官方本来就交给父级排版的元素。 */
+.markdown-lite p,
+.markdown-lite ul,
+.markdown-lite ol,
+.markdown-lite [data-streamdown="code-block"] {
+  margin-block: 1rem;
+}
+
+.markdown-lite h1,
+.markdown-lite h2,
+.markdown-lite h3,
+.markdown-lite h4,
+.markdown-lite h5,
+.markdown-lite h6 {
+  margin-block: 1.5rem 0.5rem;
+}
+
+/* 首末块剥离：同时覆盖 static 直接块与 streaming 中 wrapper 的独生子。 */
+.markdown-lite > div > :first-child {
+  margin-block-start: 0;
+}
+
+.markdown-lite > div > :last-child {
+  margin-block-end: 0;
+}
+
+.markdown-lite > div > div:first-child > :first-child {
+  margin-block-start: 0;
+}
+
+.markdown-lite > div > div:last-child > :last-child {
+  margin-block-end: 0;
+}
