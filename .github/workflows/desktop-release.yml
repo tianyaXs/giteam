@@ -45,16 +45,17 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const name = `Giteam ${tag}`;
-            const body = `## 本版重点（0.3.7）
+            const body = `## 本版重点（0.3.8）
 
-            - 修复流式回复与结束后排版不一致：块间距不再因 Streamdown streaming 的 display:contents wrapper 丢失
-            - 按块元素自身声明 p / 列表 / 标题 / 代码块间距，首末块两种 DOM 结构统一剥离，输出过程到完成无视觉跳变
+            - 修复存量 models.json 配置污染导致视觉模型（glm-4.6v 等）无法发图：打开设置页自动回填缺失的 input 声明，无需重新连接
+            - 修复输入法回车误发送：macOS 下确认拼音的 Enter 不再直接发送消息
+            - 修复日历点某天创建任务被默认成每周重复：现在默认创建「单次」任务，表单新增「单次」频率
 
             ## 说明
 
             - 打开 **设置 → 关于** 即可安装，或在下方下载对应平台安装包
             - Windows 建议安装 Git for Windows
-            - 详细说明见 \`docs/releases/desktop-v0.3.7.md\``;
+            - 详细说明见 \`docs/releases/desktop-v0.3.8.md\``;
 
             let release;
             try {
@@ -81,7 +82,9 @@ jobs:
     # 0.3.4 首跑与 rerun 的 macOS job 都在 70:00 整点被取消（旧缓存冷启动
     # 约 67 分钟，codesign/上传稍有波动就撞上限）。提到 90 分钟，其余平台
     # 用不满不受影响。
-    timeout-minutes: 90
+    # macOS arm64 runner 容量紧张时常排队 20-40 分钟，编译本身约 50 分钟；
+    # 90 分钟会被排队挤爆（0.3.7 的 macos job 因此被取消），提到 150 分钟。
+    timeout-minutes: 150
     permissions:
       contents: write
     strategy:
