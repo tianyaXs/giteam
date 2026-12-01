@@ -2188,36 +2188,35 @@ impl PiAgentService {
         self.provider_catalog()?.find_model(provider, model_id)
     }
 
-    /// 当前 session 绑定模型是否支持图片输入（pi 清单 `input` 含 `Image`）。
-    /// 供 prompt 按能力分流：查不到（自定义/未持久化模型）时返回 None，保守按"支持"处理，
-    /// 与历史行为一致，避免误拦截视觉模型。
+    /// 当前 session 绑定模型是否支持图片输入。
+    ///
+    /// 判定全部收敛到 providers::model_supports_images 单一事实源：catalog 映射
+    /// （to_model_info）和这里的保险层用同一套「声明 → 路由缺省 → 乐观推断」
+    /// 规则。0.3.5 之前两处各自内联规则且漂移，是 kimi 发图误判 + 标题泄露
+    /// 根因链的一环。
+    ///
+    /// 供 prompt 按能力分流：查不到（自定义/未持久化模型）时返回 None，保守按
+    /// "支持"处理，与历史行为一致，避免误拦截视觉模型。
     fn session_supports_images(&self, session_id: &str) -> Option<bool> {
         let (provider, model) = {
             let records = self.records.lock().ok()?;
             let record = records.get(session_id)?;
             (record.provider.clone(), record.model.clone())
         };
-        match self
-            .find_model(&provider, &model)
-            .ok()?
-            .map(|info| info.image_input)
-        {
-            // 保险层：models.json 行缺 `input` 且 catalog 判 false 时（0.3.4 之前
-            // 旧版只写 {id,name}），再查 pi 路由缺省——kimi-for-coding 的
-            // provider_metadata 路由 input=[text, image]，避免误判纯文本后丢图+注入提示。
-            Some(true) => Some(true),
-            other => {
-                let routing_supports_image = pi::provider_metadata::provider_routing_defaults(
-                    provider.trim(),
-                )
-                .is_some_and(|routing| routing.input.contains(&pi::sdk::InputType::Image));
-                if routing_supports_image {
-                    Some(true)
-                } else {
-                    other
-                }
-            }
+        let info = self.find_model(&provider, &model).ok()??;
+        if info.image_input {
+            return Some(true);
         }
+        // 保险层：catalog 判 false 时（旧数据行缺 input、或显式声明 [text]），
+        // 用同一事实源按路由缺省 + 乐观轨再判一次。kimi-for-coding 旧行由
+        // 路由缺省轨命中；第三方中转由乐观轨命中。判定真 false 才丢弃图片。
+        super::providers::model_supports_images(
+            None,
+            info.provider.trim(),
+            info.base_url.trim(),
+        )
+        .then_some(true)
+        .or(Some(false))
     }
 
     /// 保存 provider 的 api key 到统一 vault（0600，原子写）。

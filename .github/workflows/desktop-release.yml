@@ -45,17 +45,17 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const name = `Giteam ${tag}`;
-            const body = `## 本版重点（0.3.5）
+            const body = `## 本版重点（0.3.6）
 
-            - 修复内置视觉模型（kimi-for-coding / Kimi Coding）发图仍提示"看不到图"：旧版本 models.json 条目缺 input 声明导致误判纯文本
-            - 模态判定新增路由缺省轨，与 pi 内核 provider_metadata 一致；旧用户缺 input 行在保存供应商时自动回填
-            - 修复侧栏会话标题泄露系统提示：图片降级通知不再进入标题派生，标题只取用户真实输入
+            - 根修：图片能力通知改为结构化 runtime.notice 事件，不再拼进 system prompt；0.3.5 的标题泄露从源头消除
+            - 模态判定收敛单一事实源 model_supports_images，清单映射与会话保险层共用同一规则，消除判定漂移
+            - 条目缺 input 走三级判定：声明 → 路由缺省 → 乐观轨（第三方端点默认支持图片），与 DSH 继承链语义对齐
 
             ## 说明
 
             - 打开 **设置 → 关于** 即可安装，或在下方下载对应平台安装包
             - Windows 建议安装 Git for Windows
-            - 详细说明见 \`docs/releases/desktop-v0.3.5.md\``;
+            - 详细说明见 \`docs/releases/desktop-v0.3.6.md\``;
 
             let release;
             try {

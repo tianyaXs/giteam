@@ -1277,15 +1277,14 @@ impl ProviderCatalog {
             // 域名判断，覆盖这类「id 像内置、实连第三方」的 provider。官方纯文本（deepseek
             // api.deepseek.com 等）base_url 在官方白名单→不乐观，按 pi 清单 [Text] 判。
             // 误乐观（端点真不支持图）由 service.rs image 降级兜底（provider 拒收→去图纯文本重试，不报错）。
-            // 第四轨：provider 路由缺省声明 Image（kimi-for-coding 的
-            // provider_metadata 路由 input=[text, image]）。0.3.4 及之前 seed/save
-            // 只写 {id,name}，旧用户 models.json 行缺 input 后内核回退路由缺省
-            // [text,image]，而 giteam 三轨全 miss（canonical id、官方域名、非
-            // is_removable）误判纯文本 → 注入"看不到图"提示。
+            // image_input 走 model_supports_images 单一事实源。giteam 语义与
+            // DSH 略有差异：乐观轨叠加在显式声明之上（第三方中转显式声明
+            // [text] 也按支持处理，0.3.4 产品行为，避免中转清单误标导致丢图）。
+            // 0.3.5 之前这里内联一套「三轨 || 第四轨」规则，与
+            // session_supports_images 的保险层判定漂移导致 kimi 发图误判纯文本，
+            // 是标题泄露根因链的第一环。
             image_input: model.input.contains(&pi::sdk::InputType::Image)
-                || is_removable_custom_provider_id(&model.provider)
-                || is_third_party_endpoint(&model.base_url)
-                || declared_input_types(None, &model.provider, &model.base_url).contains(&"image"),
+                || model_supports_images(None, &model.provider, &model.base_url),
             context_window: model.context_window,
             max_tokens: model.max_tokens,
             cost: Some(AgentModelCost {
@@ -1425,34 +1424,50 @@ fn allocate_openai_compatible_provider_id(
 /// `…/v1/messages` —— 剥掉 `/messages` 后请求 `…/v1/models`。Kimi Coding
 /// 等 Anthropic-messages 路由 provider 实际仍暴露该列表端点。
 /// 也兼容 legacy `https://api.kimi.com/coding`（无 `/v1`）。
-/// 按 giteam 的模态乐观规则生成 pi 模型 `input` 字段（DSH 语义：条目缺省
+/// giteam 模态乐观判定的唯一事实源（DSH 语义：声明 → 路由缺省 → 乐观推断）。
+///
+/// 所有 image 能力判定（to_model_info 的清单映射、save/seed 的 input 回填、
+/// service 的 session_supports_images 保险层）必须走这里，禁止各自内联一份
+/// 规则——0.3.5 的标题泄露正是「两处判定漂移」的产物。
+///
+/// 判定轨：
+/// ① `declared_input` 传 `Some` → 照声明判（物化/回填 models.json 场景）；
+/// ② 传 `None` → 路由缺省轨（kimi-for-coding 的 provider_metadata
+///    input=[text,image] 即内核实际回退值，别名 kimi-coding 同样命中）+
+///    giteam 乐观轨：自定义 provider（is_removable）或第三方 endpoint
+///    （base_url 非官方域名）按支持处理。乐观是产品选择（默认允许图片），
+///    误乐观由 service 层图片降级重试兜底（provider 拒收 → 去图纯文本重试，
+///    不报错）。清单映射场景需要「乐观叠加显式声明」时由调用方把声明结果与
+///    本函数（传 None）OR 起来。
+pub(crate) fn model_supports_images(
+    declared_input: Option<&[pi::sdk::InputType]>,
+    provider: &str,
+    base_url: &str,
+) -> bool {
+    match declared_input {
+        Some(types) => types.contains(&pi::sdk::InputType::Image),
+        None => {
+            // 路由缺省轨：pi 清单不标 Image 但 provider_metadata 路由声明
+            // [text, image] 的条目（kimi-for-coding），与内核实际回退一致。
+            pi::provider_metadata::provider_routing_defaults(provider)
+                .is_some_and(|routing| routing.input.contains(&pi::sdk::InputType::Image))
+                // 乐观轨：自定义/第三方端点默认按支持处理（产品选择）。
+                || is_removable_custom_provider_id(provider)
+                || is_third_party_endpoint(base_url)
+        }
+    }
+}
+
+/// 把模态判定结果物化成 pi models.json 的 `input` 数组（DSH 语义：条目缺省
 /// 才回退路由缺省，路由缺省缺省才是 [text]；giteam 无路由级缺省可写，所以
 /// 在生成 models.json 条目时直接落库，保证新用户连接第三方端点后新会话的
 /// 内核 image 能力与 `session_supports_images` 的乐观判定一致）。
-/// ① pi 清单明确标 image 的内置模型 → 保留 [text, image]；
-/// ② 自定义 openai-compatible provider（is_removable）→ 乐观 [text, image]；
-/// ③ 第三方 endpoint（base_url 非官方域名）→ 乐观 [text, image]；
-/// ④ 其余按 pi 目录（含 GLM-5 家族等）原样透传，绝不收窄。
-/// 误乐观由 service 层图片降级重试兜底。
 pub(crate) fn declared_input_types(
     known_input: Option<&[pi::sdk::InputType]>,
     provider: &str,
     base_url: &str,
 ) -> Vec<&'static str> {
-    let supports_images = match known_input {
-        Some(types) => types.contains(&pi::sdk::InputType::Image),
-        None => {
-            is_removable_custom_provider_id(provider)
-                || is_third_party_endpoint(base_url)
-                // 路由缺省轨：kimi-for-coding 这类「内置 provider 但 pi 清单不标
-                // Image、官方域名白名单 miss」的条目，provider_metadata 的路由
-                // input=[text, image] 即内核实际回退值，giteam 必须与之一致。
-                // 别名（kimi-coding）经 provider_metadata 同样命中。
-                || pi::provider_metadata::provider_routing_defaults(provider)
-                    .is_some_and(|routing| routing.input.contains(&pi::sdk::InputType::Image))
-        }
-    };
-    if supports_images {
+    if model_supports_images(known_input, provider, base_url) {
         vec!["text", "image"]
     } else {
         vec!["text"]
@@ -1660,6 +1675,35 @@ mod tests {
             declared_input_types(None, "kimi-coding", "https://api.kimi.com/coding"),
             vec!["text", "image"]
         );
+    }
+
+    #[test]
+    fn model_supports_images_single_source_of_truth() {
+        use pi::sdk::InputType;
+        // 声明轨：清单声明含 Image → 支持。
+        assert!(model_supports_images(
+            Some(&[InputType::Text, InputType::Image]),
+            "openai",
+            "https://api.openai.com/v1"
+        ));
+        // 声明轨：清单明确只有 text（deepseek 官方）→ 不支持，不叠加乐观。
+        assert!(!model_supports_images(
+            Some(&[InputType::Text]),
+            "deepseek",
+            "https://api.deepseek.com"
+        ));
+        // 路由缺省轨：条目缺声明时回查 pi 路由缺省（kimi-for-coding
+        // provider_metadata input=[text, image]），别名 kimi-coding 同样命中。
+        assert!(model_supports_images(
+            None,
+            "kimi-for-coding",
+            "https://api.kimi.com/coding/v1/messages"
+        ));
+        assert!(model_supports_images(None, "kimi-coding", "https://api.kimi.com/coding"));
+        // 乐观轨：第三方端点按支持处理（产品选择：默认允许图片）。
+        assert!(model_supports_images(None, "openai-compatible.indemind", "https://api.indemind.com/v1"));
+        // 官方内置厂商且无路由缺省 → 不乐观。
+        assert!(!model_supports_images(None, "deepseek", "https://api.deepseek.com"));
     }
 
     /// 端到端回归：新用户连接 OpenAI 兼容端点（/v1/models 发现）后，
