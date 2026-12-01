@@ -242,7 +242,79 @@ jobs:
           releaseName: Giteam ${{ needs.create-release.outputs.tag_name }}
           releaseDraft: false
           prerelease: false
-          includeUpdaterJson: true
+          # 各平台并发生成/上传同名 latest.json 会互相覆盖，Windows 更新已删
+          # 旧资产时还会撞 update-a-release-asset 404。这里只上传签名/安装包，
+          # 最后由 finalize-updater-json 统一合并三平台清单。
+          includeUpdaterJson: false
           updaterJsonPreferNsis: true
           # inline JSON，避免 tauri-action 把文件路径先当 JSON 解析
           args: ${{ matrix.args }} --config '{"build":{"beforeBuildCommand":""},"bundle":{"macOS":{"signingIdentity":"Giteam Desktop"}}}'
+
+  # tauri-action 的 latest.json 是全量文件；matrix 并发上传时会互相覆盖，
+  # 后续平台还可能尝试更新已被删除的旧资产并 404。所有平台完成后在这里
+  # 从 .sig 资产重新生成唯一的三平台合并清单。
+  finalize-updater-json:
+    name: Finalize updater manifest
+    needs:
+      - create-release
+      - publish
+    if: ${{ !cancelled() && needs.create-release.result == 'success' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Generate and upload merged latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_id='${{ needs.create-release.outputs.release_id }}'
+          tag='${{ needs.create-release.outputs.tag_name }}'
+          version="${tag#desktop-v}"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work/assets" --pattern '*.sig' --clobber
+
+          latest="$work/latest.json"
+          jq -n --arg version "$version" --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{version:$version,notes:"",pub_date:$pub_date,platforms:{}}' > "$latest"
+
+          add_platform() {
+            local key="$1"
+            local asset="$2"
+            local url="$3"
+            local signature
+            signature="$(find "$work/assets" -type f -name "$asset" -print -quit)"
+            if [ -z "$signature" ]; then
+              echo "::error::Missing updater signature asset: $asset"
+              exit 1
+            fi
+            jq --arg key "$key" --arg url "$url" --rawfile signature "$signature" \
+              '.platforms[$key] = {signature:$signature,url:$url}' \
+              "$latest" > "$latest.tmp" && mv "$latest.tmp" "$latest"
+          }
+
+          add_platform linux-x86_64 "Giteam_${version}_amd64.AppImage.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam_${version}_amd64.AppImage"
+          add_platform linux-x86_64-appimage "Giteam_${version}_amd64.AppImage.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam_${version}_amd64.AppImage"
+          add_platform linux-x86_64-deb "Giteam_${version}_amd64.deb.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam_${version}_amd64.deb"
+          add_platform linux-x86_64-rpm "Giteam-${version}-1.x86_64.rpm.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam-${version}-1.x86_64.rpm"
+          add_platform darwin-aarch64 "Giteam_aarch64.app.tar.gz.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam_aarch64.app.tar.gz"
+          add_platform darwin-aarch64-app "Giteam_aarch64.app.tar.gz.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam_aarch64.app.tar.gz"
+          add_platform windows-x86_64 "Giteam_${version}_x64-setup.exe.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam_${version}_x64-setup.exe"
+          add_platform windows-x86_64-setup.exe "Giteam_${version}_x64-setup.exe.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam_${version}_x64-setup.exe"
+          add_platform windows-x86_64-msi "Giteam_${version}_x64_en-US.msi.sig" "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/Giteam_${version}_x64_en-US.msi"
+
+          jq empty "$latest"
+
+          asset_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '.assets[]|select(.name=="latest.json")|.id')"
+          if [ -n "$asset_id" ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+          fi
+          gh api --method POST \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'Content-Type: application/octet-stream' \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?name=latest.json" \
+            --input "$latest"
