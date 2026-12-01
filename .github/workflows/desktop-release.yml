@@ -45,17 +45,16 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const name = `Giteam ${tag}`;
-            const body = `## 本版重点（0.3.6）
+            const body = `## 本版重点（0.3.7）
 
-            - 根修：图片能力通知改为结构化 runtime.notice 事件，不再拼进 system prompt；0.3.5 的标题泄露从源头消除
-            - 模态判定收敛单一事实源 model_supports_images，清单映射与会话保险层共用同一规则，消除判定漂移
-            - 条目缺 input 走三级判定：声明 → 路由缺省 → 乐观轨（第三方端点默认支持图片），与 DSH 继承链语义对齐
+            - 修复流式回复与结束后排版不一致：块间距不再因 Streamdown streaming 的 display:contents wrapper 丢失
+            - 按块元素自身声明 p / 列表 / 标题 / 代码块间距，首末块两种 DOM 结构统一剥离，输出过程到完成无视觉跳变
 
             ## 说明
 
             - 打开 **设置 → 关于** 即可安装，或在下方下载对应平台安装包
             - Windows 建议安装 Git for Windows
-            - 详细说明见 \`docs/releases/desktop-v0.3.6.md\``;
+            - 详细说明见 \`docs/releases/desktop-v0.3.7.md\``;
 
             let release;
             try {
