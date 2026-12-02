@@ -9,9 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::lock::Mutex as AsyncMutex;
-use pi::sdk::{
-    create_agent_session, AbortHandle, AgentSessionHandle, SessionOptions, ToolFactory,
-};
+use pi::sdk::{create_agent_session, AbortHandle, AgentSessionHandle, SessionOptions, ToolFactory};
 use thiserror::Error;
 
 use super::context_breakdown::{
@@ -201,11 +199,10 @@ fn wrap_asset_graph_digest(
 ) -> Option<String> {
     let graph = crate::asset_graph::attached(repo_path)?;
     let graph = graph.lock().ok()?;
-    let digest = graph.query().recent_changes_digest_filtered(
-        8,
-        exclude_session_id,
-        relevance_query,
-    );
+    let digest =
+        graph
+            .query()
+            .recent_changes_digest_filtered(8, exclude_session_id, relevance_query);
     (!digest.is_empty()).then_some(digest)
 }
 
@@ -468,11 +465,6 @@ impl PiAgentService {
         SERVICE.get_or_init(|| {
             let arc = Arc::new(Self::new_with_catalog(true));
             arc.bind_arc();
-            // 登记资产图谱全局抽取宿主：图谱挂载可能早于首个会话创建（面板
-            // rebuild 路径），host 可用性不能依赖挂载时机。
-            if let Some(host) = arc.asset_graph_subagent_host() {
-                crate::asset_graph::set_extraction_host(host);
-            }
             arc
         })
     }
@@ -1044,9 +1036,9 @@ impl PiAgentService {
             // 标题派生：pi SessionHeader 无标题字段，取首条用户消息摘要。
             // 派生结果缓存进 record（标题不会变），避免每次列表都全量解析消息。
             // 修复前派生的缓存可能带着附件 hint 文案：命中标记时作废并重派生。
-            let cached_title = self
-                .record_title(&live_id)
-                .filter(|title| !title.contains(super::runtime_context::ATTACHMENT_HINT_TITLE_MARKER));
+            let cached_title = self.record_title(&live_id).filter(|title| {
+                !title.contains(super::runtime_context::ATTACHMENT_HINT_TITLE_MARKER)
+            });
             let (title, live_messages) = match cached_title {
                 Some(title) => (Some(title), None),
                 None => {
@@ -1319,9 +1311,7 @@ impl PiAgentService {
         // 被动 digest **不**按本轮 prompt 做相关性裁剪——相关性每轮都变会触发
         // 新快照追加，制造大量冗余条目；按需检索仍走 asset_context 工具。
         let digest = (session.session_kind != "subagent")
-            .then(|| {
-                wrap_asset_graph_digest(&session.repo_path, Some(session_id), None)
-            })
+            .then(|| wrap_asset_graph_digest(&session.repo_path, Some(session_id), None))
             .flatten();
         // sandbox 策略文案随 permission preset 热切换：放 runtime 最前，跨轮 project 跳过重复写入。
         let sandbox_text = Some(
@@ -1343,9 +1333,9 @@ impl PiAgentService {
             .lock()
             .ok()
             .and_then(|records| {
-                records.get(session_id).map(|record| {
-                    (Some(record.provider.clone()), Some(record.model.clone()))
-                })
+                records
+                    .get(session_id)
+                    .map(|record| (Some(record.provider.clone()), Some(record.model.clone())))
             })
             .unwrap_or((None, None));
         let enabled_tools = session
@@ -1427,8 +1417,8 @@ impl PiAgentService {
                             }
                             if let Ok(pending_guard) = pending_context_breakdown.lock() {
                                 if let Some(pending) = pending_guard.as_ref() {
-                                    message.context_breakdown = Some(build_context_breakdown(
-                                        ContextBreakdownInput {
+                                    message.context_breakdown =
+                                        Some(build_context_breakdown(ContextBreakdownInput {
                                             repo_path: &breakdown_repo_path,
                                             enabled_tools: pending.enabled_tools.as_deref(),
                                             provider: pending.provider.as_deref(),
@@ -1440,8 +1430,7 @@ impl PiAgentService {
                                             summary: pending.summary.as_deref(),
                                             tool_schema_tokens: pending.tool_schema_tokens,
                                             billed_prompt: billed_prompt_tokens(&usage),
-                                        },
-                                    ));
+                                        }));
                                 }
                             }
                         }
@@ -1577,9 +1566,7 @@ impl PiAgentService {
                 .ok()
                 .and_then(|mut projection| projection.project(&runtime_snapshot_for_run));
             if let Some(content) = runtime_to_write {
-                if let Err(error) =
-                    write_runtime_context_snapshot(&handle, content).await
-                {
+                if let Err(error) = write_runtime_context_snapshot(&handle, content).await {
                     eprintln!("[pi-agent] sync runtime context failed: {error}");
                 }
             }
@@ -1623,10 +1610,14 @@ impl PiAgentService {
             // pi 会在出站消息里把 image block 替换成“不支持图片”占位符，模型
             // 实际收到了图却被告知看不到。这里把 giteam 的判定同步进内核；
             // 端点真不支持时仍走下方图片降级重试兜底。
-            sync_model_image_support(
-                &mut handle.session_mut().agent,
-                supports_images,
-            );
+            sync_model_image_support(&mut handle.session_mut().agent, supports_images);
+            // 根修：出站连续 user 合并（strict role-alternation 中转兼容）。
+            // 新会话第一轮出站形态是 [system, user(runtime_context Custom), user(正文)]，
+            // 中转合并连续 user 时只保留第一条 → 真正的问题丢失。这里在
+            // before_provider_request hook 层把 runtime_context 文本并入下一条
+            // user 前缀（<runtime_context> 围栏），落盘历史仍是持久 Custom。
+            // 每次 prompt 重装：pi 切换模型 / StreamOptions 每轮新建都会丢弃。
+            super::wire_normalizer::ensure_wire_normalizer(&mut handle.session_mut().agent);
             // 发送前清洗历史里的“空文本块”：pi 的 anthropic-messages convert 不过滤空 text
             // （pi src/providers/anthropic.rs convert_content_block_to_anthropic），流式占位/截断
             // 会留下 TextContent{text:""} 并落地进历史，下一轮原样发给 provider。
@@ -1672,10 +1663,8 @@ impl PiAgentService {
                     let attempt_future = async {
                         let result = if do_image_degraded {
                             // 图片降级重试：provider 拒收图片，去图用纯文本重发。
-                            let turn = handle.prompt_controlled(
-                                degraded_image_prompt.clone(),
-                                on_event_cb,
-                            );
+                            let turn = handle
+                                .prompt_controlled(degraded_image_prompt.clone(), on_event_cb);
                             await_controlled_turn(&session_for_run, turn).await
                         } else if retry_count == 0 {
                             match &content_blocks {
@@ -1734,20 +1723,15 @@ impl PiAgentService {
                             .map(ToString::to_string)
                             .unwrap_or_else(|| "Retry aborted".to_string()),
                     );
-                    break Err(attempt_result.err().unwrap_or_else(|| {
-                        pi::error::Error::session("aborted".to_string())
-                    }));
+                    break Err(attempt_result
+                        .err()
+                        .unwrap_or_else(|| pi::error::Error::session("aborted".to_string())));
                 }
 
                 // 外层：配额/鉴权立即失败；图片降级与 tool-id 溢出各试一次；
                 // 其余瞬时错误按 settings maxRetries 退避重试。
                 let should_retry = match &attempt_result {
-                    Ok(message)
-                        if matches!(
-                            message.stop_reason,
-                            pi::sdk::StopReason::Error
-                        ) =>
-                    {
+                    Ok(message) if matches!(message.stop_reason, pi::sdk::StopReason::Error) => {
                         let err_msg = message
                             .error_message
                             .clone()
@@ -1782,9 +1766,7 @@ impl PiAgentService {
                                 && transient
                         }
                     }
-                    Ok(message)
-                        if matches!(message.stop_reason, pi::sdk::StopReason::Aborted) =>
-                    {
+                    Ok(message) if matches!(message.stop_reason, pi::sdk::StopReason::Aborted) => {
                         final_error = message
                             .error_message
                             .clone()
@@ -1814,8 +1796,8 @@ impl PiAgentService {
                         }
                         let tool_overflow = is_tool_call_id_overflow_error(&err_str);
                         let product_special = image_unsup || tool_overflow;
-                        let transient = !is_quota_error(&err_str)
-                            && pi::failover::call_error_is_retryable(err);
+                        let transient =
+                            !is_quota_error(&err_str) && pi::failover::call_error_is_retryable(err);
                         final_error = Some(err_str.clone());
                         if is_quota_error(&err_str) {
                             false
@@ -1848,11 +1830,8 @@ impl PiAgentService {
                 }
 
                 retry_count += 1;
-                let delay_ms = product_retry_delay_ms(
-                    retry_base_delay_ms,
-                    retry_max_delay_ms,
-                    retry_count,
-                );
+                let delay_ms =
+                    product_retry_delay_ms(retry_base_delay_ms, retry_max_delay_ms, retry_count);
                 let error_message = final_error
                     .clone()
                     .unwrap_or_else(|| "Request error".to_string());
@@ -2140,9 +2119,10 @@ impl PiAgentService {
         session_id: &str,
         preset: &str,
     ) -> Result<String, PiAgentError> {
-        let parsed = super::permission_presets::PermissionPreset::parse(preset).ok_or_else(|| {
-            PiAgentError::Interaction(format!("unknown permission preset: {preset}"))
-        })?;
+        let parsed =
+            super::permission_presets::PermissionPreset::parse(preset).ok_or_else(|| {
+                PiAgentError::Interaction(format!("unknown permission preset: {preset}"))
+            })?;
         let session = self.get_session(session_id).await?;
         session.hub.set_permission_preset(parsed);
         self.persist_session_permission_preset(session_id, parsed)?;
@@ -2210,13 +2190,9 @@ impl PiAgentService {
         // 保险层：catalog 判 false 时（旧数据行缺 input、或显式声明 [text]），
         // 用同一事实源按路由缺省 + 乐观轨再判一次。kimi-for-coding 旧行由
         // 路由缺省轨命中；第三方中转由乐观轨命中。判定真 false 才丢弃图片。
-        super::providers::model_supports_images(
-            None,
-            info.provider.trim(),
-            info.base_url.trim(),
-        )
-        .then_some(true)
-        .or(Some(false))
+        super::providers::model_supports_images(None, info.provider.trim(), info.base_url.trim())
+            .then_some(true)
+            .or(Some(false))
     }
 
     /// 保存 provider 的 api key 到统一 vault（0600，原子写）。
@@ -3352,8 +3328,7 @@ async fn periodic_session_flush_loop(
     loop {
         interval.tick().await;
         let cx = pi::sdk::AgentCx::for_request();
-        let Ok(guard) =
-            asupersync::sync::OwnedMutexGuard::lock(session_arc.clone(), cx.cx()).await
+        let Ok(guard) = asupersync::sync::OwnedMutexGuard::lock(session_arc.clone(), cx.cx()).await
         else {
             continue;
         };
@@ -3505,10 +3480,7 @@ fn mime_from_image_path(path: &str) -> String {
 
 impl PiAgentService {
     /// 估计当前会话工具 schema 占用（内置 vs MCP），结果缓存在 ManagedSession。
-    async fn tool_schema_tokens_for(
-        &self,
-        session: &ManagedSession,
-    ) -> (u64, u64) {
+    async fn tool_schema_tokens_for(&self, session: &ManagedSession) -> (u64, u64) {
         if let Ok(guard) = session.tool_schema_tokens.lock() {
             if let Some(cached) = *guard {
                 return cached;
@@ -3551,11 +3523,7 @@ impl PiAgentService {
         tokens
     }
 
-    fn finalize_context_breakdown(
-        &self,
-        session: &ManagedSession,
-        message: &mut AgentMessage,
-    ) {
+    fn finalize_context_breakdown(&self, session: &ManagedSession, message: &mut AgentMessage) {
         let Some(usage) = message.usage.clone() else {
             return;
         };
@@ -4121,7 +4089,10 @@ mod runtime_prompt_tests {
         assert!(sandbox < digest);
         assert!(digest < policy);
         assert!(snapshot.ends_with("MODE_POLICY"));
-        assert_eq!(strip_runtime_context(&format!("USER\n\n{snapshot}")), "USER");
+        assert_eq!(
+            strip_runtime_context(&format!("USER\n\n{snapshot}")),
+            "USER"
+        );
     }
 
     #[test]
@@ -4488,11 +4459,7 @@ mod tests {
                 _options: &pi::sdk::StreamOptions,
             ) -> pi::sdk::Result<
                 std::pin::Pin<
-                    Box<
-                        dyn futures::Stream<
-                                Item = pi::sdk::Result<pi::sdk::StreamEvent>,
-                            > + Send,
-                    >,
+                    Box<dyn futures::Stream<Item = pi::sdk::Result<pi::sdk::StreamEvent>> + Send>,
                 >,
             > {
                 Err(pi::sdk::Error::provider("noop", "stream unused"))

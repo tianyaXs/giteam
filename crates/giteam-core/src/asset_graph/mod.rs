@@ -4,7 +4,7 @@
 //! - [`store`]：SQLite schema + 幂等批量写入
 //! - [`entity`]：语义实体身份（normalize → resolve → merge）
 //! - [`extract`]：确定性抽取（live 事件 → 事实；不调 LLM）
-//! - [`extraction`] / [`stage1`]：语义抽取（Codex 式：turn 入队，idle/startup 批处理）
+//! - [`extraction`] / [`stage1`]：历史语义抽取实现与查询兼容入口（触发线已移除）
 //! - [`replay`]：存量会话 JSONL → 事实（与 live 同一套规则）
 //! - [`query`]：检索/上下文构建（agent 工具与启动注入共用）
 //!
@@ -36,8 +36,6 @@ pub struct AssetGraph {
     repo_path: PathBuf,
     /// (session_id, run_id) → 累积器。run 结束后清理（事实已落库）。
     live: HashMap<(String, String), SessionAccumulator>,
-    /// 语义抽取宿主（PiAgentService 子代理）；None = 抽取禁用（纯过程层）。
-    subagent_host: Option<std::sync::Arc<dyn crate::pi_agent::SubagentHost>>,
 }
 
 impl AssetGraph {
@@ -52,17 +50,7 @@ impl AssetGraph {
             db,
             repo_path: canonical,
             live: HashMap::new(),
-            subagent_host: None,
         })
-    }
-
-    /// 注入子代理宿主（启用语义抽取）。
-    pub fn with_subagent_host(
-        mut self,
-        host: std::sync::Arc<dyn crate::pi_agent::SubagentHost>,
-    ) -> Self {
-        self.subagent_host = Some(host);
-        self
     }
 
     /// 存量回放：扫描该仓库的 pi-sessions 目录重建图谱（增量）。
@@ -107,9 +95,6 @@ impl AssetGraph {
             }
         ) {
             self.live.remove(&key);
-            if let Some(host) = current_extraction_host(&self.subagent_host) {
-                stage1::schedule_idle_stage1(host, self.db_path.clone(), self.repo_path.clone());
-            }
             return;
         }
 
@@ -124,53 +109,15 @@ impl AssetGraph {
             if let Err(error) = store::write_batch(&self.db, &batch) {
                 eprintln!("[asset-graph] write batch failed: {error}");
             }
-            // 语义抽取（Codex 式 Stage-1）：turn 边界只入队非真空内容，
-            // **价值判定交给抽取 agent**（idle/startup 后跑）；热路径不调 LLM、不闪 UI。
-            let is_turn_end = matches!(
-                envelope.event,
-                crate::pi_agent::AgentEvent::TurnCompleted { .. }
-            );
-            let is_extraction_child = extraction::is_extract_session(&key.0);
-            if is_turn_end && !is_extraction_child {
-                let mut input = acc.take_extraction_input(envelope.timestamp_ms, envelope.sequence);
-                if input.repo_path.is_empty() {
-                    input.repo_path = self.repo_path.to_string_lossy().to_string();
-                }
-                if let Some(host) = current_extraction_host(&self.subagent_host) {
-                    if let Some(snap) = host.extraction_parent_snapshot(&input.session_id) {
-                        if input.provider.is_none() {
-                            input.provider = snap.provider;
-                        }
-                        if input.model.is_none() {
-                            input.model = snap.model;
-                        }
-                        if input.thinking.is_none() {
-                            input.thinking = snap.thinking;
-                        }
-                    }
-                }
-                if input.should_enqueue() {
-                    if let Err(error) = stage1::enqueue_job(&self.db, &input) {
-                        eprintln!("[asset-graph] enqueue extraction job failed: {error}");
-                    }
-                }
-            }
             if matches!(
                 envelope.event,
                 crate::pi_agent::AgentEvent::RunCompleted
                     | crate::pi_agent::AgentEvent::RunFailed { .. }
             ) {
                 // 同一 session 串行 run；终态时清掉该会话全部 live 占位（防御 run_id 偏差）。
+                // 语义抽取线已砍：记忆写入改由 agent 的 memory_write 工具自主承担。
                 self.live
                     .retain(|(session_id, _), _| session_id != &envelope.session_id);
-                // Run 结束后 debounce Stage-1（排除仍 live 的会话）。
-                if let Some(host) = current_extraction_host(&self.subagent_host) {
-                    stage1::schedule_idle_stage1(
-                        host,
-                        self.db_path.clone(),
-                        self.repo_path.clone(),
-                    );
-                }
             }
         }
     }
@@ -179,12 +126,6 @@ impl AssetGraph {
     #[must_use]
     pub fn live_session_keys(&self) -> Vec<(String, String)> {
         self.live.keys().cloned().collect()
-    }
-
-    /// 语义抽取宿主（重建时保留注入用）。
-    #[must_use]
-    pub fn subagent_host(&self) -> Option<std::sync::Arc<dyn crate::pi_agent::SubagentHost>> {
-        self.subagent_host.clone()
     }
 
     /// 查询句柄（只读借用）。
@@ -254,51 +195,6 @@ fn migrate_sqlite_bundle(from_db: &Path, to_db: &Path) -> Result<(), String> {
 
 type GraphMap = Arc<Mutex<HashMap<PathBuf, Arc<Mutex<AssetGraph>>>>>;
 
-/// 全局抽取宿主注册表：service 启动时登记，图谱实例挂载晚于/早于 service
-/// 都不再影响抽取可用性（挂载时机不该决定 host 注入）。
-fn extraction_host() -> &'static Mutex<Option<std::sync::Arc<dyn crate::pi_agent::SubagentHost>>> {
-    static HOST: OnceLock<Mutex<Option<std::sync::Arc<dyn crate::pi_agent::SubagentHost>>>> =
-        OnceLock::new();
-    HOST.get_or_init(|| Mutex::new(None))
-}
-
-/// 登记/替换全局抽取宿主（PiAgentService 单例启动时调用），并 kick 已挂载仓库的 Stage-1。
-pub fn set_extraction_host(host: std::sync::Arc<dyn crate::pi_agent::SubagentHost>) {
-    if let Ok(mut slot) = extraction_host().lock() {
-        *slot = Some(host.clone());
-    }
-    // 宿主后挂上时，消化此前堆积的 pending。
-    let attached_repos: Vec<(PathBuf, PathBuf)> = graphs()
-        .lock()
-        .ok()
-        .map(|map| {
-            map.values()
-                .filter_map(|graph| {
-                    let g = graph.lock().ok()?;
-                    Some((g.db_path().to_path_buf(), g.repo_path.clone()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    for (db_path, repo_path) in attached_repos {
-        stage1::kick_stage1(
-            host.clone(),
-            db_path,
-            repo_path,
-            stage1::Stage1Trigger::Startup,
-        );
-    }
-}
-
-/// 当前可用的抽取宿主：实例级注入优先，回落全局注册表。
-fn current_extraction_host(
-    instance_host: &Option<std::sync::Arc<dyn crate::pi_agent::SubagentHost>>,
-) -> Option<std::sync::Arc<dyn crate::pi_agent::SubagentHost>> {
-    instance_host
-        .clone()
-        .or_else(|| extraction_host().lock().ok().and_then(|slot| slot.clone()))
-}
-
 fn graphs() -> &'static GraphMap {
     static GRAPHS: OnceLock<GraphMap> = OnceLock::new();
     GRAPHS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
@@ -330,37 +226,18 @@ pub fn attach_repo(repo_path: &Path) -> Result<(usize, usize), String> {
 }
 
 /// 同 [`attach_repo`]，但注入子代理宿主启用 Stage-1 语义抽取，并 kick startup 扫描。
+/// 兼容入口（语义抽取线已砍）：与 `attach_repo` 等价。
+/// 独立抽取 LLM 请求已移除，记忆写入由 agent 的 `memory_write` 工具承担。
 pub fn attach_repo_with_extraction(
     repo_path: &Path,
-    host: std::sync::Arc<dyn crate::pi_agent::SubagentHost>,
+    _host: std::sync::Arc<dyn crate::pi_agent::SubagentHost>,
 ) -> Result<(usize, usize), String> {
-    let mut graph = AssetGraph::open(repo_path)?.with_subagent_host(host.clone());
-    let stats = graph.replay_backlog();
-    let db_path = graph.db_path().to_path_buf();
-    let repo = graph.repo_path.clone();
-    attach(graph);
-    // Codex：挂载/新会话启动时消化跨会话 pending backlog（排除 live session）。
-    stage1::kick_stage1(host, db_path, repo, stage1::Stage1Trigger::Startup);
-    Ok(stats)
+    attach_repo(repo_path)
 }
 
-/// 重新挂载（重建索引用）：保留已挂载实例的抽取宿主——直接 attach_repo
-/// 会把带 host 的实例换成裸实例，语义抽取在第一次重建后静默停止。
+/// 重新挂载（重建索引用）：与 `attach_repo` 等价（抽取宿主概念已移除）。
 pub fn reattach_repo(repo_path: &Path) -> Result<(usize, usize), String> {
-    let host =
-        attached(repo_path).and_then(|graph| graph.lock().ok().and_then(|g| g.subagent_host()));
-    let mut graph = AssetGraph::open(repo_path)?;
-    let db_path = graph.db_path().to_path_buf();
-    let repo = graph.repo_path.clone();
-    if let Some(host) = host.clone() {
-        graph = graph.with_subagent_host(host);
-    }
-    let stats = graph.replay_backlog();
-    attach(graph);
-    if let Some(host) = host {
-        stage1::kick_stage1(host, db_path, repo, stage1::Stage1Trigger::Startup);
-    }
-    Ok(stats)
+    attach_repo(repo_path)
 }
 
 /// `pi_agent::events::publish_event` 的转发入口。任何失败（含 panic）静默：

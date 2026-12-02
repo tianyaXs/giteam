@@ -24,6 +24,7 @@ mod service;
 mod skills;
 mod subagents;
 mod tools;
+mod wire_normalizer;
 
 /// giteam 数据根目录（~/.giteam 或 $GITEAM_HOME）：桌面端日志落盘等用。
 pub fn giteam_data_dir() -> Option<std::path::PathBuf> {

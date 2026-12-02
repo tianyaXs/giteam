@@ -80,6 +80,7 @@ pub fn default_system_prompt(enabled_tools: Option<&[String]>) -> String {
         ("asset_search", "Locate asset-graph nodes (files, commands, errors, sessions, commits) by text. Use it to pin down exact names before asset_context when your task description is vague."),
         ("asset_precedents", "Find how similar errors were resolved in past sessions (error text in, fix action + session intent out). Error numbers are normalized, so line numbers do not need to match."),
         ("asset_trace", "Trace the path between two memory nodes (session/decision/file/error/commit). ONE call returns the hop list — do not reconstruct with asset_search. Use for 'how did X become Y' / what a session did to a file."),
+        ("memory_write", "Persist durable cross-session memory to the repo knowledge graph. Call after the user settles a lasting preference, a key decision/fact, or an unresolved task — not for social chatter; always include a short session_intent title in the user's language."),
     ];
 
     // question / todowrite / web_* / task 是否启用：默认全量时启用，或用户显式包含（与 GiteamToolFactory 判断一致）。
@@ -94,8 +95,10 @@ pub fn default_system_prompt(enabled_tools: Option<&[String]>) -> String {
     let computer_use_enabled =
         enabled_tools.is_none() || tools.iter().any(|tool| tool == "computer_use");
     let task_enabled = enabled_tools.is_none() || tools.iter().any(|tool| tool == "task");
-    let asset_graph_enabled =
-        enabled_tools.is_none() || tools.iter().any(|tool| tool == "asset_context");
+    let asset_graph_enabled = enabled_tools.is_none()
+        || tools
+            .iter()
+            .any(|tool| tool == "asset_context" || tool == "memory_write");
     let bash_background_enabled =
         enabled_tools.is_none() || tools.iter().any(|tool| tool == "bash");
     let has_tool = |name: &str| {
@@ -117,6 +120,7 @@ pub fn default_system_prompt(enabled_tools: Option<&[String]>) -> String {
             || name == "asset_search"
             || name == "asset_precedents"
             || name == "asset_trace"
+            || name == "memory_write"
         {
             asset_graph_enabled
         } else if name == "bash_output" || name == "kill_shell" {
@@ -253,7 +257,7 @@ pub fn default_system_prompt(enabled_tools: Option<&[String]>) -> String {
             "Vague target names → asset_search, then asset_context. Path / 'how did X become Y' → asset_trace (do not chain search manually).",
         );
         memory.push(
-            "Focused error lookup → asset_precedents. Never grep .giteam session JSONL for memory — the graph is faster and intent-linked. Semantic extraction may lag one turn after a write.",
+            "Focused error lookup → asset_precedents. Never grep .giteam session JSONL for memory — the graph is faster and intent-linked. When the user settles a lasting preference, key decision, or unresolved task, record it with memory_write (skip chatter and facts already in GITEAM.md/AGENTS.md).",
         );
     }
 

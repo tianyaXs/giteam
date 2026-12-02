@@ -12,6 +12,7 @@ mod command_safety;
 mod computer_use;
 mod edit_guard;
 mod mcp;
+mod memory_write;
 pub mod office;
 mod question;
 mod shell_resolver;
@@ -82,6 +83,7 @@ pub use browser_use::BrowserUseTool;
 pub use computer_use::ComputerUseTool;
 pub use edit_guard::{EditGuardTool, ReadRecorderTool};
 pub use mcp::McpTool;
+pub use memory_write::MemoryWriteTool;
 pub use office::{
     EditDocxTool, EditPptxTool, EditXlsxTool, ReadDocxTool, ReadPptxTool, ReadXlsxTool,
     WriteDocxTool, WritePptxTool, WriteXlsxTool,
@@ -180,7 +182,11 @@ impl GiteamToolFactory {
             tools.iter().any(|tool| {
                 matches!(
                     tool.as_str(),
-                    "asset_context" | "asset_search" | "asset_trace" | "asset_precedents"
+                    "asset_context"
+                        | "asset_search"
+                        | "asset_trace"
+                        | "asset_precedents"
+                        | "memory_write"
                 )
             })
         });
@@ -353,6 +359,8 @@ impl ToolFactory for GiteamToolFactory {
             registry.push(Box::new(AssetSearchTool::new(cwd.to_path_buf())));
             registry.push(Box::new(AssetPrecedentsTool::new(cwd.to_path_buf())));
             registry.push(Box::new(AssetTraceTool::new(cwd.to_path_buf())));
+            // agent 自主记忆写入（只写 ~/.giteam 记忆库，Read 免审批）。
+            registry.push(Box::new(MemoryWriteTool::new(cwd.to_path_buf())));
         }
         if self.todo_enabled || wants_todo {
             registry.push(Box::new(TodoTool::new()));
