@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! 用真实 catalog 复现 list_sessions：打印后端实际返回的会话列表，
 //! 以及恢复失败的会话（list_sessions 的恢复循环会逐条记 stderr）。
 

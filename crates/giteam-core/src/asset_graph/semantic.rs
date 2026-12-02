@@ -19,7 +19,7 @@
 //! 关系类型映射 semantica RELATIONSHIP_TYPES（affects≈AFFECTS、
 //! pattern_of≈CAUSES、similar_to≈SIMILAR_TO、located_in≈LOCATED_IN）。
 //!
-//! 写入路径：extract 子代理输出的 JSON → [`parse_extraction`] →
+//! 写入路径：agent `memory_write` 工具入参 → [`parse_extraction`] →
 //! [`semantic_batch`]（复用 store::FactBatch，语义节点 type 前缀
 //! `sem:` 与过程层隔离；幂等由 store 的 upsert 保证）。
 

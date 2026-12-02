@@ -60,12 +60,6 @@ type SubgraphEdge = { srcId: string; dstId: string; edgeType: string; timestampM
 
 type SubgraphView = { center: string; nodes: SubgraphNode[]; edges: SubgraphEdge[] };
 
-type ExtractionQueue = {
-  pending: number;
-  claimed: number;
-  updatedAtMs: number;
-};
-
 
 // ---------- 主题感知调色板 ----------
 
@@ -1538,15 +1532,6 @@ function AssetGraphPanelInner({
   /** 仅全量重建时递增；增量 merge 只改 view，不 bump，避免 WebGL 整图重装。 */
   const [sceneEpoch, setSceneEpoch] = useState(0);
   const bumpScene = useCallback(() => setSceneEpoch((n) => n + 1), []);
-  const [queue, setQueue] = useState<ExtractionQueue | null>(null);
-  /** 本波次完成数/总数：只增不减；中途新入队只抬高 total，不把 done 打回 0。 */
-  const [queueProgress, setQueueProgress] = useState({ done: 0, total: 0 });
-  const queueProgressRef = useRef({ done: 0, total: 0 });
-  /** 队列刚清空时短暂展示「已沉淀」，避免轮询窗口里完全看不到反馈。 */
-  const [queueSettled, setQueueSettled] = useState(false);
-  const queueSettledRef = useRef(false);
-  const queueUpdatedAtRef = useRef(0);
-  const queueSettleTimerRef = useRef<number | null>(null);
   const mergeInflightRef = useRef(false);
   const pendingMergeViewRef = useRef<SubgraphView | null>(null);
   const sceneEverReadyRef = useRef(false);
@@ -1726,161 +1711,6 @@ function AssetGraphPanelInner({
   }, [sceneEpoch, deferForContent, repoPath]);
 
 
-  // 抽取队列：有活才显示顶栏；进度变化时增量并入新节点（不整图重建）。
-  // 故意不绑 deferForContent：会话 hydration 只应推迟重图，不应清空/停掉队列指示。
-  useEffect(() => {
-    if (!IS_TAURI || !repoPath) {
-      setQueue(null);
-      queueProgressRef.current = { done: 0, total: 0 };
-      setQueueProgress({ done: 0, total: 0 });
-      queueSettledRef.current = false;
-      setQueueSettled(false);
-      queueUpdatedAtRef.current = 0;
-      return;
-    }
-    let cancelled = false;
-    const pathAt = repoPath;
-    let prevActive = -1;
-    let timer: number | null = null;
-
-    const clearSettleTimer = () => {
-      if (queueSettleTimerRef.current != null) {
-        window.clearTimeout(queueSettleTimerRef.current);
-        queueSettleTimerRef.current = null;
-      }
-    };
-
-    const mergeLatestGraph = async () => {
-      if (cancelled || mergeInflightRef.current || drilled) return;
-      mergeInflightRef.current = true;
-      try {
-        const result = await invoke<SubgraphView>("asset_graph_full", {
-          repoPath: pathAt,
-          limit: 1000,
-          compact: true,
-          fromMs: dateRangeRef.current.fromMs ?? null,
-          toMs: dateRangeRef.current.toMs ?? null,
-        });
-        if (cancelled || repoPathRef.current !== pathAt) return;
-        const normalized: SubgraphView = {
-          center: result?.center ?? "",
-          nodes: result?.nodes ?? [],
-          edges: result?.edges ?? [],
-        };
-        if (normalized.nodes.length === 0) return;
-        viewRef.current = normalized;
-        if (focusApiRef.current?.mergeView) {
-          focusApiRef.current.mergeView(normalized);
-          pendingMergeViewRef.current = null;
-          startTransition(() => setView(normalized));
-        } else {
-          pendingMergeViewRef.current = normalized;
-        }
-        try {
-          const summary = await invoke<GraphCounts>("asset_graph_summary", { repoPath: pathAt });
-          if (!cancelled && repoPathRef.current === pathAt) setCounts(summary);
-        } catch {
-          /* ignore */
-        }
-      } catch (error) {
-        console.warn("[asset-graph] incremental merge failed", error);
-      } finally {
-        mergeInflightRef.current = false;
-      }
-    };
-
-    const scheduleNext = (active: number) => {
-      if (cancelled) return;
-      if (timer != null) window.clearTimeout(timer);
-      // 有活时加快轮询，避免「沉淀」窗口被 2s 间隔漏掉。
-      const delay = active > 0 ? 800 : 2000;
-      timer = window.setTimeout(() => {
-        void tick();
-      }, delay);
-    };
-
-    const tick = async () => {
-      if (cancelled || repoPathRef.current !== pathAt) return;
-      let active = 0;
-      try {
-        const q = await invoke<ExtractionQueue>("asset_graph_extraction_queue", {
-          repoPath: pathAt,
-        });
-        if (cancelled || repoPathRef.current !== pathAt) return;
-        const pending = Number(q?.pending) || 0;
-        const claimed = Number(q?.claimed) || 0;
-        const updatedAtMs = Number(q?.updatedAtMs) || 0;
-        active = pending + claimed;
-        const updatedAdvanced = updatedAtMs > queueUpdatedAtRef.current;
-        const activeDropped = prevActive > 0 && active < prevActive;
-
-        if (active > 0) {
-          clearSettleTimer();
-          queueSettledRef.current = false;
-          setQueueSettled(false);
-          setQueue({ pending, claimed, updatedAtMs });
-          // 进度：完成数只随 active 下降累加；新任务入队只抬高 total。
-          let { done, total } = queueProgressRef.current;
-          if (prevActive <= 0) {
-            done = 0;
-            total = active;
-          } else if (active < prevActive) {
-            done += prevActive - active;
-            total = Math.max(total, done + active);
-          } else if (active > prevActive) {
-            total = Math.max(total, done + active);
-          }
-          queueProgressRef.current = { done, total };
-          setQueueProgress({ done, total });
-        } else if (prevActive > 0) {
-          // 刚抽完：短暂留「已沉淀」，再隐藏。
-          const finished = Math.max(
-            queueProgressRef.current.total,
-            queueProgressRef.current.done + prevActive,
-          );
-          queueProgressRef.current = { done: finished, total: finished };
-          setQueueProgress({ done: finished, total: finished });
-          setQueue(null);
-          queueSettledRef.current = true;
-          setQueueSettled(true);
-          clearSettleTimer();
-          queueSettleTimerRef.current = window.setTimeout(() => {
-            if (cancelled) return;
-            queueSettledRef.current = false;
-            setQueueSettled(false);
-            queueProgressRef.current = { done: 0, total: 0 };
-            setQueueProgress({ done: 0, total: 0 });
-          }, 2400);
-        } else if (!queueSettledRef.current) {
-          setQueue(null);
-        }
-
-        if (updatedAdvanced || activeDropped || (prevActive <= 0 && active > 0)) {
-          if (updatedAdvanced) queueUpdatedAtRef.current = updatedAtMs;
-          void mergeLatestGraph();
-        }
-
-        prevActive = active;
-      } catch (error) {
-        console.warn("[asset-graph] extraction queue poll failed", error);
-        if (!cancelled) {
-          setQueue(null);
-          queueProgressRef.current = { done: 0, total: 0 };
-          setQueueProgress({ done: 0, total: 0 });
-          queueSettledRef.current = false;
-          setQueueSettled(false);
-        }
-      }
-      scheduleNext(active);
-    };
-
-    void tick();
-    return () => {
-      cancelled = true;
-      if (timer != null) window.clearTimeout(timer);
-      clearSettleTimer();
-    };
-  }, [repoPath, drilled, bumpScene]);
 
 
 
@@ -2158,43 +1988,6 @@ function AssetGraphPanelInner({
                   <span className="hidden tabular-nums text-[10px] text-muted-foreground sm:inline">
                     {counts.nodes} · {counts.edges}
                   </span>
-                ) : null}
-                {queue && queue.pending + queue.claimed > 0 ? (
-                  <div className="pointer-events-none flex items-center gap-2 rounded-full border border-border/50 bg-muted/30 px-2.5 py-0.5">
-                    <span className="relative flex size-1.5">
-                      <span className="absolute inset-0 animate-pulse rounded-full bg-foreground/50" />
-                      <span className="relative size-1.5 rounded-full bg-foreground/80" />
-                    </span>
-                    <span className="text-[11px] font-medium text-foreground/90">沉淀中</span>
-                    <span className="text-[10px] tabular-nums text-muted-foreground">
-                      {queueProgress.done}/{Math.max(queueProgress.total, queueProgress.done)}
-                    </span>
-                    <span className="h-0.5 w-12 overflow-hidden rounded-full bg-muted">
-                      <span
-                        className="block h-full rounded-full bg-foreground/55 transition-[width] duration-500 ease-out"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            Math.round(
-                              (queueProgress.done /
-                                Math.max(1, queueProgress.total, queueProgress.done)) *
-                                100,
-                            ),
-                          )}%`,
-                        }}
-                      />
-                    </span>
-                    {queue.claimed > 0 ? (
-                      <span className="text-[10px] text-muted-foreground">写入中</span>
-                    ) : (
-                      <span className="text-[10px] text-muted-foreground">排队 {queue.pending}</span>
-                    )}
-                  </div>
-                ) : queueSettled ? (
-                  <div className="pointer-events-none flex items-center gap-1.5 rounded-full border border-border/40 bg-muted/20 px-2.5 py-0.5">
-                    <span className="size-1.5 rounded-full bg-foreground/40" />
-                    <span className="text-[11px] font-medium text-foreground/80">已沉淀</span>
-                  </div>
                 ) : null}
                 <Button
                   type="button"

@@ -109,7 +109,7 @@ pub fn parse_session_jsonl(repo_path: &str, text: &str) -> Option<ReplayOutcome>
                         // 抽取子代理会话（管道内部）不进图谱。
                         if content
                             .trim_start()
-                            .starts_with(super::extraction::EXTRACTION_USER_PROMPT_PREFIX)
+                            .starts_with(super::query::EXTRACTION_USER_PROMPT_PREFIX)
                         {
                             return None;
                         }

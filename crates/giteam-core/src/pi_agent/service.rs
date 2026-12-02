@@ -446,8 +446,6 @@ pub struct PiAgentService {
     os_controller: Mutex<super::os_controller::SharedOsController>,
     /// `global()` / `bind_arc` 写入，供 TaskTool 的 SubagentHost 升级回 Arc。
     self_weak: Mutex<Option<Weak<PiAgentService>>>,
-    /// 旁路抽取串行锁：parent_session_id → 锁。同父多轮抽取排队，避免并发打爆 provider。
-    extract_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// session_id → 最近一次 restore 失败（模型缺失 / API Key 等）。
     restore_failures: Mutex<HashMap<String, RestoreFailure>>,
 }
@@ -520,7 +518,6 @@ impl PiAgentService {
             browser_controller: Mutex::new(None),
             os_controller: Mutex::new(None),
             self_weak: Mutex::new(None),
-            extract_locks: Mutex::new(HashMap::new()),
             restore_failures: Mutex::new(HashMap::new()),
         };
         if catalog_dirty {
@@ -741,20 +738,13 @@ impl PiAgentService {
         let hub = Arc::new(InteractionHub::new(Arc::clone(&self.interactions)));
         // 绑定仓库并加载项目级权限规则（.giteam/permissions.json），使持久化规则随会话生效。
         hub.set_repo_path(repo_path.clone());
-        // 仓库资产图谱：会话创建即挂载（打开 + 增量回放存量会话），并注入
-        // 子代理宿主启用 turn 级语义抽取（继承会话 provider/model；host 不可用
-        // 时退化为仅过程层）。等待挂载完成再建会话，保证首个 turn 的事件不丢；
+        // 仓库资产图谱：会话创建即挂载（打开 + 增量回放存量会话）。
+        // 等待挂载完成再建会话，保证首个 turn 的事件不丢；
         // 失败只记日志——图谱是旁路能力，绝不阻塞会话创建。
         if crate::asset_graph::attached(&repo_path).is_none() {
-            let host = self.subagent_host_for(&session_kind);
             let graph_repo = repo_path.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let result = match host {
-                    Some(host) => {
-                        crate::asset_graph::attach_repo_with_extraction(&graph_repo, host)
-                    }
-                    None => crate::asset_graph::attach_repo(&graph_repo),
-                };
+                let result = crate::asset_graph::attach_repo(&graph_repo);
                 match result {
                     Ok((indexed, skipped)) => {
                         eprintln!(
@@ -2596,12 +2586,6 @@ impl PiAgentService {
         summaries
     }
 
-    /// 资产图谱语义抽取用的子代理宿主（主会话级 host；服务不可用时 None）。
-    #[must_use]
-    pub fn asset_graph_subagent_host(&self) -> Option<Arc<dyn SubagentHost>> {
-        self.subagent_host_for("primary")
-    }
-
     /// 主会话注入 SubagentHost；子 agent（session_kind=subagent）不注入，禁止再委派。
     fn subagent_host_for(&self, session_kind: &str) -> Option<Arc<dyn SubagentHost>> {
         if session_kind == "subagent" {
@@ -2817,201 +2801,6 @@ impl PiAgentService {
                 Err(error)
             }
         }
-    }
-
-    /// 旁路语义抽取：ephemeral 无工具 session + 单次 prompt。
-    /// 不进 catalog、不投影 subagent.*；slug 稳定靠 prompt 注入已有实体。
-    fn resolve_extraction_parent_meta(
-        &self,
-        parent_session_id: &str,
-        fallback: Option<&super::subagents::ExtractionCompletionFallback>,
-    ) -> Result<
-        (
-            PathBuf,
-            PathBuf,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ),
-        PiAgentError,
-    > {
-        let fb = fallback.filter(|f| !f.repo_path.trim().is_empty());
-        let fb_has_provider = fb.is_some_and(|f| {
-            f.provider.as_ref().is_some_and(|s| !s.trim().is_empty())
-                && f.model.as_ref().is_some_and(|s| !s.trim().is_empty())
-        });
-        if fb_has_provider {
-            let fb = fb.expect("checked");
-            let repo_path = PathBuf::from(&fb.repo_path);
-            let session_dir =
-                crate::pi_agent::pi_sessions_dir_for_repo(&repo_path).unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("giteam-extract-{parent_session_id}"))
-                });
-            return Ok((
-                repo_path,
-                session_dir,
-                fb.provider.clone(),
-                fb.model.clone(),
-                fb.thinking.clone(),
-            ));
-        }
-        if let Ok(records) = self.records.lock() {
-            if let Some(record) = records.get(parent_session_id) {
-                return Ok((
-                    record.repo_path.clone(),
-                    record.session_dir.clone(),
-                    (!record.provider.is_empty()).then_some(record.provider.clone()),
-                    (!record.model.is_empty()).then_some(record.model.clone()),
-                    record.thinking.clone(),
-                ));
-            }
-        }
-        if let Some(fb) = fb {
-            let repo_path = PathBuf::from(&fb.repo_path);
-            let session_dir =
-                crate::pi_agent::pi_sessions_dir_for_repo(&repo_path).unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("giteam-extract-{parent_session_id}"))
-                });
-            let provider = fb.provider.clone().filter(|s| !s.trim().is_empty());
-            let model = fb.model.clone().filter(|s| !s.trim().is_empty());
-            return Ok((repo_path, session_dir, provider, model, fb.thinking.clone()));
-        }
-        Err(PiAgentError::SessionNotFound(parent_session_id.to_string()))
-    }
-
-    /// Stage-1 入队时快照父会话 provider/model/repo（父 session 销毁后仍可抽）。
-    #[must_use]
-    pub fn extraction_parent_snapshot(
-        &self,
-        parent_session_id: &str,
-    ) -> Option<super::subagents::ExtractionCompletionFallback> {
-        let record = self.records.lock().ok()?.get(parent_session_id).cloned()?;
-        Some(super::subagents::ExtractionCompletionFallback {
-            repo_path: record.repo_path.to_string_lossy().into_owned(),
-            provider: (!record.provider.is_empty()).then_some(record.provider),
-            model: (!record.model.is_empty()).then_some(record.model),
-            thinking: record.thinking,
-        })
-    }
-
-    pub async fn run_extraction_completion(
-        &self,
-        request: super::subagents::ExtractionCompletionRequest,
-    ) -> Result<super::subagents::ExtractionCompletionResult, PiAgentError> {
-        let started = Instant::now();
-        ensure_agent_http_timeout();
-
-        let extract_lock = self
-            .extract_locks
-            .lock()
-            .ok()
-            .map(|mut map| {
-                Arc::clone(
-                    map.entry(request.parent_session_id.clone())
-                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-                )
-            })
-            .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
-        let _queue_guard = extract_lock.lock().await;
-
-        let parent_meta = self.resolve_extraction_parent_meta(
-            &request.parent_session_id,
-            request.fallback.as_ref(),
-        )?;
-        let (repo_path, session_dir, provider, model, thinking) = parent_meta;
-
-        let mut config = PiSessionConfig::persistent(repo_path.clone(), session_dir);
-        config.no_session = true;
-        config.session_path = None;
-        config.provider = provider;
-        config.model = model;
-        config.thinking = thinking;
-        config.enabled_tools = Some(Vec::new());
-        config.max_tool_iterations = Some(1);
-        config.system_prompt = Some(super::subagents::build_extract_system_prompt(Some(
-            repo_path.to_string_lossy().as_ref(),
-        )));
-        config.append_system_prompt = None;
-        config.parent_session_id = Some(request.parent_session_id.clone());
-        config.parent_tool_call_id = Some(request.extraction_id.clone());
-        config.session_kind = "subagent".to_string();
-
-        let child = self.create_session(config).await?;
-        let child_session_id = child.session_id.clone();
-        crate::asset_graph::extraction::register_extract_session(&child_session_id);
-        eprintln!(
-            "[pi-agent] extract completion: parent {} → ephemeral {child_session_id}",
-            request.parent_session_id
-        );
-
-        let child_run_id = format!(
-            "extract-{}-{}",
-            sanitize_run_id_fragment(&request.extraction_id),
-            now_ms()
-        );
-        let last_progress = Arc::new(Mutex::new(Instant::now()));
-        let sink: AgentEventSink = {
-            let last_progress = Arc::clone(&last_progress);
-            Arc::new(move |envelope: AgentEventEnvelope| {
-                if marks_subagent_progress(&envelope.event) {
-                    if let Ok(mut guard) = last_progress.lock() {
-                        *guard = Instant::now();
-                    }
-                }
-            })
-        };
-
-        let prompt_future = self.prompt(
-            &child_session_id,
-            &child_run_id,
-            request.prompt.clone(),
-            Vec::new(),
-            sink,
-        );
-        let wall = super::subagents::extract_timeout_secs();
-        let result = {
-            tokio::pin!(prompt_future);
-            loop {
-                tokio::select! {
-                    inner = &mut prompt_future => break inner,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                        let idle = last_progress
-                            .lock()
-                            .map(|guard| guard.elapsed())
-                            .unwrap_or_default();
-                        let stalled = idle >= Duration::from_secs(30);
-                        let wall_hit = wall.is_some_and(|limit| started.elapsed() >= limit);
-                        if !stalled && !wall_hit {
-                            continue;
-                        }
-                        let _ = self.abort(&child_run_id);
-                        let message = if stalled {
-                            "Extraction completion stalled for 30s with no stream progress."
-                                .to_string()
-                        } else {
-                            let secs = wall.map(|d| d.as_secs()).unwrap_or(0);
-                            format!(
-                                "Extraction completion timed out after {secs}s. \
-                                 Raise GITEAM_EXTRACT_TIMEOUT_SECS if needed."
-                            )
-                        };
-                        let _ = self.delete_session(&child_session_id);
-                        return Err(PiAgentError::Sdk(message));
-                    }
-                }
-            }
-        };
-
-        let elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        let outcome = match result {
-            Ok(message) => Ok(super::subagents::ExtractionCompletionResult {
-                summary: assistant_text_summary(&message),
-                elapsed_ms,
-            }),
-            Err(error) => Err(error),
-        };
-        let _ = self.delete_session(&child_session_id);
-        outcome
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Arc<ManagedSession>, PiAgentError> {
@@ -3607,44 +3396,6 @@ impl SubagentHost for ServiceSubagentHost {
             .map_err(|error| error.to_string())
     }
 
-    async fn run_extraction_completion(
-        &self,
-        request: super::subagents::ExtractionCompletionRequest,
-    ) -> Result<super::subagents::ExtractionCompletionResult, String> {
-        let service = self
-            .weak
-            .upgrade()
-            .ok_or_else(|| "agent service dropped".to_string())?;
-        service
-            .run_extraction_completion(request)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    fn memory_extraction_publisher(
-        &self,
-        parent_session_id: &str,
-        extraction_id: &str,
-    ) -> Option<super::subagents::MemoryExtractionPublisher> {
-        let service = self.weak.upgrade()?;
-        let session = {
-            let sessions = service.sessions.lock().ok()?;
-            sessions.get(parent_session_id).cloned()
-        }?;
-        let context = session.hub.run_context()?;
-        Some(super::subagents::MemoryExtractionPublisher::new(
-            context,
-            extraction_id,
-        ))
-    }
-
-    fn extraction_parent_snapshot(
-        &self,
-        parent_session_id: &str,
-    ) -> Option<super::subagents::ExtractionCompletionFallback> {
-        let service = self.weak.upgrade()?;
-        service.extraction_parent_snapshot(parent_session_id)
-    }
 }
 
 fn assistant_text_summary(message: &AgentMessage) -> String {
@@ -4370,7 +4121,7 @@ fn session_hidden_from_primary_list(
     {
         return true;
     }
-    crate::asset_graph::extraction::is_extract_session(session_id)
+    false
 }
 
 fn remove_session_files(path: &PathBuf) {

@@ -172,7 +172,7 @@ const COLLAPSE_CHAR_LIMIT = 420;
 
 type AgentDisplayTimelineGroup =
   | AgentAssistantRenderGroup
-  | { kind: "tool-batch"; key: string; batchKind: "shell" | "edit" | "web" | "browser" | "task" | "memory" | "recall" | "office"; parts: AgentDetailedPart[] };
+  | { kind: "tool-batch"; key: string; batchKind: "shell" | "edit" | "web" | "browser" | "task" | "recall" | "office"; parts: AgentDetailedPart[] };
 
 function formatContextCount(count: number, noun: string): string {
   return count > 0 ? `${count}次${noun}` : "";
@@ -533,10 +533,9 @@ function getToolName(part: AgentDetailedPart): string {
   return String((part as any)?.toolName || "").trim();
 }
 
-function getBatchKind(group: AgentAssistantRenderGroup): "shell" | "edit" | "web" | "browser" | "task" | "memory" | "recall" | "office" | "" {
+function getBatchKind(group: AgentAssistantRenderGroup): "shell" | "edit" | "web" | "browser" | "task" | "recall" | "office" | "" {
   if (group.kind !== "part") return "";
   const type = String((group.part as any)?.type || "");
-  if (type === "runtime.memory") return "memory";
   if (type !== "toolCall") return "";
   const tool = getToolName(group.part);
   if (tool === "task") return "task";
@@ -587,7 +586,7 @@ function rowMatchesMessageId(row: AgentMessageRenderRow, messageId: string): boo
 
 function buildBatchedTimelineGroups(groups: AgentAssistantRenderGroup[]): AgentDisplayTimelineGroup[] {
   const out: AgentDisplayTimelineGroup[] = [];
-  let pendingKind: "shell" | "edit" | "web" | "browser" | "task" | "memory" | "recall" | "office" | "" = "";
+  let pendingKind: "shell" | "edit" | "web" | "browser" | "task" | "recall" | "office" | "" = "";
   let pending: AgentAssistantRenderGroup[] = [];
 
   const flush = () => {
@@ -1183,15 +1182,13 @@ function ActivitySegment({
           web: "查询",
           browser: "浏览",
           task: "执行子任务",
-          memory: "记录",
           recall: "回忆",
           office: "操作文件"
         };
         bump(batchLabels[step.batchKind] || "运行", step.parts.length || 1);
       } else if (step.kind === "part") {
         const type = String((step.part as { type?: string }).type || "");
-        if (type === "runtime.memory") bump("记录", 1);
-        else if (type === "text" || type === "runtime.retry") continue;
+        if (type === "text" || type === "runtime.retry") continue;
         else bump("运行", 1);
       }
     }
@@ -1345,30 +1342,11 @@ function ActivitySegment({
                   ? dedupeVisibleSubagentTaskParts(step.parts)
                   : step.parts;
                 if (visibleParts.length === 0) return null;
-                const isMemoryBatch = step.batchKind === "memory";
-                if (isMemoryBatch) {
-                  const memoryHasRunning = visibleParts.some(
-                    (part) => String((part as { phase?: string }).phase || "").trim() === "started"
-                  );
-                  const memoryHasFailed = visibleParts.some(
-                    (part) => String((part as { phase?: string }).phase || "").trim() === "failed"
-                  );
-                  const memoryWrote = visibleParts.some(
-                    (part) =>
-                      (Number((part as { entityCount?: number }).entityCount) || 0) > 0
-                      || (Number((part as { relationCount?: number }).relationCount) || 0) > 0
-                      || Boolean(String((part as { intent?: string }).intent || "").trim())
-                  );
-                  if (!memoryHasRunning && !memoryWrote && !memoryHasFailed) return null;
-                }
                 return (
                   <div key={stepKey} className="flex flex-col gap-0.5 overflow-visible">
                     {visibleParts.map((part, partIndex) => {
                       const partType = String((part as { type?: string }).type || "");
                       const itemKey = `${stepKey}:${String((part as { id?: string }).id || partIndex)}`;
-                      if (isMemoryBatch || partType === "runtime.memory") {
-                        return <MemoryExtractionPart key={itemKey} part={part} listItem />;
-                      }
                       // 防御：即便漏网并进 batch，也不能丢进只认 toolCall 的执行卡。
                       if (partType === "runtime.retry") {
                         return <RuntimeRetryPart key={itemKey} part={part} />;
@@ -1739,24 +1717,10 @@ function AssistantTimeline({
   const lastRowIndex = timelineRows.length - 1;
   // 官方 Chain of Thought：回合里穿插了活动段时，整回合收进一条摘要行（默认展开），
   // 展开区内按正文时序铺开各段卡；流式中的段卡仍在真实时序位置，结束后不重排。
-  // 与 ToolBatchGroup 的空抽取判定一致：只有空记忆批组的段整段不可见（寒暄轮不出卡）。
-  const isSegmentRenderable = (steps: AgentDisplayTimelineGroup[]) =>
-    steps.some((step) => {
-      if (step.kind !== "tool-batch" || step.batchKind !== "memory") return true;
-      const phaseOf = (part: AgentDetailedPart) => String((part as { phase?: string }).phase || "").trim();
-      return step.parts.some((part) =>
-        phaseOf(part) === "started"
-        || phaseOf(part) === "failed"
-        || (Number((part as { entityCount?: number }).entityCount) || 0) > 0
-        || (Number((part as { relationCount?: number }).relationCount) || 0) > 0
-        || Boolean(String((part as { intent?: string }).intent || "").trim())
-      );
-    });
   return (
     <div className="flex min-w-0 max-w-full flex-col gap-2 overflow-hidden">
       {timelineRows.map((row, rowIndex) => {
         if (row.kind === "segment") {
-          if (!isSegmentRenderable(row.steps)) return null;
           const segmentKey = `${stableKey}:segment:${row.key}`;
           return (
             <ActivitySegment
@@ -2205,7 +2169,7 @@ function isFailureOnlyAssistantRow(row: AgentMessageRenderRow): boolean {
   if (row.fallbackReply.trim()) return false;
   const substantive = row.renderParts.some((part) => {
     const type = String((part as { type?: string }).type || "");
-    return type !== "runtime.failure" && type !== "runtime.retry" && type !== "runtime.memory" && type !== "turn-boundary";
+    return type !== "runtime.failure" && type !== "runtime.retry" && type !== "turn-boundary";
   });
   if (substantive) return false;
   return Boolean(row.errorMessage.trim() || renderPartsHasFailure(row.renderParts));
@@ -2367,141 +2331,6 @@ function RuntimeRetryPart({ part }: { part: AgentDetailedPart }) {
           </p>
         </div>
       </AnimatedCollapsibleContent>
-    </Collapsible>
-  );
-}
-
-const MEMORY_ENTITY_TYPE_LABELS: Record<string, string> = {
-  decision: "决策",
-  feature: "功能",
-  module: "模块",
-  tech_concept: "技术",
-  error_pattern: "错误模式",
-  api: "接口",
-  tradeoff: "取舍",
-  open_task: "待办"
-};
-
-function MemoryExtractionPart({
-  part,
-  listItem = false
-}: {
-  part: AgentDetailedPart;
-  listItem?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const phase = String((part as { phase?: string }).phase || "").trim();
-  const entityCount = Number((part as { entityCount?: number }).entityCount) || 0;
-  const relationCount = Number((part as { relationCount?: number }).relationCount) || 0;
-  const intent = String((part as { intent?: string }).intent || "").trim();
-  const error = String((part as { error?: string }).error || "").trim();
-  const entities = Array.isArray((part as { entities?: unknown }).entities)
-    ? ((part as { entities: Array<{ type?: string; title?: string }> }).entities)
-    : [];
-  const quality = String((part as { quality?: string }).quality || "").trim().toLowerCase();
-  const priority = String((part as { priority?: string }).priority || "").trim().toLowerCase();
-  const running = phase === "started";
-  const failed = phase === "failed";
-  // intent 写回 session 节点也算一次真实写入；全空（寒暄轮）的完成行不渲染。
-  // 与后端 quality/priority 门控对齐：仅 high 或 priority-high 出完成卡。
-  const lowSignal =
-    !running &&
-    !failed &&
-    ((quality === "low" || quality === "medium") && priority !== "high");
-  const empty = !running && !failed && entityCount === 0 && relationCount === 0 && !intent;
-  if (empty || lowSignal) return null;
-  const doneLabel = failed ? "记忆写入失败" : "已写入记忆";
-  const countPreview =
-    entityCount > 0 || relationCount > 0
-      ? `${entityCount} 个实体 · ${relationCount} 条关系`
-      : "";
-  const preview = failed
-    ? (error.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || error || "抽取失败")
-    : countPreview || intent || (running ? "沉淀本轮决策与实体" : "");
-  const canExpand = entities.length > 0 || Boolean(error);
-
-  const header = (
-    <span className="flex min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap">
-      <ActivityStatus
-        active={running}
-        activeLabel="写入记忆中"
-        doneLabel={doneLabel}
-        className={cn("text-sm", !running && failed && "text-destructive")}
-      />
-      {!open && preview ? (
-        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">· {preview}</span>
-      ) : null}
-    </span>
-  );
-
-  const body = (
-    <div className="min-w-0 max-w-full overflow-hidden pb-2 pl-3 text-sm text-muted-foreground">
-      {intent ? (
-        <p className="mb-2 min-w-0 max-w-full select-text break-words [overflow-wrap:anywhere]">
-          {intent}
-        </p>
-      ) : null}
-      {entities.length > 0 ? (
-        <ul className="grid gap-1">
-          {entities.map((entity, index) => {
-            const typeKey = String(entity.type || "").trim();
-            const typeLabel = MEMORY_ENTITY_TYPE_LABELS[typeKey] || typeKey || "实体";
-            const title = String(entity.title || "").trim();
-            if (!title) return null;
-            return (
-              <li
-                key={`${typeKey}:${title}:${index}`}
-                className="flex min-w-0 items-baseline gap-2 text-xs"
-              >
-                <span className="shrink-0 text-muted-foreground/80">{typeLabel}</span>
-                <span className="min-w-0 flex-1 select-text truncate text-foreground/90">{title}</span>
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-      {error ? (
-        <p className="min-w-0 max-w-full select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-destructive">
-          {error}
-        </p>
-      ) : null}
-    </div>
-  );
-
-  if (!canExpand) {
-    return (
-      <div
-        className={cn(
-          "grid min-w-0 max-w-full gap-1 overflow-hidden",
-          listItem ? "py-0.5" : "py-1"
-        )}
-        aria-live="polite"
-      >
-        <div className={cn("flex min-w-0 items-center overflow-hidden px-0", listItem ? "py-1" : "py-1.5")}>
-          {header}
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <Collapsible
-      className={cn("grid min-w-0 max-w-full gap-1 overflow-hidden", listItem ? "py-0.5" : "py-1")}
-      open={open}
-      onOpenChange={setOpen}
-    >
-      <CollapsibleTrigger asChild>
-        <Button
-          className={cn(
-            "h-auto w-full min-w-0 justify-start overflow-hidden rounded-md px-0 text-left hover:bg-transparent hover:text-foreground",
-            listItem ? "py-1" : "py-1.5"
-          )}
-          variant="ghost"
-        >
-          {header}
-        </Button>
-      </CollapsibleTrigger>
-      <AnimatedCollapsibleContent open={open}>{body}</AnimatedCollapsibleContent>
     </Collapsible>
   );
 }

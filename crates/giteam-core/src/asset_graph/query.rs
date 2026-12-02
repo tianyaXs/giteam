@@ -11,6 +11,10 @@
 
 use rusqlite::Connection;
 
+/// 历史抽取子代理会话的首行用户消息前缀：这类会话是已移除抽取管道的内部产物，
+/// 不进图谱；回放/查询层据此过滤历史 DB 行。
+pub const EXTRACTION_USER_PROMPT_PREFIX: &str = "Extract semantic entities and relations";
+
 /// 只读查询句柄。
 pub struct GraphQuery<'a> {
     db: &'a Connection,
@@ -2619,7 +2623,7 @@ fn snippet(text: &str, max_chars: usize) -> String {
 fn is_extraction_noise_label(label: &str) -> bool {
     label
         .trim_start()
-        .starts_with(crate::asset_graph::extraction::EXTRACTION_USER_PROMPT_PREFIX)
+        .starts_with(EXTRACTION_USER_PROMPT_PREFIX)
 }
 
 /// 会话标题归一化：与实体层共用 [`crate::asset_graph::entity::normalize_name`]

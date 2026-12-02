@@ -439,12 +439,6 @@ mod tests {
             Err("stub".to_string())
         }
 
-        async fn run_extraction_completion(
-            &self,
-            _request: crate::pi_agent::ExtractionCompletionRequest,
-        ) -> std::result::Result<crate::pi_agent::ExtractionCompletionResult, String> {
-            Err("stub".to_string())
-        }
     }
 
     fn make_factory(enabled_tools: Option<&[String]>) -> GiteamToolFactory {

@@ -4,7 +4,7 @@
 //! - [`store`]：SQLite schema + 幂等批量写入
 //! - [`entity`]：语义实体身份（normalize → resolve → merge）
 //! - [`extract`]：确定性抽取（live 事件 → 事实；不调 LLM）
-//! - [`extraction`] / [`stage1`]：历史语义抽取实现与查询兼容入口（触发线已移除）
+//! - [`extraction`]：实体目录加载与会话意图标签写回辅助
 //! - [`replay`]：存量会话 JSONL → 事实（与 live 同一套规则）
 //! - [`query`]：检索/上下文构建（agent 工具与启动注入共用）
 //!
@@ -20,7 +20,6 @@ pub mod layout;
 pub mod query;
 pub mod replay;
 pub mod semantic;
-pub mod stage1;
 pub mod store;
 
 use std::collections::HashMap;
@@ -225,30 +224,10 @@ pub fn attach_repo(repo_path: &Path) -> Result<(usize, usize), String> {
     Ok(stats)
 }
 
-/// 同 [`attach_repo`]，但注入子代理宿主启用 Stage-1 语义抽取，并 kick startup 扫描。
-/// 兼容入口（语义抽取线已砍）：与 `attach_repo` 等价。
-/// 独立抽取 LLM 请求已移除，记忆写入由 agent 的 `memory_write` 工具承担。
-pub fn attach_repo_with_extraction(
-    repo_path: &Path,
-    _host: std::sync::Arc<dyn crate::pi_agent::SubagentHost>,
-) -> Result<(usize, usize), String> {
-    attach_repo(repo_path)
-}
-
-/// 重新挂载（重建索引用）：与 `attach_repo` 等价（抽取宿主概念已移除）。
-pub fn reattach_repo(repo_path: &Path) -> Result<(usize, usize), String> {
-    attach_repo(repo_path)
-}
-
 /// `pi_agent::events::publish_event` 的转发入口。任何失败（含 panic）静默：
 /// 图谱是旁路消费者，绝不影响 agent 主流程（设计文档 §7 失败隔离）。
 pub fn on_event_published(envelope: &crate::pi_agent::AgentEventEnvelope) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // 旁路抽取 ephemeral session 只产出语义 JSON，过程层 message 会污染
-        // FTS/search（"Extract semantic entities…"）；语义结果已由 write_batch 写入。
-        if extraction::is_extract_session(&envelope.session_id) {
-            return;
-        }
         let repo = PathBuf::from(&envelope.repo_path);
         let canonical = std::fs::canonicalize(&repo).unwrap_or(repo);
         let graph = {
@@ -277,32 +256,6 @@ pub fn attached(repo_path: &Path) -> Option<Arc<Mutex<AssetGraph>>> {
         .and_then(|g| g.get(&canonical).cloned())
 }
 
-/// 抽取队列摘要：优先读已挂载实例；未挂载时直接打开记忆库（只读轮询，不创建目录）。
-#[must_use]
-pub fn extraction_queue_summary(repo_path: &Path) -> stage1::ExtractionQueueSummary {
-    let empty = stage1::ExtractionQueueSummary {
-        pending: 0,
-        claimed: 0,
-        updated_at_ms: 0,
-    };
-    if let Some(graph) = attached(repo_path) {
-        if let Ok(graph) = graph.lock() {
-            if let Ok(summary) = stage1::queue_summary(graph.connection()) {
-                return summary;
-            }
-        }
-    }
-    let Some(db_path) = crate::pi_agent::memory_db_path_for_repo(repo_path) else {
-        return empty;
-    };
-    if !db_path.is_file() {
-        return empty;
-    }
-    let Ok(db) = store::open(&db_path) else {
-        return empty;
-    };
-    stage1::queue_summary(&db).unwrap_or(empty)
-}
 
 #[cfg(test)]
 mod tests {
@@ -469,10 +422,6 @@ mod tests {
         assert!(
             graph.live_session_keys().is_empty(),
             "Idle must not re-register live accumulator"
-        );
-        assert!(
-            stage1::live_session_ids_for_repo(&repo).is_empty(),
-            "Stage-1 exclude set must stay empty"
         );
     }
 

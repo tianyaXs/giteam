@@ -195,7 +195,7 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
             rusqlite::params![
                 SCHEMA_VERSION,
                 now_ms(),
-                "v2: extraction_jobs for deferred stage1 memory extraction"
+                "v2: schema version 2 (historical extraction tables)"
             ],
         )?;
     }

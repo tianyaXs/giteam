@@ -1729,16 +1729,10 @@ fn handle_api_request(req: HttpRequest, remote_ip: Option<IpAddr>) -> (u16, Valu
             );
         }
         // 仓库资产图谱：会话创建即挂载（打开 + 增量回放存量会话）。
-        // service.create_session 内已有同款挂载（带子代理宿主），此处是
-        // 兜底（图谱被 detach 后的路径）；同样注入宿主启用语义抽取。
+        // service.create_session 内已有同款挂载，此处是兜底（图谱被 detach 后的路径）。
         // 失败只记日志——图谱是旁路能力，绝不阻塞会话创建。
         if crate::asset_graph::attached(Path::new(&repo_path)).is_none() {
-            let attach_result = match PiAgentService::global().asset_graph_subagent_host() {
-                Some(host) => {
-                    crate::asset_graph::attach_repo_with_extraction(Path::new(&repo_path), host)
-                }
-                None => crate::asset_graph::attach_repo(Path::new(&repo_path)),
-            };
+            let attach_result = crate::asset_graph::attach_repo(Path::new(&repo_path));
             match attach_result {
                 Ok((indexed, skipped)) => {
                     eprintln!("[asset-graph] attached {repo_path}: replayed {indexed}, unchanged {skipped}");

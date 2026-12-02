@@ -6841,23 +6841,11 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     let eventSubscription: { close: () => void } | null = null;
     let finalized = false;
     let finalizePromise: Promise<void> | null = null;
-    // 旁路记忆抽取在 run.completed 之后才回 completed/failed（ephemeral LLM 调用，
-    // 默认超时 120s）。finalize 立刻关订阅会丢这个终态事件，part 永远停在
-    // started，时间线卡片卡死「记录中」。跟踪在飞抽取，订阅留到其落地再关。
-    const pendingMemoryExtractions = new Set<string>();
-    let memoryGraceTimer: number | null = null;
     const closeEventSubscription = () => {
-      if (memoryGraceTimer !== null) {
-        window.clearTimeout(memoryGraceTimer);
-        memoryGraceTimer = null;
-      }
       if (eventSubscription) {
         eventSubscription.close();
         eventSubscription = null;
       }
-    };
-    const closeSubscriptionWhenMemorySettled = () => {
-      if (finalized && pendingMemoryExtractions.size === 0) closeEventSubscription();
     };
     /** 订阅已收到的事件数；>0 时禁止再整段回放 result.events（二次 ensure 会叠出同文气泡）。 */
     let liveEventCount = 0;
@@ -7242,7 +7230,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         // 成功重试不保留，避免「已重试」标签黏在最新正文下方。
         for (const part of current) {
           const type = String((part as { type?: string }).type || "");
-          if (type !== "runtime.retry" && type !== "runtime.failure" && type !== "runtime.memory") continue;
+          if (type !== "runtime.retry" && type !== "runtime.failure") continue;
           if (
             type === "runtime.retry"
             && String((part as { phase?: string }).phase || "").trim() === "completed"
@@ -7713,61 +7701,6 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           );
           break;
         }
-        case "memory.extraction.started":
-        case "memory.extraction.completed":
-        case "memory.extraction.failed": {
-          const extractionId = String(event.extractionId || "").trim() || "memory";
-          // 在飞登记先于挂载判断：即使这条终态事件找不到归属消息（无法上屏），
-          // 也必须把它从 pending 中清掉，否则订阅永远等不到收口。
-          if (event.type === "memory.extraction.started") {
-            pendingMemoryExtractions.add(extractionId);
-          } else {
-            pendingMemoryExtractions.delete(extractionId);
-          }
-          if (!currentServerAssistantId && currentLocalAssistantId) {
-            currentServerAssistantId = `memory-pending:${runId}`;
-            localAssistantByMessageId.set(currentServerAssistantId, currentLocalAssistantId);
-            commitAgentServerMessageIdByLocalId((prev) => ({
-              ...prev,
-              [currentLocalAssistantId]: currentServerAssistantId
-            }));
-          }
-          if (!currentServerAssistantId) {
-            closeSubscriptionWhenMemorySettled();
-            break;
-          }
-          const phase =
-            event.type === "memory.extraction.started"
-              ? "started"
-              : event.type === "memory.extraction.failed"
-                ? "failed"
-                : "completed";
-          const entities = Array.isArray(event.entities)
-            ? event.entities
-              .map((row) => ({
-                type: String((row as { type?: string })?.type || "").trim(),
-                title: String((row as { title?: string })?.title || "").trim()
-              }))
-              .filter((row) => row.title)
-            : [];
-          upsertAgentLivePart(currentServerAssistantId, {
-            id: `runtime.memory:${extractionId}`,
-            type: "runtime.memory",
-            extractionId,
-            phase,
-            entityCount: Number(event.entityCount) || 0,
-            relationCount: Number(event.relationCount) || 0,
-            intent: String(event.intent || "").trim(),
-            entities,
-            quality: String(event.quality || "").trim(),
-            priority: String(event.priority || "").trim(),
-            error: String(event.error || "").trim(),
-            elapsedMs: Number(event.elapsedMs) || 0,
-            status: phase === "started" ? "running" : phase === "failed" ? "error" : "completed"
-          });
-          closeSubscriptionWhenMemorySettled();
-          break;
-        }
         case "runtime.compaction":
           setMessage(
             event.phase === "started"
@@ -8188,15 +8121,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         }
       }
       finalizePromise = (async () => {
-        // 有在飞的记忆抽取时延迟关订阅（终态事件在 run.completed 之后到达）；
-        // 兜底计时对齐抽取超时（默认 120s）加余量，防事件丢失导致永不关闭。
-        if (pendingMemoryExtractions.size === 0) {
-          closeEventSubscription();
-        } else if (memoryGraceTimer === null) {
-          memoryGraceTimer = window.setTimeout(() => {
-            closeEventSubscription();
-          }, 150_000);
-        }
+        closeEventSubscription();
         if (agentRunIdBySessionRef.current[sessionId] === runId) {
           delete agentRunIdBySessionRef.current[sessionId];
         }

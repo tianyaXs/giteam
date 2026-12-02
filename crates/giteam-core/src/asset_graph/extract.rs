@@ -481,32 +481,6 @@ impl SessionAccumulator {
         batch
     }
 
-    /// 产出本轮的语义抽取输入并重置收集器（turn 边界调用）。
-    #[must_use]
-    pub fn take_extraction_input(
-        &mut self,
-        timestamp_ms: u64,
-        sequence: u64,
-    ) -> super::extraction::ExtractionInput {
-        super::extraction::ExtractionInput {
-            session_id: self.session_id.clone(),
-            run_id: self.run_id.clone(),
-            turn_key: self.turn_key.clone(),
-            session_key: session_key(&self.session_id),
-            user_text: std::mem::take(&mut self.turn_user_text),
-            assistant_text: std::mem::take(&mut self.turn_assistant_text),
-            file_keys: std::mem::take(&mut self.turn_file_keys),
-            commands: std::mem::take(&mut self.turn_commands),
-            error_lines: std::mem::take(&mut self.turn_error_lines),
-            timestamp_ms,
-            sequence,
-            repo_path: self.repo_path.clone(),
-            provider: None,
-            model: None,
-            thinking: None,
-        }
-    }
-
     fn push_node(&mut self, node: NodeFact) {
         self.nodes.push(node);
     }
@@ -864,15 +838,14 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn turn_keys_diverge_across_runs_with_same_index() {
         let mut a = SessionAccumulator::new("/repo", "sess-1", "run-a");
         a.ingest(&envelope(1, AgentEvent::TurnStarted { index: 0 }));
-        let key_a = a.take_extraction_input(1, 1).turn_key.clone();
+        let key_a = a.turn_key.clone();
 
         let mut b = SessionAccumulator::new("/repo", "sess-1", "run-b");
         b.ingest(&envelope(1, AgentEvent::TurnStarted { index: 0 }));
-        let key_b = b.take_extraction_input(1, 1).turn_key.clone();
+        let key_b = b.turn_key.clone();
 
         assert_ne!(
             key_a, key_b,
