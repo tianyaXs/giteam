@@ -123,11 +123,17 @@ describe("canRemapAssistantForTurn", () => {
 });
 
 describe("mayMergeAdjacentAssistants (UI turn gate)", () => {
-  it("same turnId may merge; different or missing turnId must not", () => {
+  it("same turnId may merge; different or one-sided missing turnId must not", () => {
     expect(mayMergeAdjacentAssistants("turn-a", "turn-a")).toBe(true);
     expect(mayMergeAdjacentAssistants("turn-a", "turn-b")).toBe(false);
     expect(mayMergeAdjacentAssistants("turn-a", "")).toBe(false);
-    expect(mayMergeAdjacentAssistants("", "")).toBe(false);
+    expect(mayMergeAdjacentAssistants("", "turn-b")).toBe(false);
+  });
+
+  it("history rows without persisted turnId merge (restart reload)", () => {
+    // 重启后 JSONL 历史没有 turnId；相邻 assistant 必须重新折叠为一个活动卡片。
+    expect(mayMergeAdjacentAssistants("", "")).toBe(true);
+    expect(mayMergeAdjacentAssistants(undefined, null)).toBe(true);
   });
 
   it("same turnId merge then coalesce keeps highest retry attempt", () => {

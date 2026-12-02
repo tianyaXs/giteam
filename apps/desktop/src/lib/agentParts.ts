@@ -472,13 +472,18 @@ export function shouldKeepLiveAssistant(
   return assistantTurnPhase(msg, parts) !== "open";
 }
 
-/** UI：相邻助手是否可合并——只认同 turnId，跨 turn 一律不并。 */
+/** UI：相邻助手是否可合并——有 turnId 时只认同同一 turn，跨 turn 一律不并。 */
+/**
+ * 历史 JSONL 没写 turnId，重启后相邻 assistant 行均为空：此时允许合并，
+ * 依赖调用方「只看相邻 assistant，user 行会打断合并」保证不跨回合误并。
+ */
 export function mayMergeAdjacentAssistants(
   turnIdA: string | undefined | null,
   turnIdB: string | undefined | null
 ): boolean {
   const a = String(turnIdA || "").trim();
   const b = String(turnIdB || "").trim();
+  if (!a && !b) return true;
   return Boolean(a && b && a === b);
 }
 
