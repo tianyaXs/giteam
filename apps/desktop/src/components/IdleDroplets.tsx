@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { isWindowsDesktop } from "@/lib/desktopPlatform";
 import {
   createDroplets,
   supportsHtmlInCanvas,
@@ -30,6 +31,16 @@ const FROST_ENTER_MS = 10000;
 const EXIT_MS = 700;
 const CAPTURE_TIMEOUT_MS = 4000;
 const WARM_LEAD_MS = 1200;
+
+/**
+ * Windows（WebView2）暂不支持 HTML-in-canvas，也抓不到视口底板；
+ * 降级链只剩「每 5s 一次必然失败的 IPC + 整窗 blur」，在 WebView2 上是风扇杀手。
+ * 平台不支持时直接整体跳过：不预热、不空闲计时、不挂 blur。
+ * macOS/Linux 走原生路径，行为完全不变。
+ */
+function isUnsupportedProtectPlatform(): boolean {
+  return isWindowsDesktop();
+}
 
 /**
  * 活动语义：滚动也算活动。
@@ -330,6 +341,7 @@ export function IdleDroplets({
   effect = "droplets",
   className,
 }: IdleDropletsProps) {
+  const enabledOnPlatform = enabled && !isUnsupportedProtectPlatform();
   const [wantActive, setWantActive] = useState(false);
   const [canvasVisible, setCanvasVisible] = useState(false);
   const [hasPlate, setHasPlate] = useState(false);
@@ -347,17 +359,18 @@ export function IdleDroplets({
   const instanceRef = useRef<ProtectInstance | null>(null);
   const plateCacheRef = useRef<HTMLCanvasElement | null>(null);
   const plateWarmingRef = useRef(false);
+  const captureUnsupportedRef = useRef(false);
   const idleTimerRef = useRef<number | null>(null);
   const warmTimerRef = useRef<number | null>(null);
   const animRafRef = useRef(0);
   const bootGenRef = useRef(0);
   const progressRef = useRef(0);
   const wantActiveRef = useRef(false);
-  const enabledRef = useRef(enabled);
+  const enabledRef = useRef(enabledOnPlatform);
   const effectRef = useRef(effect);
 
   wantActiveRef.current = wantActive;
-  enabledRef.current = enabled;
+  enabledRef.current = enabledOnPlatform;
   effectRef.current = effect;
 
   const reducedMotion =
@@ -401,11 +414,23 @@ export function IdleDroplets({
     if (!enabledRef.current || wantActiveRef.current || native) return;
     const lead = Math.max(400, Math.min(WARM_LEAD_MS, Math.max(1000, idleMs) - 800));
     warmTimerRef.current = window.setTimeout(() => {
-      if (wantActiveRef.current || !enabledRef.current || plateWarmingRef.current) return;
+      if (
+        wantActiveRef.current ||
+        !enabledRef.current ||
+        plateWarmingRef.current ||
+        captureUnsupportedRef.current
+      ) {
+        return;
+      }
       plateWarmingRef.current = true;
       void captureViewportPlate()
         .then((plate) => {
-          if (plate && !wantActiveRef.current) plateCacheRef.current = plate;
+          if (!plate) {
+            // 抓板失败一次即认为平台不支持，不再每个空闲周期重试 IPC。
+            captureUnsupportedRef.current = true;
+            return;
+          }
+          if (!wantActiveRef.current) plateCacheRef.current = plate;
         })
         .finally(() => {
           plateWarmingRef.current = false;
@@ -480,7 +505,7 @@ export function IdleDroplets({
   };
 
   useEffect(() => {
-    if (!enabled) {
+    if (!enabledOnPlatform) {
       clearIdleTimer();
       clearWarmTimer();
       setWantActive(false);
@@ -508,10 +533,10 @@ export function IdleDroplets({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, idleMs, effect]);
+  }, [enabledOnPlatform, idleMs, effect]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabledOnPlatform) return;
 
     if (!wantActive) {
       bootGenRef.current += 1;
@@ -642,7 +667,7 @@ export function IdleDroplets({
 
     void boot();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wantActive, native, enabled, enterMs, exitMs, effect]);
+  }, [wantActive, native, enabledOnPlatform, enterMs, exitMs, effect]);
 
   useEffect(() => {
     return () => {

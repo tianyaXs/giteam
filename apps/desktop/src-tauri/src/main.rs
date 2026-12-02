@@ -258,7 +258,10 @@ fn main() {
         builder = builder
             .plugin(tauri_plugin_updater::Builder::new().build())
             .plugin(tauri_plugin_process::init())
-            .plugin(tauri_plugin_deep_link::init());
+            .plugin(tauri_plugin_deep_link::init())
+            // os 插件：platform()/type() 等编译期常量注入 window.__TAURI_OS_PLUGIN_INTERNALS__，
+            // 前端平台检测不再依赖 UA（可被策略/缩减影响）。
+            .plugin(tauri_plugin_os::init());
     }
 
     // agent 覆盖层（os_overlay）：NSPanel 转换经插件完成，仅 macOS。

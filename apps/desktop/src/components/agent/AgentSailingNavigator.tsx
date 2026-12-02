@@ -9,6 +9,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../../lib/utils";
+import { isWindowsDesktop } from "@/lib/desktopPlatform";
 import type { AppText } from "../../lib/generalSettings";
 import type { NavigatorMarker, NavigatorRole } from "./AgentMessageNavigator";
 
@@ -57,6 +58,12 @@ const BEND_INSET = 40;
 const BEND_REACH = 36;
 const BEND_CTRL = 20;
 const DOT_SHIFT = 8;
+/** 帆船动画空闲判定：目标/位置/姿态都稳住后，停 rAF 省电省风扇。 */
+const SAILING_IDLE_EPSILON = 0.35;
+/** 空闲停帧后，滚动/交互把目标拉离船位超过该像素即唤醒。 */
+const SAILING_WAKE_DISTANCE = 2;
+/** 静止后波浪晃动的保留时长（毫秒），之后幅度归零让动画入睡。 */
+const SAILING_BOB_GRACE_MS = 1600;
 
 function clamp(n: number, a: number, b: number) {
   return Math.max(a, Math.min(b, n));
@@ -161,6 +168,10 @@ export function AgentSailingNavigator({
   const reducedRef = useRef(false);
   const readyRef = useRef(false);
   const activeMarkerIndexRef = useRef(-1);
+  const tickRef = useRef<(now: number) => void>(() => {
+    animRafRef.current = 0;
+  });
+  const trackingSinceRef = useRef(0);
 
   const maxSlots = maxSlotsForHeight(railHeight);
   const sampled = useMemo(
@@ -223,6 +234,23 @@ export function AgentSailingNavigator({
     const ratio = clamp(progressRef.current, 0, 1);
     return RAIL_PAD + ratio * usable;
   }, [progressRef]);
+
+  /** 帆船睡着时若目标已漂离船位（滚动/拖拽/resize），重新点亮 rAF。macOS 恒不睡，恒为 no-op。 */
+  const wakeIfAsleep = useCallback(() => {
+    if (!isWindowsDesktop()) return;
+    if (animRafRef.current) return;
+    const el = containerRef.current;
+    if (!el || hidden || markers.length < MIN_MARKERS || count <= 0) return;
+    const height = Math.max(1, el.clientHeight);
+    const minY = RAIL_PAD;
+    const maxY = height - RAIL_PAD;
+    const target = clamp(shipTargetY(height), minY, maxY);
+    if (Math.abs(target - yRef.current) > SAILING_WAKE_DISTANCE) {
+      lastFrameRef.current = 0;
+      trackingSinceRef.current = 0;
+      animRafRef.current = requestAnimationFrame(tickRef.current);
+    }
+  }, [hidden, markers.length, count, shipTargetY]);
 
   const clearPreviewTimers = useCallback(() => {
     window.clearTimeout(openTimerRef.current);
@@ -315,6 +343,8 @@ export function AgentSailingNavigator({
     let alive = true;
     const { baseX, bendX, shiftSign } = routeGeometry(side);
 
+    // macOS 保持原版视觉与循环（永久 rAF + 永久波浪）；Windows 静止后入睡省风扇。
+    const windowsIdleSleep = isWindowsDesktop();
     const tick = (now: number) => {
       if (!alive) return;
       const el = containerRef.current;
@@ -343,26 +373,42 @@ export function AgentSailingNavigator({
       let yawV = yawRef.current;
       let phaseV = phaseRef.current;
 
+      // 静止渐进 1.6s 后波浪幅度归零：roll/yaw 收敛到 0，动画才能真正休眠。
+      // macOS 不衰减（bobAmp 恒 1），视觉与改版前逐帧一致。
+      const bobAmp = reducedRef.current
+        ? 0
+        : windowsIdleSleep && trackingSinceRef.current !== 0
+          ? Math.max(0, 1 - (now - trackingSinceRef.current) / SAILING_BOB_GRACE_MS)
+          : 1;
+
       if (reducedRef.current) {
         y = target;
         velocity = 0;
         rollV = 0;
         yawV = 0;
+        phaseV = 0;
       } else {
-        phaseV += dt;
+        if (bobAmp > 0) phaseV += dt;
         velocity += (180 * (target - y) - 24 * velocity) * dt;
         y += velocity * dt;
         const smooth = 1 - Math.exp(-dt * 12);
         rollV +=
-          (clamp(velocity * 0.04, -20, 20) + Math.sin(phaseV * 1.8) * 1.4 - rollV) * smooth;
+          (clamp(velocity * 0.04, -20, 20) + Math.sin(phaseV * 1.8) * 1.4 * bobAmp - rollV) * smooth;
         yawV +=
-          (clamp(velocity * 0.055, -48, 48) + Math.sin(phaseV * 0.9) * 3 - yawV) * smooth;
+          (clamp(velocity * 0.055, -48, 48) + Math.sin(phaseV * 0.9) * 3 * bobAmp - yawV) * smooth;
         if (Math.abs(target - y) < 0.1 && Math.abs(velocity) < 0.2) {
           y = target;
           velocity = 0;
+          if (trackingSinceRef.current === 0) trackingSinceRef.current = now;
+        } else {
+          trackingSinceRef.current = 0;
         }
       }
-
+      const settled =
+        Math.abs(target - y) <= SAILING_IDLE_EPSILON &&
+        Math.abs(velocity) <= SAILING_IDLE_EPSILON &&
+        Math.abs(rollV) <= SAILING_IDLE_EPSILON &&
+        Math.abs(yawV) <= SAILING_IDLE_EPSILON;
       yRef.current = y;
       velocityRef.current = velocity;
       rollRef.current = rollV;
@@ -374,7 +420,7 @@ export function AgentSailingNavigator({
       // 靠近端点时削弱晃动，避免船/弯弧蹭出端点圆。
       const edgeFade = clamp(Math.min(y - routeTop, routeBot - y) / 28, 0, 1);
       const center = clamp(
-        y + (reducedRef.current ? 0 : Math.sin(phaseV * 2.2) * 0.85 * edgeFade),
+        y + Math.sin(phaseV * 2.2) * 0.85 * edgeFade * bobAmp,
         minY,
         maxY
       );
@@ -429,18 +475,39 @@ export function AgentSailingNavigator({
         const progress = (phaseV / 2.4 + index / 2) % 1;
         ripple.setAttribute("rx", String(24 + progress * 42));
         ripple.setAttribute("ry", String(6 + progress * 13));
-        ripple.style.opacity = String(Math.sin(progress * Math.PI) ** 2 * 0.28);
+        ripple.style.opacity = String(Math.sin(progress * Math.PI) ** 2 * 0.28 * bobAmp);
       });
 
+      // 静止即休眠：不再排下一帧；滚动/拖拽改变目标时由 wakeIfAsleep 重新驱动。
+      // macOS 不休眠，维持改版前的永久 rAF 波浪行为。
+      if (windowsIdleSleep && settled) {
+        animRafRef.current = 0;
+        return;
+      }
       animRafRef.current = requestAnimationFrame(tick);
     };
 
+    tickRef.current = tick;
     animRafRef.current = requestAnimationFrame(tick);
     return () => {
       alive = false;
       cancelAnimationFrame(animRafRef.current);
+      animRafRef.current = 0;
     };
-  }, [hidden, count, side, markerCenterY, shipTargetY, markers.length]);
+  }, [hidden, count, endTopRef, endTopDotRef, endBotRef, endBotDotRef, svgRef, dotRefs, rippleRefs, shipRef, routeRef, containerRef, markerCenterY, shipTargetY, markers.length]);
+
+  // 空闲唤醒：滚动/滚轮把船目标拉离当前位置时重启动画；静止后再次休眠。
+  useEffect(() => {
+    const wake = () => wakeIfAsleep();
+    // scroll 不冒泡，但 document 捕获阶段能收到子孙滚动容器的滚动事件。
+    document.addEventListener("scroll", wake, { capture: true, passive: true });
+    window.addEventListener("wheel", wake, { passive: true });
+    wakeIfAsleep();
+    return () => {
+      document.removeEventListener("scroll", wake, { capture: true });
+      window.removeEventListener("wheel", wake);
+    };
+  }, [wakeIfAsleep]);
 
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;

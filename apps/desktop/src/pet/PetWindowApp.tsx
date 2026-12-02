@@ -5,6 +5,7 @@ import { invoke, listen } from "../lib/platform";
 import { isTauriRuntime, type PetSync } from "../lib/petBridge";
 import { loadPetSettings, normalizePetSettings } from "../lib/petSettings";
 import { gazeClientPoint, resolvePetState, type PetMotionState } from "../lib/petState";
+import { isWindowsDesktop } from "../lib/desktopPlatform";
 
 const STATE_LABEL: Record<PetMotionState, string> = {
   default: "待机",
@@ -40,9 +41,11 @@ export function PetWindowApp() {
     let pending = false;
     let last = 0;
     let frame = 0;
+    // macOS 保持原 40ms（眼睛跟手丝滑）；Windows/WebView2 降到 200ms 省 IPC。
+    const minInterval = isWindowsDesktop() ? 200 : 40;
     const follow = (time: number) => {
       if (dead) return;
-      if (!pending && time - last >= 40) {
+      if (!pending && time - last >= minInterval) {
         pending = true;
         last = time;
         void invoke<{ x: number; y: number }>("pet_pointer").then((point) => {

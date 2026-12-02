@@ -1,6 +1,6 @@
 [package]
 name = "giteam-desktop"
-version = "0.3.8"
+version = "0.3.9"
 edition = "2021"
 
 # tauri dev 不走 .app bundle，macOS 菜单栏会显示二进制名；与 productName 对齐。
@@ -59,6 +59,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # 中文/IME 安全键入：enigo 合成键盘事件在输入法激活时会被拦截（ASCII 正常、
 # 中文 3 连败实证），type 动作对非 ASCII 文本自动切换「写剪贴板+粘贴」路径。
 arboard = "3"
+# OS 信息插件：platform() 等编译期常量注入 window.__TAURI_OS_PLUGIN_INTERNALS__，
+# 前端平台检测不再依赖 UA（可被策略/缩减影响），见 src/lib/desktopPlatform.ts。
+tauri-plugin-os = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

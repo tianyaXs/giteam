@@ -179,6 +179,7 @@ import {
   showSettingsNotification
 } from "./lib/generalSettings";
 import { useDesktopPet } from "./lib/useDesktopPet";
+import { isWindowsDesktop } from "./lib/desktopPlatform";
 import {
   checkAppUpdate,
   downloadAndInstallAppUpdate,
@@ -1103,6 +1104,7 @@ export function App() {
   const [showMobileControlDialog, setShowMobileControlDialog] = useState(false);
   const [showMobilePairQr, setShowMobilePairQr] = useState(false);
   const [mobileClientConnected, setMobileClientConnected] = useState(false);
+  const [mobileClientsRefreshTick, setMobileClientsRefreshTick] = useState(0);
   const [showAgentApiDialog, setShowAgentApiDialog] = useState(false);
   const [showEnvSetup, setShowEnvSetup] = useState(false);
   const [runtimeStartupChecking, setRuntimeStartupChecking] = useState(true);
@@ -10424,12 +10426,15 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       }
     };
     void tick();
-    const timer = window.setInterval(() => void tick(), 5000);
+    // macOS/桌面常驻指示灯保持原节奏；Windows/WebView2 降为 30s，仅对话框打开时 5s。
+    const dialogOpen = showMobileControlDialog || settingsMobileVisible || showMobilePairQr;
+    const intervalMs = isWindowsDesktop() && !dialogOpen ? 30000 : 5000;
+    const timer = window.setInterval(() => void tick(), intervalMs);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [showMobileControlDialog, settingsMobileVisible, showMobilePairQr, mobileClientsRefreshTick]);
 
   useEffect(() => {
     if (!(showMobileControlDialog || settingsMobileVisible || showMobilePairQr)) return;
@@ -10502,7 +10507,9 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       }
     };
     void poll();
-    const t = window.setInterval(() => void poll(), 1500);
+    // macOS 保持原 1.5s（面板端口显示要跟手）；Windows/WebView2 降为 6s。
+    const intervalMs = isWindowsDesktop() ? 6000 : 1500;
+    const t = window.setInterval(() => void poll(), intervalMs);
     return () => {
       stopped = true;
       window.clearInterval(t);
@@ -11134,7 +11141,10 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       onOpenHome={openReposHome}
       profileLabel="对话"
       mobileConnected={mobileClientConnected}
-      onOpenMobile={() => setShowMobilePairQr(true)}
+      onOpenMobile={() => {
+        setShowMobilePairQr(true);
+        setMobileClientsRefreshTick((tick) => tick + 1);
+      }}
     />
   );
   const noRepos = repos.length === 0;
