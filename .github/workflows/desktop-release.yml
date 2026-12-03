@@ -211,7 +211,10 @@ jobs:
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security default-keychain -s "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -t 3600 -u "$KEYCHAIN"
+          # 自动锁定必须长于最坏编译时长：0.3.10 编译 68m49s，3600s(60m) 在
+          # 签名前把 keychain 锁上，codesign 等私钥授权挂死直到 job 超时。
+          # 21600s(6h) 覆盖容量紧张时的慢机编译，签名间隙再显式重解锁兜底。
+          security set-keychain-settings -t 21600 -u "$KEYCHAIN"
           echo "$MACOS_CODESIGN_P12" | base64 --decode > /tmp/giteam-codesign.p12
           # 从 legacy PKCS12 中导出证书；自签身份必须显式标记信任。
           openssl pkcs12 -in /tmp/giteam-codesign.p12 -passin "pass:$MACOS_CODESIGN_PASSWORD" -nokeys -clcerts -out /tmp/giteam-codesign.crt
