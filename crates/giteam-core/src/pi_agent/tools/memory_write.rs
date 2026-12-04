@@ -123,9 +123,7 @@ impl Tool for MemoryWriteTool {
             return Ok(text_output("缺少 session_intent（会话标题）。".into()));
         }
 
-        let Some(db_path) =
-            crate::pi_agent::memory_db_path_for_repo(&self.repo_root)
-        else {
+        let Some(db_path) = crate::pi_agent::memory_db_path_for_repo(&self.repo_root) else {
             return Ok(text_output("记忆库不可用（无法解析数据目录）。".into()));
         };
 
@@ -175,8 +173,17 @@ impl Tool for MemoryWriteTool {
         // 写 session/turn 标题（若为本会话首次写）。注意 session_key 用虚拟锚点
         // ——session_id 为 "__memory_write__" 时 node_id 是固定值，不会被真实
         // 会话命中；这里只写 intent 标题到 session 节点（若存在）。
-        if let Some(intent) = extraction.intent.as_deref().filter(|s| !s.trim().is_empty()) {
-            crate::asset_graph::extraction::apply_intent_labels(&db, &anchors.session_key, None, intent);
+        if let Some(intent) = extraction
+            .intent
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            crate::asset_graph::extraction::apply_intent_labels(
+                &db,
+                &anchors.session_key,
+                None,
+                intent,
+            );
         }
 
         let mut wrote_entities = 0usize;

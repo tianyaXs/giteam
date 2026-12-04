@@ -873,11 +873,74 @@ type SessionRowProps = {
   archiveLabel?: string;
 };
 
+/** 悬浮滚动标题：溢出时用 motion 驱动横向循环滚动，两端遮罩淡入淡出；不溢出/减少动态时保持普通截断。 */
+const SessionScrollingTitle = memo(function SessionScrollingTitle({ title }: { title: string }) {
+  const reduceMotion = useReducedMotion();
+  const containerRef = useRef<HTMLSpanElement>(null);
+  const textRef = useRef<HTMLSpanElement>(null);
+  const overflowRef = useRef(0);
+  const [scrolling, setScrolling] = useState(false);
+  const [masked, setMasked] = useState(false);
+
+  const handleMouseEnter = () => {
+    if (reduceMotion) return;
+    const container = containerRef.current;
+    if (!container) return;
+    // 容器级 truncate（省略号）不会丢弃 scrollable overflow，scrollWidth 仍等于完整文本宽度。
+    const overflow = Math.ceil(container.scrollWidth - container.clientWidth);
+    if (overflow <= 0) return;
+    overflowRef.current = overflow;
+    setScrolling(true);
+    setMasked(true);
+  };
+  const handleMouseLeave = () => setScrolling(false);
+  const handleReturnComplete = (target: { x?: number | number[] }) => {
+    // 滚动归位动画结束后再撤掉边缘遮罩，避免淡出时文字被硬边裁切。
+    if (!scrolling && target.x === 0) setMasked(false);
+  };
+
+  // 速度约 30px/s：滚动段时长随溢出宽度变化，到末端停顿后再循环回来。
+  const scrollDuration = Math.min(6, Math.max(1.4, overflowRef.current / 30));
+  const endPause = 0.45;
+  const cycleDuration = scrollDuration * 2 + endPause;
+  const cycleTimes = [0, scrollDuration / cycleDuration, (scrollDuration + endPause) / cycleDuration, 1];
+
+  return (
+    <span
+      ref={containerRef}
+      className={cn(
+        "relative min-w-0 flex-1 truncate text-left",
+        masked && "[mask-image:linear-gradient(to_right,transparent,black_10px,black_calc(100%-10px),transparent)]"
+      )}
+      // 滚动期间关闭容器省略号，避免"..."与滚过的文字叠画；静止时恢复。
+      style={{ textOverflow: masked ? "clip" : "ellipsis" }}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+    >
+      <motion.span
+        ref={textRef}
+        className="inline-block whitespace-nowrap align-top"
+        initial={false}
+        animate={scrolling ? { x: [0, -overflowRef.current, -overflowRef.current, 0] } : { x: 0 }}
+        transition={
+          scrolling
+            ? { duration: cycleDuration, times: cycleTimes, ease: ["easeInOut", "linear", "easeInOut"], repeat: Infinity, repeatDelay: 1.2 }
+            : { duration: 0.2, ease: "easeOut" }
+        }
+        onAnimationComplete={handleReturnComplete}
+      >
+        {title}
+      </motion.span>
+    </span>
+  );
+});
+
 const SessionRow = memo(function SessionRow({ title, active = false, running = false, time = "", onClick, onArchive, archiveLabel = "归档会话" }: SessionRowProps) {
   // 进行中的会话不允许归档：隐藏归档按钮——既避免与运行中 spinner 在右列重叠，
   // 也防止误归档正在运行的会话（归档会中断/丢失进行中的工作）
   const hasArchive = Boolean(onArchive) && !running;
   const hasTrailing = running || Boolean(time);
+  const reduceMotion = useReducedMotion();
 
   return (
     <SidebarMenuSubItem className="group/session-row relative -mx-2">
@@ -887,12 +950,20 @@ const SessionRow = memo(function SessionRow({ title, active = false, running = f
           "relative flex h-8 w-full min-w-0 items-center rounded-lg border-0 bg-transparent py-0 pl-[34px] pr-3 text-left text-sm text-sidebar-foreground outline-none ring-sidebar-ring transition-[background-color,color,box-shadow] duration-150 ease-out hover:bg-[color-mix(in_srgb,var(--text)_5%,transparent)] hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-[color-mix(in_srgb,var(--text)_7%,transparent)]",
           hasTrailing && "pr-[58px]",
           hasArchive && !hasTrailing && "pr-9",
-          active && "bg-[color-mix(in_srgb,var(--text)_8%,transparent)] font-medium text-sidebar-accent-foreground hover:bg-[color-mix(in_srgb,var(--text)_8%,transparent)]"
+          // 底色交给共享 spring 滑块渲染，行本身只保留 hover 反馈与文字态
+          active && "bg-transparent font-medium text-sidebar-accent-foreground hover:bg-transparent"
         )}
         data-active={active}
         onClick={onClick}
       >
-        <span className="min-w-0 flex-1 truncate text-left">{title}</span>
+        {active ? (
+          <motion.span
+            layoutId="desktop-sidebar-session-active"
+            className="absolute inset-0 rounded-lg bg-[color-mix(in_srgb,var(--text)_8%,transparent)]"
+            transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 430, damping: 36, mass: 0.82 }}
+          />
+        ) : null}
+        <SessionScrollingTitle title={title} />
         {running ? (
           <LoaderCircle className="absolute right-3 size-4 animate-spin text-muted-foreground" aria-hidden="true" />
         ) : time ? (

@@ -14,16 +14,16 @@ pub const RUNTIME_CONTEXT_CUSTOM_TYPE: &str = "giteam.runtime_context";
 /// `formatUiOnlyFileAttachmentHint` 文案保持同源；标题只应来自用户真实输入）。
 pub(crate) const ATTACHMENT_HINT_TITLE_MARKER: &str = "The user attached a file named \"";
 const ATTACHMENT_HINT_LINE_PATTERNS: [&str; 2] = [
-  "The user attached a local file named \"",
-  "The user attached a file named \"",
+    "The user attached a local file named \"",
+    "The user attached a file named \"",
 ];
 
 /// 遗留数据兼容（2026-11-30 根修前的会话）：旧版把图片通知拼进 user text
 /// 落了盘，标题派生仍需从首个通知行起剥除，防止旧会话列表继续泄露。
 /// 新写入路径已改走 runtime.notice 事件，历史不再产生此类段。
 const LEGACY_IMAGE_NOTICE_LINE_PREFIXES: [&str; 2] = [
-  "（系统提示：用户本次还发送了",
-  "（系统提示：当前端点不支持图像输入",
+    "（系统提示：用户本次还发送了",
+    "（系统提示：当前端点不支持图像输入",
 ];
 
 /// 标题派生用：在 `strip_runtime_context` 之上再剥附件注入段。
@@ -33,69 +33,68 @@ const LEGACY_IMAGE_NOTICE_LINE_PREFIXES: [&str; 2] = [
 /// 应来自用户真实输入，因此按行扫描并用状态机整段跳过，而不是逐行匹配。
 #[must_use]
 pub fn strip_runtime_context_for_title(text: &str) -> String {
-  let stripped = strip_runtime_context(text);
-  let mut kept: Vec<&str> = Vec::new();
-  let mut title_from_attachment: Option<String> = None;
-  // attachment 标签内的正文属于注入文档，不是用户输入，整块跳过。
-  let mut in_attachment_body = false;
-  for line in stripped.lines() {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("<attachment_content") {
-      in_attachment_body = true;
-      continue;
+    let stripped = strip_runtime_context(text);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut title_from_attachment: Option<String> = None;
+    // attachment 标签内的正文属于注入文档，不是用户输入，整块跳过。
+    let mut in_attachment_body = false;
+    for line in stripped.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("<attachment_content") {
+            in_attachment_body = true;
+            continue;
+        }
+        if in_attachment_body {
+            if trimmed == "</attachment_content>" {
+                in_attachment_body = false;
+            }
+            continue;
+        }
+        if let Some(name) = attachment_hint_filename(trimmed) {
+            if title_from_attachment.is_none() {
+                title_from_attachment = Some(name.to_string());
+            }
+            continue;
+        }
+        // hint 的后续说明行（Embedded…/Local path/Use the appropriate…/不可用提示）。
+        if trimmed.starts_with("Embedded attachment contents follow:")
+            || trimmed.starts_with("Local path: ")
+            || trimmed.starts_with("Use the appropriate Pi tool ")
+            || trimmed
+                .starts_with("The attachment was selected in the desktop UI but is not available")
+        {
+            continue;
+        }
+        // 遗留注入段（根修前落盘的会话）：从首个通知行起整段丢弃。新写入的
+        // user text 不再含通知，此分支只服务旧数据。
+        if LEGACY_IMAGE_NOTICE_LINE_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
+            break;
+        }
+        kept.push(line);
     }
-    if in_attachment_body {
-      if trimmed == "</attachment_content>" {
-        in_attachment_body = false;
-      }
-      continue;
+    // 仅附件消息没有正文可作标题：回退第一个 hint 文件名，
+    // 否则重启后 derive_* 返回 None，列表只能退化成 `Session <id前缀>`。
+    if kept.iter().all(|line| line.trim().is_empty()) {
+        return title_from_attachment.unwrap_or_default();
     }
-    if let Some(name) = attachment_hint_filename(trimmed) {
-      if title_from_attachment.is_none() {
-        title_from_attachment = Some(name.to_string());
-      }
-      continue;
-    }
-    // hint 的后续说明行（Embedded…/Local path/Use the appropriate…/不可用提示）。
-    if trimmed.starts_with("Embedded attachment contents follow:")
-      || trimmed.starts_with("Local path: ")
-      || trimmed.starts_with("Use the appropriate Pi tool ")
-      || trimmed.starts_with(
-        "The attachment was selected in the desktop UI but is not available",
-      )
-    {
-      continue;
-    }
-    // 遗留注入段（根修前落盘的会话）：从首个通知行起整段丢弃。新写入的
-    // user text 不再含通知，此分支只服务旧数据。
-    if LEGACY_IMAGE_NOTICE_LINE_PREFIXES
-      .iter()
-      .any(|prefix| trimmed.starts_with(prefix))
-    {
-      break;
-    }
-    kept.push(line);
-  }
-  // 仅附件消息没有正文可作标题：回退第一个 hint 文件名，
-  // 否则重启后 derive_* 返回 None，列表只能退化成 `Session <id前缀>`。
-  if kept.iter().all(|line| line.trim().is_empty()) {
-    return title_from_attachment.unwrap_or_default();
-  }
-  kept.join("\n")
+    kept.join("\n")
 }
 
 /// 匹配附件 hint 行并返回其中的文件名；不匹配时返回 None。
 fn attachment_hint_filename(line: &str) -> Option<&str> {
-  let trimmed = line.trim_start();
-  for prefix in ATTACHMENT_HINT_LINE_PATTERNS {
-    let Some(rest) = trimmed.strip_prefix(prefix) else {
-      continue;
-    };
-    let end = rest.find('"')?;
-    let name = rest[..end].trim();
-    return if name.is_empty() { None } else { Some(name) };
-  }
-  None
+    let trimmed = line.trim_start();
+    for prefix in ATTACHMENT_HINT_LINE_PATTERNS {
+        let Some(rest) = trimmed.strip_prefix(prefix) else {
+            continue;
+        };
+        let end = rest.find('"')?;
+        let name = rest[..end].trim();
+        return if name.is_empty() { None } else { Some(name) };
+    }
+    None
 }
 
 /// 清空标记：曾有快照、现为空时写入，声明旧上下文失效。
@@ -155,8 +154,10 @@ pub fn build_runtime_snapshot(
     }
     let mut out = Vec::with_capacity(parts.len() + 1);
     out.push(
-        format!("{RUNTIME_CONTEXT_HEADING}\n\n以下运行时快照适用于当前请求，不是用户正文的字面内容。")
-            .to_string(),
+        format!(
+            "{RUNTIME_CONTEXT_HEADING}\n\n以下运行时快照适用于当前请求，不是用户正文的字面内容。"
+        )
+        .to_string(),
     );
     out.extend(parts);
     out.join("\n\n")
@@ -213,10 +214,7 @@ mod tests {
         assert!(proj.project("").is_none());
         assert_eq!(proj.project("A").as_deref(), Some("A"));
         assert!(proj.project("A").is_none());
-        assert_eq!(
-            proj.project("").as_deref(),
-            Some(RUNTIME_CONTEXT_CLEARED)
-        );
+        assert_eq!(proj.project("").as_deref(), Some(RUNTIME_CONTEXT_CLEARED));
         assert!(proj.project("").is_none());
     }
 

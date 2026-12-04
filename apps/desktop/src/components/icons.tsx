@@ -416,3 +416,14 @@ export function PanelLeftIcon(props: React.SVGProps<SVGSVGElement>): React.React
     </svg>
   );
 }
+
+/** 统计导航图标：三根递增圆角柱（与轨条图标同风格 stroke 1.4） */
+export function StatsBarsIcon(props: React.SVGProps<SVGSVGElement>): React.ReactElement {
+  return (
+    <svg aria-hidden="true" fill="none" height="20" viewBox="0 0 20 20" width="20" xmlns="http://www.w3.org/2000/svg" {...props}>
+      <path d="M4.5 16V10.5" stroke="currentColor" strokeLinecap="round" strokeWidth="1.6" />
+      <path d="M10 16V4.5" stroke="currentColor" strokeLinecap="round" strokeWidth="1.6" />
+      <path d="M15.5 16V7.5" stroke="currentColor" strokeLinecap="round" strokeWidth="1.6" />
+    </svg>
+  );
+}

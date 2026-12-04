@@ -30,9 +30,32 @@ pub const EXPLORE_ENABLED_TOOLS: &[&str] = &[
 /// 可用环境变量 `GITEAM_SUBAGENT_TIMEOUT_SECS` 覆盖；`0` = 不限时。
 pub const DEFAULT_CHILD_TIMEOUT_SECS: u64 = 600;
 
+/// 到期收尾预告窗（秒）：墙钟到期前提前注入 steer，让子 agent 丢弃剩余探索、
+/// 基于已收集证据直接输出总结（对照 dsh「无硬丢弃、优先部分摘要」语义）。
+/// 可用 `GITEAM_SUBAGENT_WIND_DOWN_SECS` 覆盖；`0` = 关闭收尾预告。
+pub const DEFAULT_CHILD_WIND_DOWN_SECS: u64 = 90;
+
+#[must_use]
+pub fn child_wind_down_secs() -> Option<std::time::Duration> {
+    let raw = std::env::var("GITEAM_SUBAGENT_WIND_DOWN_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CHILD_WIND_DOWN_SECS);
+    if raw == 0 {
+        None
+    } else {
+        Some(std::time::Duration::from_secs(raw))
+    }
+}
+
 /// 子 agent 无进展超时（秒）：长时间无工具/无流式输出才判死（Hermes stall 方向）。
 /// 可用 `GITEAM_SUBAGENT_STALL_SECS` 覆盖；`0` = 关闭 stall（只靠墙钟）。
 pub const DEFAULT_CHILD_STALL_SECS: u64 = 240;
+
+/// 子 agent 首响应宽限（秒）：首个流式/工具事件到来前不套 stall 判定，
+/// 只受墙钟约束。慢端点 TTFT 可达 240s+，宽限覆盖它且早于默认墙钟。
+/// 可用 `GITEAM_SUBAGENT_FIRST_RESPONSE_GRACE_SECS` 覆盖；`0` = 关闭宽限。
+pub const DEFAULT_CHILD_FIRST_RESPONSE_GRACE_SECS: u64 = 360;
 
 /// 批并行上限，对齐 Hermes `delegation.max_concurrent_children` 默认 3。
 pub const MAX_CONCURRENT_CHILDREN: usize = 3;
@@ -148,14 +171,17 @@ There is no bash and no file editing unless listed above, and you cannot spawn \
 further subagents — do not attempt tools outside this list."
     ));
     let delivery = match definition.subagent_type {
-        SubagentType::Explore => "\
+        SubagentType::Explore => {
+            "\
 When finished, provide a clear, concise summary of:\n\
 - What you inspected\n\
 - Key file paths, symbols, and call chains\n\
 - Open risks or unknowns\n\
 - Evidence the parent can act on (no full implementation plan unless asked)\n\n\
-Lead with findings and prefer bullets — your response is returned to the parent agent.",
-        _ => "\
+Lead with findings and prefer bullets — your response is returned to the parent agent."
+        }
+        _ => {
+            "\
 When finished, provide a clear, concise summary of:\n\
 - What you did\n\
 - What you found or accomplished\n\
@@ -164,7 +190,8 @@ When finished, provide a clear, concise summary of:\n\
 - Any issues or unresolved questions\n\n\
 Lead with outcomes and prefer bullets over process narration — your response is \
 returned to the parent agent as a summary, and overlong summaries crowd out the \
-parent's context window. Do not ask the parent to switch modes; just deliver the plan.",
+parent's context window. Do not ask the parent to switch modes; just deliver the plan."
+        }
     };
     parts.push(format!(
         "\nComplete this task using the tools available to you. \
@@ -195,6 +222,22 @@ pub fn child_stall_secs() -> Option<std::time::Duration> {
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_CHILD_STALL_SECS);
+    if raw == 0 {
+        None
+    } else {
+        Some(std::time::Duration::from_secs(raw))
+    }
+}
+
+/// 解析子 agent 首响应宽限（秒）：首个流式/工具事件到来前不套 stall 判定，
+/// 只受墙钟约束。慢端点 TTFT 可达 240s+，360s 宽限覆盖它且早于默认墙钟。
+/// 可用 `GITEAM_SUBAGENT_FIRST_RESPONSE_GRACE_SECS` 覆盖；`0` = 关闭宽限。
+#[must_use]
+pub fn child_first_response_grace_secs() -> Option<std::time::Duration> {
+    let raw = std::env::var("GITEAM_SUBAGENT_FIRST_RESPONSE_GRACE_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CHILD_FIRST_RESPONSE_GRACE_SECS);
     if raw == 0 {
         None
     } else {

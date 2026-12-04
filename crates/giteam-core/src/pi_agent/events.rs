@@ -25,6 +25,10 @@ pub struct AgentEventEnvelope {
     pub session_id: String,
     pub run_id: Option<String>,
     pub timestamp_ms: u64,
+    /// 子 agent 镜像事件标记：session_id 是子会话 id，但事件由父 run stream 下发。
+    /// 前端用它把子 agent 审批卡挂到父会话的裁决列表（否则按 sessionId 过滤丢弃）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_child_session: bool,
     pub event: AgentEvent,
 }
 
@@ -138,7 +142,11 @@ pub enum AgentEvent {
     Retry {
         phase: String,
         attempt: u32,
-        #[serde(default, rename = "maxAttempts", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "maxAttempts",
+            skip_serializing_if = "Option::is_none"
+        )]
         max_attempts: Option<u32>,
         #[serde(default, rename = "delayMs", skip_serializing_if = "Option::is_none")]
         delay_ms: Option<u64>,
@@ -386,6 +394,7 @@ impl PiEventTranslator {
             session_id: self.session_id.clone(),
             run_id: Some(self.run_id.clone()),
             timestamp_ms: now_ms(),
+            from_child_session: false,
             event,
         }
     }

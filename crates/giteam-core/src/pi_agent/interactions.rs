@@ -42,6 +42,16 @@ impl InteractionRunContext {
         publish_event(&self.subscribers, &self.event_buffers, &envelope);
         (self.sink)(envelope);
     }
+
+    /// 子会话事件镜像入口：发到父 run 的所有通道（SSE/ring/sink），但
+    /// envelope 标记 `fromChildSession`。前端据此把子 agent 审批卡挂到
+    /// 父会话裁决列表，而不是按 sessionId 过滤丢弃。
+    pub fn publish_forwarded(&self, event: AgentEvent) {
+        let mut envelope = self.translator.envelope(event);
+        envelope.from_child_session = true;
+        publish_event(&self.subscribers, &self.event_buffers, &envelope);
+        (self.sink)(envelope);
+    }
 }
 
 /// 工具风险分级。read 直通；write/execute/network/system 一律先审批。
@@ -234,7 +244,10 @@ impl InteractionHub {
 
     /// 供围栏工具热读：优先会话绑定的 repo_path，否则回退传入 cwd。
     #[must_use]
-    pub fn sandbox_policy_for(&self, fallback_cwd: &std::path::Path) -> super::sandbox_policy::SandboxExecutionPolicy {
+    pub fn sandbox_policy_for(
+        &self,
+        fallback_cwd: &std::path::Path,
+    ) -> super::sandbox_policy::SandboxExecutionPolicy {
         let root = self
             .repo_path
             .lock()
@@ -456,12 +469,24 @@ impl InteractionStore {
         Ok(())
     }
 
+    /// 当前待裁决的交互列表（可按 session 过滤）。
+    ///
+    /// `session_id=Some(父会话)` 时同时投影其子会话 pending 审批：桌面端
+    /// 轮询兜底 / 重连对账时，即使实时 `fromChildSession` 镜像事件丢失，
+    /// 也能把子 agent 的审批卡弹到父窗口。投影保留子会话 `session_id`
+    /// （回复按 interaction id 路由，不依赖 session_id），前端据此区分
+    /// 「来自子任务」与父会话自己的卡。子会话映射由 service 注入
+    /// （store 不感知 session catalog）。
     #[must_use]
-    pub fn list_pending(&self, session_id: Option<&str>) -> Vec<AgentInteraction> {
+    pub fn list_pending(
+        &self,
+        session_id: Option<&str>,
+        child_parent_session_id: impl Fn(&str) -> Option<String>,
+    ) -> Vec<AgentInteraction> {
         self.pending.lock().map_or_else(
             |_| Vec::new(),
             |pending| {
-                pending
+                let mut items: Vec<AgentInteraction> = pending
                     .values()
                     .filter(|entry| {
                         session_id.is_none_or(|session_id| {
@@ -469,7 +494,29 @@ impl InteractionStore {
                         })
                     })
                     .map(|entry| entry.interaction.clone())
-                    .collect()
+                    .collect();
+                if let Some(session_id) = session_id {
+                    for entry in pending.values() {
+                        // 只投影权限卡；question 面向发起会话，避免子会话死等父侧答题。
+                        let AgentInteraction::Permission {
+                            session_id: child_session,
+                            ..
+                        } = &entry.interaction
+                        else {
+                            continue;
+                        };
+                        if child_session == session_id {
+                            continue;
+                        }
+                        if child_parent_session_id(child_session).as_deref() != Some(session_id) {
+                            continue;
+                        }
+                        // 保留子会话 session_id：前端据此打「来自子任务」标记，
+                        // 父会话自己的 bash 等审批不会被误标。
+                        items.push(entry.interaction.clone());
+                    }
+                }
+                items
             },
         )
     }
@@ -670,6 +717,60 @@ mod tests {
             input: serde_json::json!({"command": "ls"}),
             created_at_ms: 1,
         }
+    }
+
+    #[test]
+    fn list_pending_projects_child_permission_to_parent() {
+        let store = Arc::new(InteractionStore::new());
+        let (context, _rx) = test_context("child-1", "sub-run-1");
+        let interaction = permission("int-child", "child-1", "sub-run-1");
+        let store_for_request = Arc::clone(&store);
+        let context_for_request = context.clone();
+        let waiter = thread::spawn(move || {
+            futures::executor::block_on(store_for_request.request(
+                interaction,
+                &context_for_request,
+                Duration::from_secs(60),
+            ))
+        });
+        thread::sleep(Duration::from_millis(50));
+        let child_parent = |child_session_id: &str| -> Option<String> {
+            (child_session_id == "child-1").then(|| "parent-1".to_string())
+        };
+
+        // 父列表应投影子 pending（保留子会话 session_id）；子/无关列表保持各自作用域。
+        let parent_items = store.list_pending(Some("parent-1"), child_parent);
+        assert_eq!(parent_items.len(), 1);
+        match &parent_items[0] {
+            AgentInteraction::Permission { session_id, .. } => {
+                assert_eq!(session_id, "child-1");
+            }
+            _ => panic!("expected permission interaction"),
+        }
+
+        let child_items = store.list_pending(Some("child-1"), child_parent);
+        assert_eq!(child_items.len(), 1);
+        match &child_items[0] {
+            AgentInteraction::Permission { session_id, .. } => {
+                assert_eq!(session_id, "child-1");
+            }
+            _ => panic!("expected permission interaction"),
+        }
+
+        let unrelated = store.list_pending(Some("other"), child_parent);
+        assert!(unrelated.is_empty());
+
+        store
+            .reply("int-child", AgentInteractionReply::Once)
+            .expect("reply child interaction");
+        let resolution = waiter.join().expect("waiter should finish");
+        assert!(matches!(
+            resolution,
+            InteractionResolution::Reply(AgentInteractionReply::Once)
+        ));
+        assert!(store
+            .list_pending(Some("parent-1"), child_parent)
+            .is_empty());
     }
 
     #[test]

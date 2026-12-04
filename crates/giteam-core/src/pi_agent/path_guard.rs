@@ -291,9 +291,7 @@ mod tests {
     #[test]
     fn rejects_parent_escape_and_outside_absolute() {
         let cwd = PathBuf::from("/repo/project");
-        assert!(
-            resolve_within_workspace(&cwd, "../secret", SandboxMode::WorkspaceWrite).is_err()
-        );
+        assert!(resolve_within_workspace(&cwd, "../secret", SandboxMode::WorkspaceWrite).is_err());
         assert!(
             resolve_within_workspace(&cwd, "/etc/passwd", SandboxMode::WorkspaceWrite).is_err()
         );
@@ -306,24 +304,20 @@ mod tests {
     fn bash_rejects_etc_passwd_but_allows_system_bins_and_in_repo() {
         let cwd = PathBuf::from("/repo/project");
         let mode = SandboxMode::WorkspaceWrite;
-        assert!(reject_shell_command_escaping_workspace(
-            &cwd,
-            "cat /etc/passwd | head -3",
-            mode
-        )
-        .is_err());
+        assert!(
+            reject_shell_command_escaping_workspace(&cwd, "cat /etc/passwd | head -3", mode)
+                .is_err()
+        );
         assert!(reject_shell_command_escaping_workspace(&cwd, "cargo test", mode).is_ok());
         assert!(
             reject_shell_command_escaping_workspace(&cwd, "/usr/bin/env bash -lc 'ls'", mode)
                 .is_ok()
         );
         assert!(reject_shell_command_escaping_workspace(&cwd, "cat src/main.rs", mode).is_ok());
-        assert!(reject_shell_command_escaping_workspace(
-            &cwd,
-            "cat /repo/project/README.md",
-            mode
-        )
-        .is_ok());
+        assert!(
+            reject_shell_command_escaping_workspace(&cwd, "cat /repo/project/README.md", mode)
+                .is_ok()
+        );
         assert!(
             reject_shell_command_escaping_workspace(&cwd, "cat ../../etc/passwd", mode).is_err()
         );

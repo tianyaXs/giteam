@@ -24,6 +24,7 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettingsDraft = {
   shellToolPartsExpanded: false,
   editToolPartsExpanded: false,
   showSessionProgressBar: true,
+  autoOpenChildSessionPane: true,
   notificationsAgent: true,
   notificationsPermissions: true,
   notificationsErrors: false,
@@ -225,6 +226,7 @@ export function loadGeneralSettings(
       navigatorScope: parsed.navigatorScope === "sent" ? "sent" : "all",
       navigatorStyle: parsed.navigatorStyle === "sailing" ? "sailing" : "rail",
       contentProtectEnabled: parsed.contentProtectEnabled !== false,
+      autoOpenChildSessionPane: parsed.autoOpenChildSessionPane !== false,
       contentProtectIdleSec: normalizeContentProtectIdleSec(parsed.contentProtectIdleSec),
       contentProtectEffect: normalizeContentProtectEffect(parsed.contentProtectEffect),
       // 数值字段防御归一：手改 localStorage 产生的 NaN/负数/小数组值回退为 0（不限制）。

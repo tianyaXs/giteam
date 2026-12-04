@@ -1765,6 +1765,7 @@ fn handle_api_request(req: HttpRequest, remote_ip: Option<IpAddr>) -> (u16, Valu
             parent_session_id: None,
             parent_tool_call_id: None,
             session_kind: "primary".to_string(),
+            parent_event_sink: None,
         };
         ensure_stable_process_cwd();
         return match pi_block_on(PiAgentService::global().create_session(config)) {
@@ -2365,10 +2366,10 @@ fn handle_api_request(req: HttpRequest, remote_ip: Option<IpAddr>) -> (u16, Valu
         if request.preset.trim().is_empty() {
             return (400, serde_json::json!({ "error": "preset is required" }));
         }
-        return match pi_block_on(PiAgentService::global().set_permission_preset(
-            request.session_id.as_str(),
-            request.preset.as_str(),
-        )) {
+        return match pi_block_on(
+            PiAgentService::global()
+                .set_permission_preset(request.session_id.as_str(), request.preset.as_str()),
+        ) {
             Ok(preset) => (200, serde_json::json!({ "ok": true, "preset": preset })),
             Err(error) => pi_error_response(error),
         };

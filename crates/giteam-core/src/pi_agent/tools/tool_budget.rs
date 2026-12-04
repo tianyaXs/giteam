@@ -13,6 +13,9 @@ use pi::tools::ToolEffects;
 use serde_json::Value;
 
 /// 子 agent 默认更紧：单次 read 默认 200 行、硬顶 400；结果超阈值落盘。
+/// `max_result_chars`（8192）对齐 dsh compaction-tool-result-pruner 的默认
+/// `thresholdChars`：实测超长子任务 24K 阈值放行 6/6 个 24K–67K 工具堆积，
+/// 把输入推到 145K token；8192 档让单步压力提前被截断+落盘。
 #[derive(Debug, Clone)]
 pub struct ToolBudgetConfig {
     /// `read` 未传 `limit` 时注入的默认行数。
@@ -23,6 +26,9 @@ pub struct ToolBudgetConfig {
     pub max_result_chars: usize,
     /// 落盘目录；None 时只截断不落盘。
     pub spill_dir: Option<PathBuf>,
+    /// 子会话标记：审批请求改投父 run stream（用户可见、可裁决），
+    /// 避免子会话 hub 无 run 上下文导致审批静默挂满 300s 超时。
+    pub is_subagent: bool,
 }
 
 impl ToolBudgetConfig {
@@ -32,8 +38,9 @@ impl ToolBudgetConfig {
         Self {
             default_read_limit: Some(200),
             max_read_limit: Some(400),
-            max_result_chars: 24_000,
+            max_result_chars: 8_192,
             spill_dir,
+            is_subagent: true,
         }
     }
 
@@ -45,6 +52,7 @@ impl ToolBudgetConfig {
             max_read_limit: Some(800),
             max_result_chars: 48_000,
             spill_dir,
+            is_subagent: false,
         }
     }
 }
@@ -376,6 +384,7 @@ mod tests {
                 max_read_limit: Some(400),
                 max_result_chars: 500,
                 spill_dir: Some(dir.path().to_path_buf()),
+                is_subagent: true,
             }),
         );
 

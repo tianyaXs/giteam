@@ -5,6 +5,7 @@ import {
   canRemapAssistantForTurn,
   canRemapAssistantPlaceholder,
   coalesceRuntimeParts,
+  agentSegmentStepCount,
   mayMergeAdjacentAssistants,
   shouldKeepLiveAssistant,
   type AgentDetailedPart
@@ -134,6 +135,57 @@ describe("mayMergeAdjacentAssistants (UI turn gate)", () => {
     // 重启后 JSONL 历史没有 turnId；相邻 assistant 必须重新折叠为一个活动卡片。
     expect(mayMergeAdjacentAssistants("", "")).toBe(true);
     expect(mayMergeAdjacentAssistants(undefined, null)).toBe(true);
+  });
+
+  it("segment step count excludes reasoning but keeps real tool calls", () => {
+    // 2026-12-03 实证：重启后历史「thinking + thinking + find」合并进一段，
+    // 段头曾显示「已运行 3 个步骤」，展开却只有 1 个 find。
+    const steps = [
+      {
+        kind: "tool-batch",
+        key: "batch",
+        batchKind: "shell",
+        parts: [
+          { id: "r1", type: "reasoning", text: "想" },
+          { id: "r2", type: "reasoning", text: "再想" },
+          { id: "call_1", type: "toolCall", toolName: "find", status: "completed" }
+        ]
+      }
+    ] as never[];
+    expect(agentSegmentStepCount(steps)).toBe(1);
+    // 正常工作段：3 个工具调用仍计 3。
+    const workSteps = [
+      {
+        kind: "tool-batch",
+        key: "batch",
+        batchKind: "shell",
+        parts: [
+          { id: "a", type: "toolCall", toolName: "bash", status: "completed" },
+          { id: "b", type: "toolCall", toolName: "bash", status: "completed" },
+          { id: "c", type: "toolCall", toolName: "find", status: "completed" }
+        ]
+      }
+    ] as never[];
+    expect(agentSegmentStepCount(workSteps)).toBe(3);
+  });
+
+  it("pure reasoning segment counts zero steps (thinking is not a step)", () => {
+    const reasoningOnly = [
+      { kind: "reasoning", key: "r", parts: [{ id: "r1", type: "reasoning", text: "思考" }] }
+    ] as never[];
+    expect(agentSegmentStepCount(reasoningOnly)).toBe(0);
+    const reasoningBatch = [
+      {
+        kind: "tool-batch",
+        key: "batch",
+        batchKind: "shell",
+        parts: [
+          { id: "r1", type: "reasoning", text: "想" },
+          { id: "r2", type: "reasoning", text: "再想" }
+        ]
+      }
+    ] as never[];
+    expect(agentSegmentStepCount(reasoningBatch)).toBe(0);
   });
 
   it("same turnId merge then coalesce keeps highest retry attempt", () => {

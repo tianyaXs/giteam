@@ -456,6 +456,31 @@ export function canRemapAssistantPlaceholder(
   return assistantTurnPhase(msg, parts) !== "settled";
 }
 
+/**
+ * 段头「已运行 N 个步骤」计数：只数展开列表真实渲染的工具调用。
+ * reasoning（模型内部思考）不渲染成步骤行，若计入会出现
+ * 「显示 N 步实际只有 1 步」（2026-12-03 实证：重启后历史
+ * thinking+thinking+find 合并进一段，段头 3 步展开只有 1 个 find）。
+ * 纯思考段（流式中还没出现工具）没有可数调用，回退 1 保证不显示 0 步。
+ */
+export function agentSegmentStepCount<TGroup extends { kind: string }>(
+  steps: readonly TGroup[]
+): number {
+  // 思考不算步骤：纯思考段返回 0，由调用方隐藏「N 个步骤」描述，
+  // 不再兜底 1（那会把“只思考了一小段”伪装成 1 个步骤）。
+  return steps.reduce((sum, step) => {
+    if (step.kind === "reasoning") return sum;
+    if (step.kind === "context" || step.kind === "tool-batch") {
+      const parts = ((step as { parts?: unknown }).parts || []) as Array<{ type?: string }>;
+      const calls = parts.filter(
+        (part) => String(part?.type || "") !== "reasoning"
+      ).length;
+      return sum + calls;
+    }
+    return sum + 1;
+  }, 0);
+}
+
 /** 新 user 是否可插到该助手前面（仅 open）。 */
 export function canInsertUserBeforeAssistant(
   msg: AssistantTurnPhaseMessage | undefined | null,

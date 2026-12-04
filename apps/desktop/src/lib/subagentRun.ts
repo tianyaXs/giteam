@@ -60,6 +60,33 @@ function descriptionFromTaskEntry(entry: unknown): string {
   return coalesceText(row.description, row.title, row.name, firstLine(coalesceText(row.prompt)));
 }
 
+/**
+ * 取子任务的完整 prompt 原文（用于子会话抽屉的运行中提问气泡）。
+ * 与 extractTaskDescriptionFromParentInput 同构，但不做 firstLine 截断。
+ */
+export function extractTaskPromptFromParentInput(
+  parent: AgentDetailedPart | null | undefined,
+  index?: number
+): string {
+  if (!parent) return "";
+  const input = ((parent as { input?: Record<string, unknown> }).input || {}) as Record<string, unknown>;
+  const details = ((parent as { details?: Record<string, unknown> }).details || {}) as Record<string, unknown>;
+  const tasks = Array.isArray(input.tasks)
+    ? input.tasks
+    : Array.isArray(details.tasks)
+      ? details.tasks
+      : null;
+  if (tasks && typeof index === "number" && index >= 0 && index < tasks.length) {
+    const entry = tasks[index] as Record<string, unknown> | undefined;
+    const fromTask = entry ? coalesceText(entry.prompt, entry.description) : "";
+    if (fromTask) return fromTask;
+  }
+  return coalesceText(
+    (parent as { subagentPrompt?: string }).subagentPrompt,
+    input.prompt
+  );
+}
+
 /** 从父 task 的 tasks[] / 顶层字段取第 index 个子任务标题。 */
 export function extractTaskDescriptionFromParentInput(
   parent: AgentDetailedPart | null | undefined,
@@ -388,6 +415,25 @@ export function applySubagentChildEventToPart(
             }
           : {})
       })
+    };
+  }
+
+  if (type === "interaction.requested") {
+    const interaction = (childEvent as { interaction?: unknown }).interaction;
+    if (!interaction) return part;
+    return {
+      ...part,
+      childPendingInteraction: interaction
+    };
+  }
+
+  if (type === "interaction.resolved") {
+    const resolvedId = normalizeText((childEvent as { id?: string }).id);
+    const pending = part.childPendingInteraction as { id?: string } | undefined;
+    if (resolvedId && pending?.id && pending.id !== resolvedId) return part;
+    return {
+      ...part,
+      childPendingInteraction: null
     };
   }
 

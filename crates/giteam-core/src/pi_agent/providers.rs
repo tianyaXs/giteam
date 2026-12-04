@@ -322,8 +322,11 @@ impl ProviderCatalog {
                     .filter_map(|row| row.as_str().and_then(pi::sdk::InputType::parse))
                     .collect::<Vec<pi::sdk::InputType>>()
             });
-        let input_types =
-            declared_input_types(existing_declared_input.as_deref(), provider, &input.base_url);
+        let input_types = declared_input_types(
+            existing_declared_input.as_deref(),
+            provider,
+            &input.base_url,
+        );
         let new_model = serde_json::json!({
             "id": model_id,
             "name": model_name,
@@ -525,21 +528,20 @@ impl ProviderCatalog {
         // provider，与 session_supports_images 的乐观判定一致，pi 内核不再把
         // image block 替换成"不支持图片"占位符。已有显式声明优先保留。
         let default_input_types = declared_input_types(None, &provider_id, base_url);
-        let mut models = ids
-            .iter()
-            .map(|id| {
-                let name = name_by_id.get(id).cloned().unwrap_or_else(|| id.clone());
-                let input_types = input_by_id
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| default_input_types.iter().map(|s| s.to_string()).collect());
-                serde_json::json!({
-                    "id": id,
-                    "name": name,
-                    "input": input_types,
+        let mut models =
+            ids.iter()
+                .map(|id| {
+                    let name = name_by_id.get(id).cloned().unwrap_or_else(|| id.clone());
+                    let input_types = input_by_id.get(id).cloned().unwrap_or_else(|| {
+                        default_input_types.iter().map(|s| s.to_string()).collect()
+                    });
+                    serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "input": input_types,
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
+                .collect::<Vec<_>>();
         models.extend(kept);
         // authHeader 必须显式 true：pi 对「无内置 defaults 的自定义 openai-compatible.*」
         // 仅在 models.json 内嵌 apiKey 时才默认开 Bearer；giteam 密钥在 vault，
@@ -816,9 +818,12 @@ impl ProviderCatalog {
                 .get("models")
                 .and_then(|value| value.as_array())
                 .is_some_and(|models| {
-                    models
-                        .iter()
-                        .any(|model| model.get("input").and_then(serde_json::Value::as_array).is_none())
+                    models.iter().any(|model| {
+                        model
+                            .get("input")
+                            .and_then(serde_json::Value::as_array)
+                            .is_none()
+                    })
                 });
             if !needs_repair {
                 continue;
@@ -847,7 +852,11 @@ impl ProviderCatalog {
                 let Some(obj) = model.as_object_mut() else {
                     continue;
                 };
-                if obj.get("input").and_then(serde_json::Value::as_array).is_some() {
+                if obj
+                    .get("input")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some()
+                {
                     continue;
                 }
                 let Some(model_id) = obj
@@ -857,13 +866,10 @@ impl ProviderCatalog {
                 else {
                     continue;
                 };
-                let matched = builtin_registry
-                    .models()
-                    .iter()
-                    .find(|candidate| {
-                        candidate.model.provider.eq_ignore_ascii_case(&provider_id)
-                            && candidate.model.id.eq_ignore_ascii_case(&model_id)
-                    });
+                let matched = builtin_registry.models().iter().find(|candidate| {
+                    candidate.model.provider.eq_ignore_ascii_case(&provider_id)
+                        && candidate.model.id.eq_ignore_ascii_case(&model_id)
+                });
                 let input_value = matched
                     .map(|found| {
                         serde_json::json!(found
@@ -1691,7 +1697,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let auth_path = dir.join("auth.json");
-        (ProviderCatalog::new(SecretStore::new(auth_path)), dir.join("models.json"))
+        (
+            ProviderCatalog::new(SecretStore::new(auth_path)),
+            dir.join("models.json"),
+        )
     }
 
     #[test]
@@ -1756,12 +1765,20 @@ mod tests {
         );
         // 清单明确未声明 image（如 deepseek 官方端点）→ [text]，不乐观。
         assert_eq!(
-            declared_input_types(Some(&[InputType::Text]), "deepseek", "https://api.deepseek.com"),
+            declared_input_types(
+                Some(&[InputType::Text]),
+                "deepseek",
+                "https://api.deepseek.com"
+            ),
             vec!["text"]
         );
         // 清单未描述（新用户自定义 openai-compatible 端点）→ 乐观 [text, image]。
         assert_eq!(
-            declared_input_types(None, "openai-compatible.indemind", "https://api.indemind.com/v1"),
+            declared_input_types(
+                None,
+                "openai-compatible.indemind",
+                "https://api.indemind.com/v1"
+            ),
             vec!["text", "image"]
         );
         // 官方内置厂商且清单未描述 → [text]，不乐观。
@@ -1772,7 +1789,11 @@ mod tests {
         // 回归（2026-11-30）：kimi-for-coding 旧版条目缺 input。条目缺声明时
         // 必须回查 pi 路由缺省——其路由 input=[text, image]，别名同样命中。
         assert_eq!(
-            declared_input_types(None, "kimi-for-coding", "https://api.kimi.com/coding/v1/messages"),
+            declared_input_types(
+                None,
+                "kimi-for-coding",
+                "https://api.kimi.com/coding/v1/messages"
+            ),
             vec!["text", "image"]
         );
         assert_eq!(
@@ -1803,11 +1824,23 @@ mod tests {
             "kimi-for-coding",
             "https://api.kimi.com/coding/v1/messages"
         ));
-        assert!(model_supports_images(None, "kimi-coding", "https://api.kimi.com/coding"));
+        assert!(model_supports_images(
+            None,
+            "kimi-coding",
+            "https://api.kimi.com/coding"
+        ));
         // 乐观轨：第三方端点按支持处理（产品选择：默认允许图片）。
-        assert!(model_supports_images(None, "openai-compatible.indemind", "https://api.indemind.com/v1"));
+        assert!(model_supports_images(
+            None,
+            "openai-compatible.indemind",
+            "https://api.indemind.com/v1"
+        ));
         // 官方内置厂商且无路由缺省 → 不乐观。
-        assert!(!model_supports_images(None, "deepseek", "https://api.deepseek.com"));
+        assert!(!model_supports_images(
+            None,
+            "deepseek",
+            "https://api.deepseek.com"
+        ));
     }
 
     /// 端到端回归：新用户连接 OpenAI 兼容端点（/v1/models 发现）后，
@@ -1833,7 +1866,9 @@ mod tests {
             .to_string();
             // 首连成功后每次 connect 只发一次 GET /models：首连 + 重连共 2 次。
             for _ in 0..2 {
-                let Ok((stream, _)) = listener.accept() else { break };
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
                 let mut stream = stream;
                 use std::io::{Read as _, Write as _};
                 let mut buf = [0u8; 2048];
@@ -1923,7 +1958,10 @@ mod tests {
             .find_model("openai-compatible.acme", "acme-chat")
             .expect("find acme-chat")
             .expect("acme-chat should exist");
-        assert!(found.image_input, "custom endpoint must be image-optimistic");
+        assert!(
+            found.image_input,
+            "custom endpoint must be image-optimistic"
+        );
 
         let raw = std::fs::read_to_string(&models_path).expect("read models.json");
         let value: serde_json::Value = serde_json::from_str(&raw).expect("parse models.json");
@@ -2214,7 +2252,8 @@ mod tests {
         assert_eq!(repaired, vec!["openai-compatible.indemind".to_string()]);
 
         let root: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&models_path).expect("read")).expect("json");
+            serde_json::from_str(&std::fs::read_to_string(&models_path).expect("read"))
+                .expect("json");
         assert_eq!(
             root["providers"]["openai-compatible.indemind"]["authHeader"],
             true
@@ -2230,4 +2269,3 @@ mod tests {
         let _ = std::fs::remove_file(auth_path);
     }
 }
-

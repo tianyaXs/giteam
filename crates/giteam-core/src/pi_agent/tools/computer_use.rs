@@ -99,7 +99,11 @@ async fn focus_app_before_coordinates(controller: &dyn OsController, app: &Optio
         return;
     };
     let args = ["--app".to_string(), app.to_string()];
-    if controller.ad_command("focus-window", &args, None).await.is_ok() {
+    if controller
+        .ad_command("focus-window", &args, None)
+        .await
+        .is_ok()
+    {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
@@ -187,7 +191,9 @@ fn parse_action(input: &Value) -> std::result::Result<Action, String> {
             let role = parse_opt_str(input, "role");
             let name = parse_opt_str(input, "name");
             if role.is_none() && name.is_none() {
-                return Err("find 需要 role 或 name 至少一个（如 role=textfield、name=搜索）".into());
+                return Err(
+                    "find 需要 role 或 name 至少一个（如 role=textfield、name=搜索）".into(),
+                );
             }
             Ok(Action::Find {
                 app: parse_opt_str(input, "app"),
@@ -370,7 +376,8 @@ struct BatchStep {
     args: Option<Value>,
 }
 
-enum Action {    /// xcap 截图（自有屏幕录制权限，JPEG 直出——不走 CLI 的 PNG 通道）。
+enum Action {
+    /// xcap 截图（自有屏幕录制权限，JPEG 直出——不走 CLI 的 PNG 通道）。
     Screenshot,
     /// agent-desktop AX 树快照：每个可交互元素带 ref。skeleton/root 是官方
     /// 密树工作流（浅概览 → 从指定 ref 钻取）；wait_for 轮询等元素出现；
@@ -387,14 +394,10 @@ enum Action {    /// xcap 截图（自有屏幕录制权限，JPEG 直出——�
         surface: Option<String>,
     },
     /// 只读观察：列应用可见窗口（多实例时看窗口归属哪个进程、拿 window_id）。
-    ListWindows {
-        app: Option<String>,
-    },
+    ListWindows { app: Option<String> },
     /// 只读观察：列应用的独立 accessibility surface（window/menu/sheet/
     /// popover…）——浮层内容主窗口树里看不到时先问这个。
-    ListSurfaces {
-        app: Option<String>,
-    },
+    ListSurfaces { app: Option<String> },
     /// 官方 focus-window：把目标调到前台（--window-id 可在同名多实例里锁定
     /// 真实拥有窗口的进程，--app 会撞 AMBIGUOUS_TARGET）。消灭 Spotlight/
     /// Dock/osascript 绕路——那些曲线既慢又不稳。
@@ -696,7 +699,12 @@ impl Tool for ComputerUseTool {
                 // 官方 batch：JSON 数组位置参数，一次进程顺序执行全部步骤。
                 let json = match serde_json::to_string(&steps) {
                     Ok(json) => json,
-                    Err(e) => return Ok(denied_output("computer_use", &format!("batch 序列化失败: {e}"))),
+                    Err(e) => {
+                        return Ok(denied_output(
+                            "computer_use",
+                            &format!("batch 序列化失败: {e}"),
+                        ))
+                    }
                 };
                 run_ad("batch", &[json], None).await
             }
@@ -752,7 +760,11 @@ impl Tool for ComputerUseTool {
                     // 回 CLI 物理键入。--stdin 必须显式传：CLI 的 [VALUE] 位置
                     // 参数缺省时靠它从管道读，漏传即 INVALID_ARGS。
                     match controller
-                        .ad_command("set-value", &[r.clone(), "--stdin".to_string()], Some(&text))
+                        .ad_command(
+                            "set-value",
+                            &[r.clone(), "--stdin".to_string()],
+                            Some(&text),
+                        )
                         .await
                     {
                         Ok(envelope) if envelope_denies_action(&envelope) => {
@@ -765,7 +777,8 @@ impl Tool for ComputerUseTool {
                 None => {
                     focus_app_before_coordinates(controller.as_ref(), &app).await;
                     to_tool_output(controller.type_text(&text).await).and_then(|r| {
-                        screenshot_blocks(r, &action_str).ok_or_else(|| "操作输出编码失败".to_string())
+                        screenshot_blocks(r, &action_str)
+                            .ok_or_else(|| "操作输出编码失败".to_string())
                     })
                 }
             },

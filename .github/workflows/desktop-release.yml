@@ -45,17 +45,17 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const name = `Giteam ${tag}`;
-            const body = `## 本版重点（0.3.10）
+            const body = `## 本版重点（0.3.11）
 
-            - 修复 Windows 打开即风扇狂转、界面卡顿：治理 0.2.58 UI 大改版引入的永久 rAF 动画、空闲屏保必败 IPC、宠物窗高频轮询与后台定时刷新，全部按平台分支处理，macOS 体验逐帧不变
-            - 平台检测切换到 Tauri 官方 plugin-os 编译期常量：免疫 UA 缩减/策略覆盖/子串误判，主窗口与宠物窗共用，不保留浏览器回退
-            - Windows 老机器升级后风扇噪音与卡顿应显著改善
+            - 统计模块上线：导航新增统计页，汇总 token 消耗与会话数据，Lenis 惯性滚动；费用暂不展示（计费标准待定）
+            - 子会话查看重设计：运行中实时查看事件流；「查看」与自动展开同一进程视图；步骤计数只数工具、思考不计入；自动贴底跟随；隐藏滚动条防内容变形
+            - 修复段头标题误叫「已思考」：段名投票与步骤计数同口径
 
             ## 说明
 
             - 打开 **设置 → 关于** 即可安装，或在下方下载对应平台安装包
             - Windows 建议安装 Git for Windows
-            - 详细说明见 \`docs/releases/desktop-v0.3.10.md\``;
+            - 详细说明见 \`docs/releases/desktop-v0.3.11.md\``;
 
             let release;
             try {

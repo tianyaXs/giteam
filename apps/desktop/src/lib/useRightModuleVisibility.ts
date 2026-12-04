@@ -25,6 +25,8 @@ const DEFAULT_RIGHT_MODULE_VISIBILITY: Record<RightPaneTab, boolean> = {
   // 技能/记忆已上移到总导航，右栏不再提供这些 tab。
   skills: false,
   assetGraph: false,
+  // 子会话页签由任务事件驱动，不属于右侧模块可见性开关。
+  childSession: true,
 };
 
 export function useRightModuleVisibility(

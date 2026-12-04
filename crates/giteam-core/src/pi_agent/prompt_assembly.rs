@@ -117,10 +117,7 @@ mod tests {
         );
         assert!(report.stable_sections.contains(&"workspace"));
         assert!(!report.stable_sections.iter().any(|s| *s == "digest"));
-        assert_eq!(
-            report.runtime_sections,
-            vec!["sandbox", "digest", "extra"]
-        );
+        assert_eq!(report.runtime_sections, vec!["sandbox", "digest", "extra"]);
         assert!(report.estimated_runtime_tokens > 0);
     }
 }

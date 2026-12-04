@@ -530,6 +530,11 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
                       <strong className="truncate text-[13px] font-semibold leading-5 text-foreground">
                         {view.tool}
                       </strong>
+                      {request.parentSessionId ? (
+                        <span className="shrink-0 rounded-md bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-primary">
+                          子任务
+                        </span>
+                      ) : null}
                       {riskLabel ? (
                         <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
                           {riskLabel}

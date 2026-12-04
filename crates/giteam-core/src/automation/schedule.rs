@@ -181,12 +181,7 @@ fn weekday_num(wd: Weekday) -> u32 {
 }
 
 fn format_local_date(date: NaiveDate) -> String {
-    format!(
-        "{:04}-{:02}-{:02}",
-        date.year(),
-        date.month(),
-        date.day()
-    )
+    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
 }
 
 fn parse_origin_date(raw: &str) -> Option<NaiveDate> {
@@ -324,14 +319,10 @@ mod tests {
             hour: 14,
             minute: 0,
         }];
-        let next = compute_next_run_at_with_overrides(
-            ScheduleKind::Cron,
-            "0 9 * * *",
-            after,
-            &overrides,
-        )
-        .unwrap()
-        .unwrap();
+        let next =
+            compute_next_run_at_with_overrides(ScheduleKind::Cron, "0 9 * * *", after, &overrides)
+                .unwrap()
+                .unwrap();
         let local = Utc
             .timestamp_millis_opt(next)
             .single()

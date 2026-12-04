@@ -70,6 +70,7 @@ impl Tool for ArcTool {
 }
 
 use super::browser_controller::SharedBrowserController;
+use super::events::AgentEvent;
 use super::interactions::{InteractionHub, InteractionRisk};
 use super::os_controller::SharedOsController;
 use super::subagents::SubagentHost;
@@ -150,6 +151,9 @@ pub struct GiteamToolFactory {
     /// 经 wrap 链：ToolBudget + Approval（mcp__* 归 Write，fail-closed）。
     /// 配置变化只对新会话生效（load_for_repo 在 create_session 异步边界）。
     mcp_runtime: Option<Arc<super::mcp::McpRuntime>>,
+    /// 子会话专用：父 run 事件投影 sink。ApprovalTool 用它把子会话审批事件
+    /// 镜像到父会话 stream；主会话恒为 None。
+    parent_event_sink: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
 }
 
 impl GiteamToolFactory {
@@ -163,6 +167,34 @@ impl GiteamToolFactory {
         subagent_host: Option<Arc<dyn SubagentHost>>,
         tool_budget: ToolBudgetConfig,
         mcp_runtime: Option<Arc<super::mcp::McpRuntime>>,
+    ) -> Self {
+        Self::with_parent_sink(
+            hub,
+            enabled_tools,
+            session_dir,
+            browser_controller,
+            os_controller,
+            subagent_host,
+            tool_budget,
+            mcp_runtime,
+            None,
+        )
+    }
+
+    /// 带父 run 投影 sink 的构造（子会话专用）。`parent_event_sink` 非 None 时，
+    /// 所有经审批门禁的工具会把 requested/resolved 事件同时镜像到父 stream。
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_parent_sink(
+        hub: Arc<InteractionHub>,
+        enabled_tools: Option<&[String]>,
+        session_dir: Option<PathBuf>,
+        browser_controller: SharedBrowserController,
+        os_controller: SharedOsController,
+        subagent_host: Option<Arc<dyn SubagentHost>>,
+        tool_budget: ToolBudgetConfig,
+        mcp_runtime: Option<Arc<super::mcp::McpRuntime>>,
+        parent_event_sink: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
     ) -> Self {
         let question_enabled =
             enabled_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "question"));
@@ -223,6 +255,7 @@ impl GiteamToolFactory {
             subagent_host,
             tool_budget: Arc::new(tool_budget),
             mcp_runtime,
+            parent_event_sink,
         }
     }
 }
@@ -321,7 +354,19 @@ impl ToolFactory for GiteamToolFactory {
             let tool: Box<dyn Tool> =
                 Box::new(ToolBudgetTool::new(tool, Arc::clone(&self.tool_budget)));
             if InteractionRisk::for_tool(tool.name()).requires_approval() {
-                Box::new(ApprovalTool::new(tool, Arc::clone(&self.hub))) as Box<dyn Tool>
+                // 子会话：审批事件必须镜像到父 run stream，否则桌面端看不到
+                // 权限卡 → 300s 超时 → 用户侧表现为「长时间无进展被 stall 杀」。
+                let approval_tool: Box<dyn Tool> =
+                    if let Some(parent_sink) = &self.parent_event_sink {
+                        Box::new(ApprovalTool::for_subagent(
+                            tool,
+                            Arc::clone(&self.hub),
+                            Arc::clone(parent_sink),
+                        ))
+                    } else {
+                        Box::new(ApprovalTool::new(tool, Arc::clone(&self.hub)))
+                    };
+                approval_tool
             } else {
                 tool
             }
@@ -438,7 +483,6 @@ mod tests {
         ) -> std::result::Result<SubagentSpawnResult, String> {
             Err("stub".to_string())
         }
-
     }
 
     fn make_factory(enabled_tools: Option<&[String]>) -> GiteamToolFactory {

@@ -119,6 +119,8 @@ export type AgentInteraction =
       risk: string;
       input: unknown;
       createdAtMs: number;
+      /** 子会话审批投影到父会话时的归属标记（仅前端 listInteractions 投影，wire 不带；sessionId 保留子会话 id）。 */
+      parentSessionId?: string;
     }
   | {
       kind: "question";
@@ -128,6 +130,7 @@ export type AgentInteraction =
       toolCallId: string;
       questions: AgentQuestion[];
       createdAtMs: number;
+      parentSessionId?: string;
     };
 
 /** 客户端对交互的回复。once/always/reject 仅 permission；answers/cancel 仅 question。 */
@@ -198,6 +201,8 @@ export type AgentEvent = {
   sessionId: string;
   runId: string | null;
   timestampMs: number;
+  /** 子 agent 镜像事件标记：事件由父会话 stream 下发，但 interaction 属子会话。 */
+  fromChildSession?: boolean;
   event: {
     type: string;
     messageId?: string;
@@ -298,6 +303,64 @@ export type AgentEventSubscription = {
   close: () => void;
 };
 
+
+/** 「统计」模块：token 消耗与会话聚合（agent_usage_stats 返回结构）。 */
+export type UsageTotals = {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+  /** pi 仅对带定价的模型上报 cost；本地目录普遍未定价，前端不再展示费用。 */
+  costUsd?: number;
+};
+
+export type UsageDailyPoint = UsageTotals & { date: string; sessions: number };
+
+export type UsageModelStats = {
+  provider: string;
+  model: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+  sessions: number;
+  messages: number;
+};
+
+export type UsageRepoStats = {
+  name: string;
+  input: number;
+  output: number;
+  total: number;
+  sessions: number;
+};
+
+export type UsageSessionStats = UsageTotals & {
+  sessionId: string;
+  title: string | null;
+  repoName: string;
+  provider: string;
+  model: string;
+  sessionKind: string;
+  updatedAtMs: number;
+  messages: number;
+};
+
+export type UsageStatsReport = {
+  totals: UsageTotals;
+  sessionCount: number;
+  assistantMessages: number;
+  activeDays: number;
+  daily: UsageDailyPoint[];
+  models: UsageModelStats[];
+  repos: UsageRepoStats[];
+  sessions: UsageSessionStats[];
+  scannedSessions: number;
+  skippedFiles: number;
+};
+
 export type AgentClient = {
   runtimeInfo(): Promise<AgentRuntimeInfo>;
   createSession(input: CreateAgentSessionInput): Promise<AgentSessionSummary>;
@@ -313,6 +376,7 @@ export type AgentClient = {
   /** 无 runId 时按 session 中止活跃 run。 */
   abortSession(sessionId: string): Promise<boolean>;
   deleteSession(sessionId: string): Promise<boolean>;
+  usageStats(): Promise<UsageStatsReport>;
   listProviders(): Promise<AgentProviderInfo[]>;
   listModels(): Promise<AgentModelInfo[]>;
   findModel(provider: string, modelId: string): Promise<AgentModelInfo | null>;
@@ -389,6 +453,7 @@ function createTauriAgentClient(): AgentClient {
     abort: (runId) => invoke<boolean>("agent_abort", { runId }),
     abortSession: (sessionId) => invoke<boolean>("agent_abort_session", { sessionId }),
     deleteSession: (sessionId) => invoke<boolean>("agent_delete_session", { sessionId }),
+    usageStats: () => invoke<UsageStatsReport>("agent_usage_stats"),
     listProviders: () => invoke<AgentProviderInfo[]>("agent_list_providers"),
     listModels: () => invoke<AgentModelInfo[]>("agent_list_models"),
     findModel: (provider, modelId) =>
@@ -500,6 +565,21 @@ function createHttpAgentClient(baseUrl: string, token?: string): AgentClient {
       body: JSON.stringify({ sessionId }),
     })).ok,
     deleteSession: async (sessionId) => (await request<{ deleted: boolean }>(`/api/v1/agent/session?sessionId=${encodeURIComponent(sessionId)}`, { method: "DELETE" })).deleted,
+    usageStats: async () =>
+      (await request<{ usage?: UsageStatsReport }>(
+        "/api/v1/agent/usage-stats"
+      ))?.usage ?? {
+        totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, costUsd: 0 },
+        sessionCount: 0,
+        assistantMessages: 0,
+        activeDays: 0,
+        daily: [],
+        models: [],
+        repos: [],
+        sessions: [],
+        scannedSessions: 0,
+        skippedFiles: 0,
+      },
     listProviders: () => request<AgentProviderInfo[]>("/api/v1/agent/providers"),
     listModels: () => request<AgentModelInfo[]>("/api/v1/agent/models"),
     async findModel(provider, modelId) {
@@ -625,3 +705,6 @@ function createHttpAgentClient(baseUrl: string, token?: string): AgentClient {
 export function createAgentClient(options?: { controlBaseUrl?: string; token?: string }): AgentClient {
   return options?.controlBaseUrl ? createHttpAgentClient(options.controlBaseUrl, options.token) : createTauriAgentClient();
 }
+
+/** 桌面「统计」模块等非 hook 场景复用的默认客户端（Tauri / HTTP 按环境自动选择）。 */
+export const agentClient = createAgentClient();

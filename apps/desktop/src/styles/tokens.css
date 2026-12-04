@@ -27,6 +27,13 @@
   --chrome-line: rgba(255, 255, 255, 0.06);
   --nav-icon: rgba(255, 255, 255, 0.86);
   --nav-icon-active: #ffffff;
+  /* 统计图表：深色下高亮度暖金/天青，避免品牌蓝发闷 */
+  --stats-chart-input: #e8b45a;
+  --stats-chart-output: #6cb6ff;
+  --stats-chart-cache: #9a9aa3;
+  /* 统计选中态：亮蓝替代发闷的品牌蓝（--accent），贴近 macOS 深色系统蓝 */
+  --stats-accent: #0a84ff;
+  --stats-accent-contrast: #ffffff;
   --nav-item-active-bg: #323234;
   --nav-item-hover-bg: rgba(255, 255, 255, 0.04);
   --nav-item-active-ring: transparent;
@@ -157,7 +164,14 @@
   --activity-bg: #ebebef;
   --sidebar-bg: #ffffff;
   --chrome-line: rgba(0, 0, 0, 0.06);
-  --nav-icon: rgba(30, 30, 30, 0.45);
+  --nav-icon: rgba(30, 30, 30, 0.72);
+  /* 统计图表：浅色沿用品牌蓝 + 可读的次级色 */
+  --stats-chart-input: #0066b8;
+  --stats-chart-output: #4c9fd8;
+  --stats-chart-cache: #9a9aa3;
+  /* 统计选中态：浅色沿用品牌蓝，与全局一致 */
+  --stats-accent: #0066b8;
+  --stats-accent-contrast: #ffffff;
   --nav-icon-active: #141416;
   --nav-item-active-bg: rgba(0, 0, 0, 0.06);
   --nav-item-hover-bg: rgba(0, 0, 0, 0.035);

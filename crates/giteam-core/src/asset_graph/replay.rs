@@ -49,6 +49,7 @@ impl ReplayState {
             session_id: self.acc.session_id().to_string(),
             run_id: Some(self.acc.run_id().to_string()),
             timestamp_ms,
+            from_child_session: false,
             event,
         }
     }

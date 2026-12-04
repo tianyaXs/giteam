@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   buildBatchTaskChildPartsFromDetails,
-  enrichTaskToolPart
+  enrichTaskToolPart,
+  extractTaskPromptFromParentInput
 } from "./subagentRun";
 
 describe("enrichTaskToolPart terminal status", () => {
@@ -69,5 +70,43 @@ describe("buildBatchTaskChildPartsFromDetails", () => {
       isError: true,
       summary: "stalled"
     });
+  });
+});
+
+describe("extractTaskPromptFromParentInput", () => {
+  const parentShell = {
+    id: "tool_parent",
+    type: "toolCall",
+    toolCallId: "tool_parent",
+    toolName: "task",
+    input: {
+      tasks: [
+        { description: "调研卧室面积", prompt: "测量主卧与次卧的长宽，汇总总面积。" },
+        { prompt: "检查两个 Vue 项目共用的组件数量，给出清单。多行 prompt 不截断。" }
+      ]
+    }
+  };
+
+  it("returns the full prompt of the indexed task without truncation", () => {
+    const prompt = extractTaskPromptFromParentInput(parentShell as any, 1);
+    expect(prompt).toBe("检查两个 Vue 项目共用的组件数量，给出清单。多行 prompt 不截断。");
+  });
+
+  it("falls back to description when prompt is missing", () => {
+    const shell = {
+      id: "tool_parent",
+      type: "toolCall",
+      input: { tasks: [{ description: "只有描述" }] }
+    };
+    expect(extractTaskPromptFromParentInput(shell as any, 0)).toBe("只有描述");
+  });
+
+  it("falls back to top-level prompt for single-task runs", () => {
+    const shell = {
+      id: "tool_single",
+      type: "toolCall",
+      input: { prompt: "单独任务的完整 prompt" }
+    };
+    expect(extractTaskPromptFromParentInput(shell as any)).toBe("单独任务的完整 prompt");
   });
 });

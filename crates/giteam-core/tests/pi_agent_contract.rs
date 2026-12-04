@@ -30,7 +30,8 @@ fn capabilities_cover_verified_foundation_and_interactions() {
     assert!(capabilities.questions);
     assert!(!capabilities.skills);
     assert!(!capabilities.extensions);
-    assert!(!capabilities.mcp);
+    // dd28f52 起 MCP 管理面板上线，foundation 能力已含 mcp。
+    assert!(capabilities.mcp);
 }
 
 #[test]
@@ -43,6 +44,7 @@ fn event_envelope_serializes_with_stable_camel_case_contract() {
         session_id: "session-1".to_string(),
         run_id: Some("run-1".to_string()),
         timestamp_ms: 1234,
+        from_child_session: false,
         event: AgentEvent::MessageDelta {
             message_id: "message-1".to_string(),
             index: 0,

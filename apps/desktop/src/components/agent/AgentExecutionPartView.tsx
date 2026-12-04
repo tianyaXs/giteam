@@ -40,7 +40,7 @@ type AgentExecutionPartViewProps = {
   editToolPartsExpanded: boolean;
   /** 位于「已运行 / 已探索」批组列表内：只显示一行摘要，点击后才展开详情 */
   listItem?: boolean;
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenToolFile: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
 };

@@ -5,6 +5,7 @@ use giteam_core::pi_agent::{
     AgentEventEnvelope, AgentInstalledSkill, AgentInteraction, AgentInteractionReply, AgentMessage,
     AgentModelInfo, AgentPromptImage, AgentProviderInfo, AgentSkillSourceGroupEntry,
     CustomProviderInput, PiAgentService, PiRuntimeInfo, PiSessionConfig, PiSessionSummary,
+    usage_stats::UsageStatsReport,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -190,11 +191,24 @@ pub async fn agent_create_session(
         parent_session_id: None,
         parent_tool_call_id: None,
         session_kind: "primary".to_string(),
+        parent_event_sink: None,
     };
     service()
         .create_session(config)
         .await
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn agent_usage_stats() -> Result<UsageStatsReport, String> {
+    // 扫描 55MB JSONL 仅需约 0.3s（release）；放 blocking 线程避免卡 UI 主线程。
+    tauri::async_runtime::spawn_blocking(|| {
+        service()
+            .usage_stats()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("usage stats task failed: {error}"))?
 }
 
 #[tauri::command]

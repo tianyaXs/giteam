@@ -2,6 +2,7 @@ import type { CSSProperties } from "react";
 import {
   CloudIcon,
   GitBranchIcon,
+  Bot,
   Globe,
   ListChecksIcon,
   SparklesIcon,
@@ -15,13 +16,13 @@ import { Button } from "@/components/ui/button";
 import layoutSidebarIconUrl from "./layout_sidebar_icon_159994.png";
 import layoutSidebarReverseIconUrl from "./layout_sidebar_reverse_icon_184859.png";
 
-export type RightPaneTab = "worktree" | "changes" | "terminal" | "skills" | "remoteRepos" | "browser" | "assetGraph";
+export type RightPaneTab = "worktree" | "changes" | "terminal" | "skills" | "remoteRepos" | "browser" | "assetGraph" | "childSession";
 
 export const PINNED_RIGHT_PANE_TAB = "changes" satisfies RightPaneTab;
 
 export type OptionalRightPaneTab = Exclude<RightPaneTab, typeof PINNED_RIGHT_PANE_TAB>;
 
-export const RIGHT_PANE_TAB_ORDER: RightPaneTab[] = ["changes", "worktree", "terminal", "remoteRepos", "browser"];
+export const RIGHT_PANE_TAB_ORDER: RightPaneTab[] = ["changes", "worktree", "terminal", "remoteRepos", "browser", "childSession"];
 
 export const RIGHT_PANE_TAB_ICONS: Record<RightPaneTab, LucideIcon> = {
   changes: ListChecksIcon,
@@ -31,6 +32,8 @@ export const RIGHT_PANE_TAB_ICONS: Record<RightPaneTab, LucideIcon> = {
   skills: SparklesIcon,
   browser: Globe,
   assetGraph: Waypoints,
+  // 子会话页签是事件驱动的轻量阅读入口，使用 Bot 突出 agent 身份而不是常规工具模块。
+  childSession: Bot,
 };
 
 export function ShellPanelToggle(props: {

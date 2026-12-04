@@ -24,6 +24,7 @@ Install dependencies per app rather than introducing a new workspace tool:
 - `npm --prefix apps/cli run build`: build the release CLI.
 - `cargo test --manifest-path crates/giteam-core/Cargo.toml`: run shared Rust tests.
 - `node --test apps/desktop/tests/*.test.mjs`: run desktop Node tests.
+- `scripts/clean-rust-target-budget.sh [--dry-run]`: clean any `target/` over `MAX_GB` (default 12) once idle for 10 minutes. `cargo` 1.100's `build/<crate>/<hash>/` layout never evicts stale hashes, so `target/` grows 30GB+ per day; a `launchd` job (`~/Library/LaunchAgents/cn.giteam.rust-target-budget.plist`) runs this every 30 minutes. Never clean a `target/` while `cargo`/`rustc` is running.
 
 ## Coding Style & Naming Conventions
 

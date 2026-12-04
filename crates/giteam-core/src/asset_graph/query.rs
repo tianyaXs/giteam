@@ -2791,6 +2791,7 @@ mod tests {
             session_id: session.into(),
             run_id: Some(run.into()),
             timestamp_ms: sequence * 1000,
+            from_child_session: false,
             event,
         }
     }

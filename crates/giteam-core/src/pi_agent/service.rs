@@ -63,6 +63,9 @@ pub struct PiSessionConfig {
     pub parent_tool_call_id: Option<String>,
     /// `"primary"` | `"subagent"`；默认 primary。
     pub session_kind: String,
+    /// 子会话专用：父 run 事件投影 sink。审批门禁用它把子会话的
+    /// requested/resolved 事件镜像到父 stream，桌面端才能看到子 agent 权限卡。
+    pub parent_event_sink: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for PiSessionConfig {
@@ -85,6 +88,10 @@ impl std::fmt::Debug for PiSessionConfig {
             .field("parent_session_id", &self.parent_session_id)
             .field("parent_tool_call_id", &self.parent_tool_call_id)
             .field("session_kind", &self.session_kind)
+            .field(
+                "parent_event_sink",
+                &self.parent_event_sink.as_ref().map(|_| "[sink]"),
+            )
             .finish()
     }
 }
@@ -111,6 +118,7 @@ impl PiSessionConfig {
             parent_session_id: None,
             parent_tool_call_id: None,
             session_kind: "primary".to_string(),
+            parent_event_sink: None,
         }
     }
 
@@ -139,6 +147,7 @@ impl PiSessionConfig {
         // 全局 skills 目录，避免 ephemeral 任务提示被 skill 清单淹没、拖慢首轮。
         // 快照的执行类信息（放行清单）只注入有 bash/edit/write 能力的会话：
         // 只读子代理收到 `Pre-approved: bash:...` 只是指向不存在工具的诱导。
+        let is_subagent = self.session_kind == "subagent";
         let can_execute = match self.enabled_tools.as_deref() {
             // None = 全量工具（含 bash/edit/write）。
             None => true,
@@ -165,7 +174,33 @@ impl PiSessionConfig {
         // 只会让 UI 卡在空的「运行中 1 个步骤」。瞬时重试改由 prompt 外层
         // 在 `is_quota_error` 门禁后处理（settings.json 的 maxRetries 仍生效）。
         let retry = None;
+        // 对齐 DSH compaction-basic 的「压力优先」策略（threshold 0.8 /
+        // 保留尾部 16%）：pi 的默认 trigger 是窗口减 reserve，等价于 ~87%
+        // 才动手。子 agent 跑长探索时上下文贴着窗口增长（实测 145K+），
+        // 太晚压缩会撞 provider 硬限或让 LLM 在超大 prompt 上长时间静默——
+        // 这正是 stall 误判的主要来源。这里用显式 threshold_percent=80%
+        // 提前触发，配合 mode=ShakeFirst（先免费 shake 裁工具输出，
+        // 不够再 LLM summary），与 dsh「先 prune 后 summary」完全同构。
+        // 主会话保持默认策略，用户显式配置 settings.json 时 pi 自己优先。
+        let compaction_settings = if is_subagent {
+            Some(pi::sdk::ResolvedCompactionSettings {
+                enabled: true,
+                context_window_tokens: pi::sdk::ResolvedCompactionSettings::default()
+                    .context_window_tokens,
+                reserve_tokens: pi::sdk::ResolvedCompactionSettings::default().reserve_tokens,
+                keep_recent_tokens: pi::sdk::ResolvedCompactionSettings::default()
+                    .keep_recent_tokens,
+                threshold_percent: Some(80.0),
+                threshold_tokens: None,
+                method_order: None,
+                mode: pi::compaction::AutoCompactionMode::ShakeFirst,
+                render_mode: Default::default(),
+            })
+        } else {
+            None
+        };
         SessionOptions {
+            compaction_settings,
             provider: self.provider,
             model: self.model,
             api_key: self.api_key,
@@ -672,6 +707,7 @@ impl PiAgentService {
                     .unwrap_or_default(),
             )
             .unwrap_or_default(),
+            from_child_session: false,
             event: super::AgentEvent::RunFailed {
                 error: error.to_string(),
             },
@@ -743,7 +779,7 @@ impl PiAgentService {
         // 失败只记日志——图谱是旁路能力，绝不阻塞会话创建。
         if crate::asset_graph::attached(&repo_path).is_none() {
             let graph_repo = repo_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let attach = move || {
                 let result = crate::asset_graph::attach_repo(&graph_repo);
                 match result {
                     Ok((indexed, skipped)) => {
@@ -757,8 +793,15 @@ impl PiAgentService {
                         graph_repo.display()
                     ),
                 }
-            })
-            .await;
+            };
+            // spawn_blocking 需要 tokio reactor；测试用 futures::executor::block_on
+            // 驱动 create_session 时没有运行时，图谱是旁路能力，退化为内联执行。
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let _ = handle.spawn_blocking(attach).await;
+                }
+                Err(_) => attach(),
+            }
         }
         // MCP 运行时（mcpstore）：会话创建的异步边界内加载并生成工具快照；
         // 失败只记日志——MCP 是旁路能力，绝不阻塞会话创建（与 asset-graph 同策略）。
@@ -1275,6 +1318,7 @@ impl PiAgentService {
             session_id: session_id.to_string(),
             run_id: Some(run_id.clone()),
             timestamp_ms: now_ms(),
+            from_child_session: false,
             event: super::AgentEvent::SteerQueued {
                 message: message.to_string(),
                 position,
@@ -2073,9 +2117,13 @@ impl PiAgentService {
     }
 
     /// 当前待裁决的交互列表（可按 session 过滤）。
+    ///
+    /// 传父会话 id 时，子会话 pending 审批会被投影到父会话列表（带 parent 标记），
+    /// 作为实时镜像事件之外的兜底弹卡通道。
     #[must_use]
     pub fn list_interactions(&self, session_id: Option<&str>) -> Vec<AgentInteraction> {
-        self.interactions.list_pending(session_id)
+        let child_parent = |child_session_id: &str| self.record_parent_session_id(child_session_id);
+        self.interactions.list_pending(session_id, child_parent)
     }
 
     /// 回复交互：permission 用 once/always/reject，question 用 answers/cancel。
@@ -2543,6 +2591,36 @@ impl PiAgentService {
         })
     }
 
+    fn set_record_title_if_empty(&self, session_id: &str, title: String) {
+        if title.trim().is_empty() {
+            return;
+        }
+        // persist_catalog 自身会再锁 records，必须等锁释放后再持久化，
+        // 否则非重入 Mutex 会在这里死锁（对齐 list_sessions 的锁外落盘模式）。
+        let needs_persist = if let Ok(mut records) = self.records.lock() {
+            if let Some(record) = records.get_mut(session_id) {
+                let needs_write = record
+                    .title
+                    .as_ref()
+                    .map(|t| t.trim().is_empty())
+                    .unwrap_or(true);
+                if needs_write {
+                    record.title = Some(title);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if needs_persist {
+            let _ = self.persist_catalog();
+        }
+    }
+
     /// 列出某主会话下的子 agent 记录（含 parentToolCallId），供冷启动回填 task 卡。
     /// 只读 catalog，不必打开子 handle。
     pub fn list_child_sessions(&self, parent_session_id: &str) -> Vec<PiSessionSummary> {
@@ -2622,9 +2700,10 @@ impl PiAgentService {
                 (!record.provider.is_empty()).then_some(record.provider.clone()),
                 (!record.model.is_empty()).then_some(record.model.clone()),
                 record.thinking.clone(),
+                record.permission_preset.clone(),
             )
         };
-        let (repo_path, session_dir, provider, model, thinking) = parent_meta;
+        let (repo_path, session_dir, provider, model, thinking, parent_preset) = parent_meta;
 
         let parent_session = self.get_session(&request.parent_session_id).await?;
         let parent_run = parent_session.hub.run_context().ok_or_else(|| {
@@ -2655,9 +2734,35 @@ impl PiAgentService {
         config.session_kind = "subagent".to_string();
         config.browser_controller = self.current_browser_controller();
         config.os_controller = self.current_os_controller();
+        // 审批门禁镜像：子会话工具要审批时，requested/resolved 事件同时投父 run
+        // stream，桌面端按普通权限卡渲染（用户可见、可裁决），不再静默挂满超时。
+        {
+            let parent_run = parent_run.clone();
+            config.parent_event_sink = Some(Arc::new(move |event: AgentEvent| {
+                // 标记为子会话镜像事件：envelope 带 fromChildSession（session_id
+                // 仍是子会话 id），前端据此把权限卡挂到父会话裁决列表。
+                parent_run.publish_forwarded(event);
+            }));
+        }
 
         let child = self.create_session(config).await?;
         let child_session_id = child.session_id.clone();
+        // 子会话标题种子：goal（description/prompt 首行摘要）在创建时即写 catalog，
+        // 子会话查看面板 / 侧栏恢复 / 冷启动列表都不再回退到 id 前缀。
+        // 前缀用中文「子任务」（对应 SubagentRunCard 的 task 语义），比 "Task"/"Session" 一致。
+        self.set_record_title_if_empty(
+            &child_session_id,
+            format!("子任务 · {}", clip_session_title_text(&goal)),
+        );
+        // 权限继承（对齐 DSH delegation 快照语义）：父会话是全授权/自动放行时，
+        // 子会话沿用同一预设，不再用默认档卡住审批——全授权父会话下的子任务
+        // 绝不允许静默等待一个用户永远看不到的审批卡。
+        if let Some(preset_raw) = parent_preset.as_deref() {
+            if let Some(preset) = super::permission_presets::PermissionPreset::parse(preset_raw) {
+                let child_session = self.get_session(&child_session_id).await?;
+                child_session.hub.set_permission_preset(preset);
+            }
+        }
         let child_run_id = format!(
             "sub-{}-{}",
             sanitize_run_id_fragment(&request.parent_tool_call_id),
@@ -2674,16 +2779,23 @@ impl PiAgentService {
 
         let tool_count = Arc::new(AtomicU32::new(0));
         let last_progress = Arc::new(Mutex::new(Instant::now()));
+        let first_progress_at = Arc::new(Mutex::new(Option::<Instant>::None));
         let project_sink: AgentEventSink = {
             let parent_run = parent_run.clone();
             let parent_tool_call_id = request.parent_tool_call_id.clone();
             let child_session_id = child_session_id.clone();
             let tool_count = Arc::clone(&tool_count);
             let last_progress = Arc::clone(&last_progress);
+            let first_progress_at = Arc::clone(&first_progress_at);
             Arc::new(move |envelope: AgentEventEnvelope| {
                 if marks_subagent_progress(&envelope.event) {
                     if let Ok(mut guard) = last_progress.lock() {
                         *guard = Instant::now();
+                    }
+                    if let Ok(mut guard) = first_progress_at.lock() {
+                        if guard.is_none() {
+                            *guard = Some(Instant::now());
+                        }
                     }
                 }
                 if let AgentEvent::ToolStarted { tool_name, .. } = &envelope.event {
@@ -2712,18 +2824,44 @@ impl PiAgentService {
         );
         let wall = super::subagents::child_timeout_secs();
         let stall = super::subagents::child_stall_secs();
+        let first_response_grace = super::subagents::child_first_response_grace_secs();
+        let wind_down = super::subagents::child_wind_down_secs();
+        let mut wind_down_sent = false;
+        const WIND_DOWN_PROMPT: &str = "TIME BUDGET ALMOST EXHAUSTED. \
+            Stop further exploration and tool calls now. Immediately write your \
+            final summary from the evidence you already collected (key files, \
+            symbols, findings, open risks). An incomplete but concrete summary \
+            is much more valuable than a timeout error.";
         let result = {
             tokio::pin!(prompt_future);
             loop {
                 tokio::select! {
                     inner = &mut prompt_future => break inner,
                     _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                        let idle = last_progress
-                            .lock()
-                            .map(|guard| guard.elapsed())
-                            .unwrap_or_default();
-                        let stalled = stall.is_some_and(|limit| idle >= limit);
-                        let wall_hit = wall.is_some_and(|limit| started.elapsed() >= limit);
+                        let first_progress_at_guard = first_progress_at.lock().ok();
+                        let first_event_seen = first_progress_at_guard
+                            .as_ref()
+                            .is_some_and(|guard| guard.is_some());
+                        // 首事件前（TTFT 阶段）不套 stall：慢端点首响应可达 240s+，
+                        // 真挂死靠墙钟兜底；收到首个事件后才进入进程内 stall 判定。
+                        let stalled = first_event_seen
+                            && stall.is_some_and(|limit| {
+                                last_progress
+                                    .lock()
+                                    .map(|guard| guard.elapsed() >= limit)
+                                    .unwrap_or(false)
+                            });
+                        let elapsed = started.elapsed();
+                        // 到期收尾预告：提前注入 steer（官方 follow_up，不 skip 工具），
+                        // 让子 agent 基于已收集证据收口而非被硬杀丢光全部探索结果。
+                        // 只发一次；距离到期不足预告窗时触发。
+                        if let (Some(wall), Some(window)) = (wall, wind_down) {
+                            if !wind_down_sent && !stalled && elapsed >= wall.saturating_sub(window) {
+                                wind_down_sent = true;
+                                let _ = self.steer(&child_session_id, WIND_DOWN_PROMPT);
+                            }
+                        }
+                        let wall_hit = wall.is_some_and(|limit| elapsed >= limit);
                         if !stalled && !wall_hit {
                             continue;
                         }
@@ -2739,15 +2877,32 @@ impl PiAgentService {
                         } else {
                             let secs = wall.map(|d| d.as_secs()).unwrap_or(0);
                             if count == 0 {
-                                format!(
-                                    "Subagent timed out after {secs}s without making progress \
-                                     (no tool calls). Check provider connectivity or raise \
-                                     GITEAM_SUBAGENT_TIMEOUT_SECS."
-                                )
+                                if first_event_seen {
+                                    format!(
+                                        "Subagent timed out after {secs}s without making progress \
+                                         (no tool calls). Check provider connectivity or raise \
+                                         GITEAM_SUBAGENT_TIMEOUT_SECS."
+                                    )
+                                } else {
+                                    let grace = first_response_grace
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or_default();
+                                    format!(
+                                        "Subagent timed out after {secs}s waiting for the first \
+                                         response (first-response grace {grace}s). Check provider \
+                                         connectivity or raise GITEAM_SUBAGENT_TIMEOUT_SECS."
+                                    )
+                                }
                             } else {
+                                let wind_down_note = if wind_down_sent {
+                                    " A wind-down steer was injected before the deadline but the \
+                                     child still did not finish; raise \
+                                     GITEAM_SUBAGENT_TIMEOUT_SECS or narrow the task."
+                                } else {
+                                    ". Raise GITEAM_SUBAGENT_TIMEOUT_SECS or narrow the task."
+                                };
                                 format!(
-                                    "Subagent timed out after {secs}s after {count} tool call(s). \
-                                     Raise GITEAM_SUBAGENT_TIMEOUT_SECS or narrow the task."
+                                    "Subagent timed out after {secs}s after {count} tool call(s){wind_down_note}"
                                 )
                             }
                         };
@@ -2851,6 +3006,8 @@ impl PiAgentService {
             parent_session_id: record.parent_session_id.clone(),
             parent_tool_call_id: record.parent_tool_call_id.clone(),
             session_kind: record.session_kind.clone(),
+            // 子会话冷启动恢复时父 run 已不在；审批回退走原路径（hub 直发）。
+            parent_event_sink: None,
         };
         // 恢复 session 时凭据不落盘到 record，统一从 vault 现取注入。
         let config = self.with_secret_fallback(config)?;
@@ -2995,6 +3152,18 @@ impl PiAgentService {
         fs::write(&tmp, payload).map_err(|error| PiAgentError::Persistence(error.to_string()))?;
         fs::rename(&tmp, path).map_err(|error| PiAgentError::Persistence(error.to_string()))?;
         Ok(())
+    }
+
+    /// 扫描磁盘会话 JSONL 聚合 token/会话统计（统计模块后端入口）。
+    /// 纯文件读取、无锁竞争，前端按需调用。
+    pub fn usage_stats(&self) -> Result<super::usage_stats::UsageStatsReport, PiAgentError> {
+        let data_dir = self
+            .catalog_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        Ok(super::usage_stats::scan_usage_stats(data_dir.as_deref()))
     }
 
     /// 外部进程（CLI 控制服务）可能并发新建/更新会话。这里做原子读取并
@@ -3347,7 +3516,7 @@ impl PiAgentService {
 /// 后台任务日志落在会话目录 background-tasks/ 下；no_session 模式传 None
 /// （registry 回落到临时目录），避免向磁盘写会话侧产物。
 fn sdk_options_with_factory(
-    config: PiSessionConfig,
+    mut config: PiSessionConfig,
     hub: &Arc<InteractionHub>,
     subagent_host: Option<Arc<dyn SubagentHost>>,
     mcp_runtime: Option<Arc<super::mcp::McpRuntime>>,
@@ -3361,7 +3530,8 @@ fn sdk_options_with_factory(
     } else {
         super::tools::ToolBudgetConfig::for_primary(spill_dir)
     };
-    let factory = GiteamToolFactory::new(
+    let parent_event_sink = config.parent_event_sink.take();
+    let factory = GiteamToolFactory::with_parent_sink(
         Arc::clone(hub),
         config.enabled_tools.as_deref(),
         background_log_dir,
@@ -3370,6 +3540,7 @@ fn sdk_options_with_factory(
         subagent_host,
         tool_budget,
         mcp_runtime,
+        parent_event_sink,
     );
     let mut options = config.into_sdk_options();
     options.tool_factory = Some(Arc::new(factory));
@@ -3395,7 +3566,6 @@ impl SubagentHost for ServiceSubagentHost {
             .await
             .map_err(|error| error.to_string())
     }
-
 }
 
 fn assistant_text_summary(message: &AgentMessage) -> String {
@@ -3761,6 +3931,21 @@ fn sanitize_oversized_tool_call_ids(agent: &mut pi::sdk::Agent) {
 
 /// 从 pi 原生消息列表派生会话标题：首条用户消息的首段文本，
 /// 压缩空白后截断。pi 本身不存标题，这是列表展示的唯一来源。
+/// 会话标题截断：压缩空白后取前 60 字符。子任务标题种子与 pi 消息派生共用同一上限。
+fn clip_session_title_text(raw: &str) -> String {
+    const TITLE_MAX_CHARS: usize = 60;
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let truncated: String = collapsed.chars().take(TITLE_MAX_CHARS).collect();
+    if collapsed.chars().count() > TITLE_MAX_CHARS {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
 fn derive_session_title(messages: &[pi::sdk::Message]) -> Option<String> {
     const TITLE_MAX_CHARS: usize = 60;
     for message in messages {
@@ -4320,6 +4505,7 @@ mod tests {
             session_id: "session-1".to_string(),
             run_id: Some("run-1".to_string()),
             timestamp_ms: 1,
+            from_child_session: false,
             event: AgentEvent::RuntimeWarning {
                 message: "test".to_string(),
             },
@@ -4346,6 +4532,7 @@ mod tests {
             session_id: "session-1".to_string(),
             run_id: Some("run-1".to_string()),
             timestamp_ms: sequence,
+            from_child_session: false,
             event: AgentEvent::RuntimeWarning {
                 message: format!("w{sequence}"),
             },

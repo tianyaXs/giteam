@@ -99,10 +99,7 @@ impl AgentUsageProjection {
 }
 
 /// 只把累计快照放在最后一条 assistant 上；前端无需遍历或累加分页消息。
-pub(crate) fn attach_session_usage(
-    messages: &mut [AgentMessage],
-    usage: AgentTokenUsage,
-) {
+pub(crate) fn attach_session_usage(messages: &mut [AgentMessage], usage: AgentTokenUsage) {
     if let Some(message) = messages
         .iter_mut()
         .rev()

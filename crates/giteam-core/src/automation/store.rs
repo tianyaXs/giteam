@@ -165,7 +165,9 @@ impl AutomationStore {
     pub fn get_task(&self, id: &str) -> AutomationResult<Option<AutomationTask>> {
         let mut stmt = self
             .conn
-            .prepare(&format!("{TASK_SELECT} FROM automation_tasks WHERE id = ?1"))
+            .prepare(&format!(
+                "{TASK_SELECT} FROM automation_tasks WHERE id = ?1"
+            ))
             .map_err(|e| AutomationError::Persistence(e.to_string()))?;
         stmt.query_row(params![id], |row| Ok(row_to_task(row)?))
             .optional()
@@ -332,8 +334,7 @@ impl AutomationStore {
         if let Some(level) = input.thinking_level {
             task.thinking_level = normalize_thinking_level(level.as_deref());
         }
-        let schedule_changed =
-            input.schedule_kind.is_some() || input.schedule_expr.is_some();
+        let schedule_changed = input.schedule_kind.is_some() || input.schedule_expr.is_some();
         if let Some(kind) = input.schedule_kind {
             task.schedule_kind = kind;
         }
@@ -842,7 +843,10 @@ fn sanitize_overrides(overrides: Vec<ScheduleOverride>) -> AutomationResult<Vec<
             ));
         }
         // 同一 originDate 只保留最后一条
-        if let Some(idx) = out.iter().position(|x: &ScheduleOverride| x.origin_date == origin) {
+        if let Some(idx) = out
+            .iter()
+            .position(|x: &ScheduleOverride| x.origin_date == origin)
+        {
             out.remove(idx);
         }
         out.push(ScheduleOverride {

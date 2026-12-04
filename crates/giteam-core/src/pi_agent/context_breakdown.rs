@@ -5,12 +5,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::environment::build_workspace_context;
+use super::messages::AgentTokenUsage;
 use super::project_memory::read_project_memory;
 use super::prompt::{default_system_prompt, model_discipline_prompt};
 use super::prompt_assembly::estimate_tokens;
 use super::runtime_context::build_runtime_snapshot;
 use super::skills::build_skills_prompt;
-use super::messages::AgentTokenUsage;
 
 pub const ESTIMATOR_CHARS_DIV_4: &str = "chars_div_4";
 
@@ -119,9 +119,7 @@ pub fn build_context_breakdown(input: ContextBreakdownInput<'_>) -> ContextBreak
     };
 
     let mut system = default_system_prompt(input.enabled_tools);
-    if let Some(discipline) =
-        model_discipline_prompt(input.provider, input.model)
-    {
+    if let Some(discipline) = model_discipline_prompt(input.provider, input.model) {
         if !system.is_empty() {
             system.push_str("\n\n");
         }
@@ -200,9 +198,7 @@ pub fn build_context_breakdown(input: ContextBreakdownInput<'_>) -> ContextBreak
 
 /// 从 ToolRegistry 扫描 schema 体积，拆成内置工具 vs MCP。
 #[must_use]
-pub fn estimate_tool_schema_tokens(
-    tools: &[(String, String, String)],
-) -> (u64, u64) {
+pub fn estimate_tool_schema_tokens(tools: &[(String, String, String)]) -> (u64, u64) {
     let mut builtin = 0u64;
     let mut mcp = 0u64;
     for (name, description, parameters) in tools {
@@ -290,7 +286,11 @@ mod tests {
     #[test]
     fn tool_schema_split_respects_mcp_prefix() {
         let (tools, mcp) = estimate_tool_schema_tokens(&[
-            ("read".into(), "Read files".into(), "{\"type\":\"object\"}".into()),
+            (
+                "read".into(),
+                "Read files".into(),
+                "{\"type\":\"object\"}".into(),
+            ),
             (
                 "mcp__browser__navigate".into(),
                 "Navigate".into(),

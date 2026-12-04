@@ -758,6 +758,7 @@ mod tests {
             session_id: "sess-1".into(),
             run_id: Some("run-1".into()),
             timestamp_ms: 1_000 + sequence,
+            from_child_session: false,
             event,
         }
     }

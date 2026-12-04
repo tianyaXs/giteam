@@ -4,7 +4,8 @@
  * - 展开区：最近 3 步窗口 + 更早一步淡出不可点；无「更早 N 步」文案
  * - 内部步骤默认收起；定高窗口避免新增步骤顶抖外层标签
  */
-import { CircleAlertIcon, CircleCheckIcon, LoaderCircleIcon } from "lucide-react";
+import { CircleAlertIcon, CircleCheckIcon } from "lucide-react";
+import { ThinkingOrb, type OrbState } from "thinking-orbs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentDetailedPart, AgentTodoItem } from "../../lib/agentSessions";
 import { readAgentTodosFromPart } from "../../lib/agentParts";
@@ -22,7 +23,6 @@ import {
   TraceTitle,
 } from "../ui/trace";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "../ui/collapsible";
 import { AgentExecutionPartView, type AgentToolFileTarget } from "./AgentExecutionPartView";
 
@@ -33,12 +33,17 @@ export type SubagentRunCardProps = {
   siblingParts?: AgentDetailedPart[];
   /** 父回合已结束：纠正仍停在 running 的脏状态 */
   settled?: boolean;
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenToolFile?: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
 };
 
 const TASK_STEP_WINDOW = 3;
+
+/** 当前工具是否命中指定工具名家族（前缀或子串匹配，兼容 pi/MCP 变体命名）。 */
+function matchesToolFamily(tool: string, family: string[]): boolean {
+  return family.some((name) => tool === name || tool.includes(name));
+}
 
 function normalizeText(value: unknown): string {
   return String(value ?? "").trim();
@@ -94,7 +99,7 @@ function TaskStepWindowRow(props: {
   faded?: boolean;
   onOpenToolFile?: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
 }) {
   const { faded = false, onOpenBrowserUrl, onOpenTaskSession, onOpenToolFile, step } = props;
   return (
@@ -264,17 +269,42 @@ export function SubagentRunCard({
       : running
         ? "进行中"
         : "完成";
-  // 标签层：描述 · 当前工具（中文映射，对齐移动端）；展开区不再单独写「正在执行」
+  // 标签层：描述 · 当前工具（中文映射，对齐移动端）；展开区不再单独写「正在执行」。
+  // 无任何子事件时的运行态 = 等模型首响应（TTFT 阶段），持续可见而非空标题。
+  const waitingFirstResponse = running && toolSteps.length === 0 && !currentToolName;
+  // 图标随当前事件类型切换（对照主流 SEGMENT_ORB_STATES 的段头映射粒度）：
+  // 检索/读取 → searching；命令执行 → working；写文件 → shaping；
+  // 模型响应（思考/推理）→ solving；TTFT 等首响应 → connecting；兜底 working。
+  const orbState: OrbState = useMemo(() => {
+    if (!running) return "working";
+    if (waitingFirstResponse) return "connecting";
+    if (childPhase === "responding" && !currentToolName) return "solving";
+    const tool = currentToolName.toLowerCase();
+    if (!tool) return "working";
+    if (matchesToolFamily(tool, ["read", "grep", "find", "ls", "glob", "web_fetch", "web_search", "asset_search", "asset_context", "asset_trace", "xdev", "lsp"])) {
+      return "searching";
+    }
+    if (matchesToolFamily(tool, ["edit", "write", "hashline_edit", "patch", "apply"])) {
+      return "shaping";
+    }
+    if (matchesToolFamily(tool, ["todowrite", "todo", "notebook", "memory"])) {
+      return "composing";
+    }
+    return "working";
+  }, [childPhase, currentToolName, running, waitingFirstResponse]);
   const titlePreview = useMemo(() => {
     const rawLive = running
       ? (currentToolName || (childPhase === "responding" ? "模型响应中" : ""))
       : "";
     const liveTool =
       rawLive && rawLive !== "模型响应中" ? toolDisplayName(rawLive) : rawLive;
-    if (liveTool && description && description !== liveTool) return `${description} · ${liveTool}`;
-    if (liveTool) return liveTool;
+    const phaseLabel = waitingFirstResponse ? "等待模型响应" : liveTool;
+    if (phaseLabel && description && description !== phaseLabel) {
+      return `${description} · ${phaseLabel}`;
+    }
+    if (phaseLabel) return phaseLabel;
     return description;
-  }, [childPhase, currentToolName, description, running]);
+  }, [childPhase, currentToolName, description, running, waitingFirstResponse]);
 
   const metaLine = useMemo(() => {
     const explored = summarizeTimeline(timeline);
@@ -283,6 +313,7 @@ export function SubagentRunCard({
       explored || (toolCount > 0 ? `${toolCount} 个工具` : ""),
       formatElapsed(elapsedMs)
     ].filter(Boolean);
+    // TTFT 阶段不再追加「无响应 Xs」：base 已含总耗时，二次计时只会重复同一数字。
     return bits.join(" · ");
   }, [subagentType, timeline, toolCount, elapsedMs]);
 
@@ -309,7 +340,7 @@ export function SubagentRunCard({
             {isError || interrupted ? (
               <CircleAlertIcon />
             ) : running ? (
-              <LoaderCircleIcon className="animate-spin" />
+              <ThinkingOrb state={orbState} size={20} theme="auto" className="size-4" />
             ) : (
               <CircleCheckIcon />
             )}
@@ -319,6 +350,23 @@ export function SubagentRunCard({
             <TraceDescription className="shrink-0 text-[11px]">
               {[statusLabel, metaLine].filter(Boolean).join(" · ")}
             </TraceDescription>
+          ) : null}
+          {/* 入口前置：标题行右侧直达「查看」子会话（不必展开 + 翻底）。
+              点击 stopPropagation 隔离，不干扰折叠触发。 */}
+          {childSessionId ? (
+            <button
+              type="button"
+              className="ml-auto shrink-0 rounded-md px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={(event) => {
+                event.stopPropagation();
+                // 把卡片里已知的完整 prompt 一起带入抽屉：运行中 pi 尚未落盘 user 消息，
+                // 抽屉用种子气泡先展示提问，结束后由历史对账替换。
+                onOpenTaskSession(childSessionId, description, prompt);
+              }}
+              title="在纸张视图中查看子会话"
+            >
+              查看
+            </button>
           ) : null}
         </TraceLine>
       </TraceCollapsibleTrigger>
@@ -347,7 +395,16 @@ export function SubagentRunCard({
                 </div>
               ) : null}
               {summary && summary !== description ? (
-                <div className="text-[12.5px] leading-5 text-muted-foreground">
+                // 失败/中断时错误原因直接醒目展示（看门狗超时文案、abort 原因），
+                // 不与正常完成摘要混用同一弱化样式。
+                <div
+                  className={cn(
+                    "text-[12.5px] leading-5",
+                    (isError || interrupted)
+                      ? "rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-destructive"
+                      : "text-muted-foreground"
+                  )}
+                >
                   <MarkdownLite source={summary} />
                 </div>
               ) : null}
@@ -395,24 +452,14 @@ export function SubagentRunCard({
                     {running ? "等待子任务步骤…" : "暂无执行步骤"}
                   </div>
                 ) : null}
+                {waitingFirstResponse ? (
+                  <div className="flex items-center gap-1.5 pb-0.5 text-[11px] text-muted-foreground/70">
+                    <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-foreground/50" aria-hidden />
+                    <span>正在等待模型首个响应</span>
+                  </div>
+                ) : null}
               </div>
 
-              {childSessionId && (completed || isError || interrupted) ? (
-                <div className="flex min-w-0 justify-start pt-0.5">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-0 text-[11px] text-muted-foreground hover:bg-transparent"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onOpenTaskSession(childSessionId, description);
-                    }}
-                  >
-                    在会话中打开
-                  </Button>
-                </div>
-              ) : null}
             </div>
           </div>
         </CollapsibleContent>

@@ -110,6 +110,7 @@ fn main() {
         os_controller: None,
         parent_session_id: None,
         parent_tool_call_id: None,
+        parent_event_sink: None,
         session_kind: "primary".to_string(),
     };
     let summary = match block_on(service.create_session(config)) {

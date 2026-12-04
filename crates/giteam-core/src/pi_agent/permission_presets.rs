@@ -39,9 +39,8 @@ impl PermissionPreset {
         match input.trim().to_ascii_lowercase().as_str() {
             "default" | "workspace-write" | "workspace_write" => Some(Self::Default),
             "auto" | "auto_review" | "auto-review" => Some(Self::AutoReview),
-            "full" | "full_access" | "full-access" | "danger-full-access" | "danger_full_access" => {
-                Some(Self::FullAccess)
-            }
+            "full" | "full_access" | "full-access" | "danger-full-access"
+            | "danger_full_access" => Some(Self::FullAccess),
             _ => None,
         }
     }
@@ -98,9 +97,18 @@ mod tests {
 
     #[test]
     fn parse_aliases() {
-        assert_eq!(PermissionPreset::parse("default"), Some(PermissionPreset::Default));
-        assert_eq!(PermissionPreset::parse("auto"), Some(PermissionPreset::AutoReview));
-        assert_eq!(PermissionPreset::parse("full"), Some(PermissionPreset::FullAccess));
+        assert_eq!(
+            PermissionPreset::parse("default"),
+            Some(PermissionPreset::Default)
+        );
+        assert_eq!(
+            PermissionPreset::parse("auto"),
+            Some(PermissionPreset::AutoReview)
+        );
+        assert_eq!(
+            PermissionPreset::parse("full"),
+            Some(PermissionPreset::FullAccess)
+        );
         assert_eq!(
             PermissionPreset::parse("danger-full-access"),
             Some(PermissionPreset::FullAccess)

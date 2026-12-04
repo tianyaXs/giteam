@@ -256,7 +256,6 @@ pub fn attached(repo_path: &Path) -> Option<Arc<Mutex<AssetGraph>>> {
         .and_then(|g| g.get(&canonical).cloned())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +271,7 @@ mod tests {
             session_id: "sess-live".into(),
             run_id: Some("run-live".into()),
             timestamp_ms: sequence * 1000,
+            from_child_session: false,
             event: AgentEvent::MessageCompleted {
                 message: AgentMessage {
                     id: id.into(),
@@ -296,6 +296,7 @@ mod tests {
                 session_id: "sess-live".into(),
                 run_id: Some("run-live".into()),
                 timestamp_ms: 1,
+                from_child_session: false,
                 event: AgentEvent::TurnStarted { index: 0 },
             },
             {
@@ -311,6 +312,7 @@ mod tests {
                 session_id: "sess-live".into(),
                 run_id: Some("run-live".into()),
                 timestamp_ms: 3_000,
+                from_child_session: false,
                 event: AgentEvent::ToolStarted {
                     tool_call_id: "tc1".into(),
                     tool_name: "edit".into(),
@@ -325,6 +327,7 @@ mod tests {
                 session_id: "sess-live".into(),
                 run_id: Some("run-live".into()),
                 timestamp_ms: 4_000,
+                from_child_session: false,
                 event: AgentEvent::ToolCompleted {
                     tool_call_id: "tc1".into(),
                     tool_name: "edit".into(),
@@ -340,6 +343,7 @@ mod tests {
                 session_id: "sess-live".into(),
                 run_id: Some("run-live".into()),
                 timestamp_ms: 5_000,
+                from_child_session: false,
                 event: AgentEvent::TurnCompleted { index: 0 },
             },
         ]
@@ -398,6 +402,7 @@ mod tests {
             session_id: "sess-live".into(),
             run_id: Some("run-live".into()),
             timestamp_ms: 10_000,
+            from_child_session: false,
             event: AgentEvent::RunCompleted,
         });
         assert!(
@@ -414,6 +419,7 @@ mod tests {
             session_id: "sess-live".into(),
             run_id: Some("run-live".into()),
             timestamp_ms: 10_500,
+            from_child_session: false,
             event: AgentEvent::SessionStatusChanged {
                 status: crate::pi_agent::AgentSessionStatus::Idle,
                 error: None,

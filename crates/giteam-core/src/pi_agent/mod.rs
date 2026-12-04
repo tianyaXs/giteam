@@ -1,4 +1,6 @@
 mod browser_controller;
+mod compaction;
+mod context_breakdown;
 mod environment;
 mod events;
 mod interactions;
@@ -6,10 +8,7 @@ mod managed_bins;
 mod mcp;
 mod messages;
 mod os_controller;
-mod compaction;
-mod context_breakdown;
 mod path_guard;
-pub(crate) mod sandbox_policy;
 mod permission_presets;
 mod permissions;
 mod pi_runtime;
@@ -17,8 +16,9 @@ mod project_memory;
 mod prompt;
 mod prompt_assembly;
 mod provider_sanitizer;
-pub(crate) mod runtime_context;
 mod providers;
+pub(crate) mod runtime_context;
+pub(crate) mod sandbox_policy;
 mod secrets;
 mod service;
 mod skills;
@@ -42,10 +42,13 @@ pub fn office_previous_version_count(path: &std::path::Path) -> usize {
 }
 
 mod types;
+pub mod usage_stats;
 
 pub use browser_controller::{BrowserAction, BrowserActionResult, BrowserController};
+pub use context_breakdown::{ContextBreakdown, ContextCategoryId, ContextCategoryUsage};
 pub use events::{
-    set_ui_event_hook, AgentEvent, AgentEventEnvelope, PiEventTranslator, AGENT_EVENT_SCHEMA_VERSION,
+    set_ui_event_hook, AgentEvent, AgentEventEnvelope, PiEventTranslator,
+    AGENT_EVENT_SCHEMA_VERSION,
 };
 pub use managed_bins::{
     agent_bin_dir, agent_bin_dir_string, ensure_agent_bins, prepend_agent_bin_to_path,
@@ -62,9 +65,6 @@ pub use mcp::{
     refresh_tools as mcp_refresh_tools, remove_service as mcp_remove_service,
     repo_config_path as mcp_repo_config_path, McpError, McpMutationResult, McpRuntime,
     McpServiceError, McpServiceInput, McpServiceStatus, McpToolInfo, McpToolSpec, McpToolsSnapshot,
-};
-pub use context_breakdown::{
-    ContextBreakdown, ContextCategoryId, ContextCategoryUsage,
 };
 pub use messages::{AgentMessage, AgentPart, AgentPromptImage, AgentRole, AgentTokenUsage};
 pub use os_controller::{OsActionResult, OsController, SharedOsController};
@@ -91,10 +91,10 @@ pub use skills::{
     AgentSkillSourceGroupEntry,
 };
 pub use subagents::{
-    build_child_system_prompt, child_stall_secs, child_timeout_secs, resolve as resolve_subagent_type,
-    SubagentDefinition, SubagentHost, SubagentSpawnRequest, SubagentSpawnResult, SubagentType,
-    DEFAULT_CHILD_STALL_SECS, DEFAULT_CHILD_TIMEOUT_SECS, EXPLORE_ENABLED_TOOLS,
-    MAX_CONCURRENT_CHILDREN, PLAN_ENABLED_TOOLS,
+    build_child_system_prompt, child_stall_secs, child_timeout_secs,
+    resolve as resolve_subagent_type, SubagentDefinition, SubagentHost, SubagentSpawnRequest,
+    SubagentSpawnResult, SubagentType, DEFAULT_CHILD_STALL_SECS, DEFAULT_CHILD_TIMEOUT_SECS,
+    EXPLORE_ENABLED_TOOLS, MAX_CONCURRENT_CHILDREN, PLAN_ENABLED_TOOLS,
 };
 pub use types::{
     AgentInteraction, AgentInteractionReply, AgentQuestion, AgentQuestionOption,

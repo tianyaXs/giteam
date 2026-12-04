@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   FilePen,
-  BrainIcon,
   ChevronDownIcon,
   Copy as CopyIcon,
   Check as CheckIconLucide,
@@ -9,9 +8,9 @@ import {
   CircleCheckIcon,
   CircleDashedIcon,
   FlaskConicalIcon,
-  LoaderCircleIcon,
   XCircleIcon
 } from "lucide-react";
+import { ThinkingOrb, type OrbState } from "thinking-orbs";
 import { Badge } from "../ui/badge";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "../ui/hover-card";
 import { ScrollArea } from "../ui/scroll-area";
@@ -27,6 +26,7 @@ import {
   dedupeAgentDuplicateTextParts,
   dedupeAgentToolParts,
   hasVisibleTimelineGroups,
+  agentSegmentStepCount,
   isPauseFailureText,
   isAgentRenderablePart,
   mayMergeAdjacentAssistants,
@@ -105,7 +105,7 @@ function renderTimelineToolPart(options: {
   settled?: boolean;
   shellToolPartsExpanded: boolean;
   editToolPartsExpanded: boolean;
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenToolFile: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
 }) {
@@ -262,7 +262,13 @@ function ThinkingPlaceholder({ todoItems }: { todoItems?: AgentTodoItem[] }) {
   // min-h-6 预留同高）——占位被首组同帧替换时高度不变，「思考中→内容」零跳动。
   return (
     <div className="flex h-6 w-full min-w-0 items-center justify-start gap-2" aria-live="polite" aria-label={label}>
-      <MatrixLoader variant="twinkle" className="shrink-0" />
+      {/* 与段头/独立思考行统一：运行态一律 thinking-orbs（思考 solving=官方「推理中」、推进 working）。 */}
+      <ThinkingOrb
+        state={hasTodos ? "working" : "solving"}
+        size={20}
+        theme="auto"
+        className="size-4 shrink-0"
+      />
       <ActivityStatus active activeLabel={label} doneLabel={doneLabel} className="text-sm" />
       {activeTodo ? (
         <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
@@ -710,9 +716,11 @@ function mergeAdjacentWorkSteps(
       continue;
     }
 
-    // reasoning 等：转成 tool-batch 行，保证穿插操作仍在同一张段卡内。
+    // DSH 模式：思考保持独立 ReasoningRow，不再折进工具批组——
+    // 它有自己的「已思考」展开行与扫光态，混入 tool-batch 后既不渲染成步骤
+    // （AgentExecutionPartView 只认 toolCall），也曾把段头计步撑成假数。
     if (step.kind === "reasoning") {
-      appendWorkParts(out, step.key, "shell", step.parts);
+      out.push(step);
       continue;
     }
     out.push(step);
@@ -742,7 +750,7 @@ type AgentMessageStreamProps = {
   workspaceRoot?: string;
   workspaceFileCandidates?: string[];
   workspaceDirectoryCandidates?: string[];
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenWorkspacePath: (path: string, line?: number) => void;
   onOpenWorkspaceDirectory?: (path: string) => void;
   onOpenLocalDirectory?: (absolutePath: string) => void;
@@ -987,7 +995,7 @@ function AgentTestResultsRow({
     return (
       <TraceLine status={running ? "running" : failed ? "error" : undefined}>
         <TraceIcon>
-          {running ? <LoaderCircleIcon className="animate-spin" /> : <FlaskConicalIcon />}
+          {running ? <ThinkingOrb state="solving" size={20} theme="auto" className="size-4" /> : <FlaskConicalIcon />}
         </TraceIcon>
         <TraceTitle className="text-sm">
           {running ? `运行测试 ${command}` : failed ? `测试运行失败 ${command}` : command}
@@ -1000,7 +1008,7 @@ function AgentTestResultsRow({
       <TraceCollapsibleTrigger className="min-w-0 max-w-full">
         <TraceLine status={failed ? "error" : undefined}>
           <TraceIcon>
-            {running ? <LoaderCircleIcon className="animate-spin" /> : <FlaskConicalIcon />}
+            {running ? <ThinkingOrb state="solving" size={20} theme="auto" className="size-4" /> : <FlaskConicalIcon />}
           </TraceIcon>
           <TraceTitle className="text-sm">
             {running ? "运行测试中" : `已运行 ${formatTestCounts(result)}`}
@@ -1099,6 +1107,21 @@ const SEGMENT_TITLES: Record<string, { active: string; done: string }> = {
   "执行": { active: "执行中", done: "已执行" }
 };
 
+/** 段头动效：thinking-orbs 九态里挑最贴合当前主导动作的（粒度到段，不逐步骤）。 */
+const SEGMENT_ORB_STATES: Record<string, OrbState> = {
+  "思考": "solving",        // 色带魔方转动 — 官方九态里的「推理中」
+  "探索": "searching",      // 扫描经线点状球 — 检索/翻找文件
+  "查询": "searching",      // 同上，网络检索同理
+  "浏览": "searching",      // 同上，浏览器操作同理
+  "回忆": "searching",      // 同上，记忆检索同理
+  "运行": "working",        // 倾斜轨道粒子 — 命令执行的标准忙碌态
+  "编辑": "shaping",        // 轮廓圆→三角→方 — 改变形状 = 改文件
+  "执行子任务": "shaping",   // 轮廓变形 — 外层任务塑形中（内层子任务卡仍用 connecting）
+  "记录": "composing",      // 起伏多带彩带 — 组织/书写感
+  "重试": "solving",        // 色带魔方转回 — 修正重试
+  "执行": "working"         // 兜底
+};
+
 function ActivitySegment({
   timelineKey,
   steps,
@@ -1119,7 +1142,7 @@ function ActivitySegment({
   setTimelineOpenState: (value: (prev: Record<string, boolean>) => Record<string, boolean>) => void;
   shellToolPartsExpanded: boolean;
   editToolPartsExpanded: boolean;
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenToolFile: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
   renderMarkdown: RenderMarkdown;
@@ -1162,6 +1185,26 @@ function ActivitySegment({
   const openKey = `${timelineKey}:segment`;
   const isOpen = timelineOpenState[openKey] ?? resolvedOpen;
   const setOpen = (open: boolean) => setTimelineOpenState((prev) => ({ ...prev, [openKey]: open }));
+  // 收起段卡时同步收起段内已展开的思考行：再点开段头回到干净列表，不残留旧面板。
+  useEffect(() => {
+    if (isOpen || userOpen === undefined) return;
+    const openKeys = steps.flatMap((step) =>
+      step.kind === "reasoning" ? [`${timelineKey}:reasoning:${step.key}`] : []
+    );
+    const hasOpenStep = openKeys.some((key) => timelineOpenState[key]);
+    if (!hasOpenStep) return;
+    setTimelineOpenState((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const key of openKeys) {
+        if (next[key]) {
+          next[key] = false;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [isOpen, userOpen, steps, timelineKey, timelineOpenState, setTimelineOpenState]);
 
   // 段头按「原子调用数最多的 kind」取名（合并后一个 shell 批可能含多次命令）：
   // 对齐官方 Task 的"主导动作"语义——一段里运行了 5 条命令 + 顺手读了 2 个文件，
@@ -1173,8 +1216,11 @@ function ActivitySegment({
     const bump = (label: string, weight: number) =>
       counts.set(label, (counts.get(label) || 0) + weight);
     for (const step of steps) {
-      if (step.kind === "reasoning") bump("思考", 1);
-      else if (step.kind === "context") bump("探索", step.parts.length || 1);
+      // 思考不参与段名投票：与 agentSegmentStepCount 同口径（只数真实工具调用），
+      // 否则多次短思考会以票数压过少量工具（如 3 思考 vs 2 工具 → 误叫「已思考」）。
+      // 纯思考段没有工具票，末尾回退「思考」。
+      if (step.kind === "reasoning") continue;
+      if (step.kind === "context") bump("探索", step.parts.length || 1);
       else if (step.kind === "tool-batch") {
         const batchLabels: Record<string, string> = {
           shell: "运行",
@@ -1200,15 +1246,14 @@ function ActivitySegment({
         bestCount = count;
       }
     }
-    return best || "执行";
+    // 纯思考段（无任何工具/探索）回退「思考」标题；其余兜底「执行」。
+    return best || (steps.some((step) => step.kind === "reasoning") ? "思考" : "执行");
   })();
   const titles = SEGMENT_TITLES[segmentLabel] || SEGMENT_TITLES["执行"];
   // 计数按合并前的原子调用数（含探索 part 数）：段头显示真实工作量，
   // 而不是合并后的卡片数（合并后 steps.length=2 但原子调用可能是 6）。
-  const stepCount = steps.reduce((sum, step) => {
-    if (step.kind === "context" || step.kind === "tool-batch") return sum + (step.parts.length || 1);
-    return sum + 1;
-  }, 0);
+  // 只数展开列表真实渲染的工具调用（reasoning 不渲染成步骤行，详见 agentSegmentStepCount）。
+  const stepCount = agentSegmentStepCount(steps);
   const retrySummary = (() => {
     if (!hasRetry) return "";
     const part = retryParts[retryParts.length - 1];
@@ -1263,7 +1308,12 @@ function ActivitySegment({
               {setError ? (
                 <CircleAlertIcon />
               ) : anyRunning ? (
-                <LoaderCircleIcon className="animate-spin" />
+                <ThinkingOrb
+                  state={SEGMENT_ORB_STATES[segmentLabel] || "working"}
+                  size={20}
+                  theme="auto"
+                  className="size-4"
+                />
               ) : (
                 <CircleCheckIcon />
               )}
@@ -1275,7 +1325,7 @@ function ActivitySegment({
               {anyRunning ? titles.active : titles.done}
             </TraceTitle>
             <TraceDescription className="max-w-[240px] shrink truncate">
-              {retrySummary || `${stepCount} 个步骤`}
+              {retrySummary || (stepCount > 0 ? `${stepCount} 个步骤` : "")}
             </TraceDescription>
           </TraceLine>
         </TraceCollapsibleTrigger>
@@ -1376,28 +1426,22 @@ function ActivitySegment({
                 );
               }
               if (step.kind === "reasoning") {
-                // 思考在官方 Task 里是普通步骤行（不可再点开二级折叠），
-                // 展开段头后与命令/探索行平级，最多保留一句截断摘要。
-                const preview = step.parts
-                  .map((part) => String((part as { text?: string }).text || "").trim())
-                  .filter(Boolean)
-                  .slice(-1)[0]
-                  ?.split(/\r?\n+/)
-                  .map((line) => line.replace(/^[-*•\d.\s]+/, "").trim())
-                  .filter(Boolean)
-                  .slice(-1)[0] || "整理推理摘要";
+                // 段内思考与顶层思考行同一交互形态：有内容即可展开查看推理正文；
+                // 过程中保持默认收起，结束后也不自动打开（点过则以用户选择为准）。
                 return (
-                  <div key={stepKey} className="flex flex-col gap-0.5">
-                    <TraceLine>
-                      <TraceIcon>
-                        <CircleCheckIcon />
-                      </TraceIcon>
-                      <TraceTitle className="text-sm">已思考</TraceTitle>
-                      <TraceDescription className="max-w-[240px] shrink truncate">
-                        {preview}
-                      </TraceDescription>
-                    </TraceLine>
-                  </div>
+                  <SegmentReasoningStep
+                    key={stepKey}
+                    step={step}
+                    active={!forceInactive}
+                    open={timelineOpenState[`${timelineKey}:reasoning:${step.key}`] ?? false}
+                    onOpenChange={(open) =>
+                      setTimelineOpenState((prev) => ({
+                        ...prev,
+                        [`${timelineKey}:reasoning:${step.key}`]: open
+                      }))
+                    }
+                    renderMarkdown={renderMarkdown}
+                  />
                 );
               }
               if (step.kind === "part") {
@@ -1434,6 +1478,76 @@ function ActivitySegment({
   );
 }
 
+/**
+ * 段卡内的思考步骤行：复用顶层 ReasoningGroup 的渲染/折叠形态，但内容取
+ * timeline 批组里的 reasoning parts；展开状态挂在段卡 timelineOpenState，
+ * 避免批组 key 变化（同段多个思考块）时丢失用户手动展开意图。
+ */
+function SegmentReasoningStep({
+  step,
+  active,
+  open,
+  onOpenChange,
+  renderMarkdown
+}: {
+  step: Extract<AgentDisplayTimelineGroup, { kind: "reasoning" }>;
+  active: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  renderMarkdown: RenderMarkdown;
+}) {
+  const rawText = step.parts
+    .map((part) => String((part as { text?: string }).text || "").trim())
+    .filter(Boolean)
+    .join("\n\n");
+  // 标签摘要节流；展开正文保持 rawText 实时。
+  const text = useSmoothedReasoningPreview(rawText, active);
+  if (!rawText) return null;
+
+  const preview = text
+    .split(/\r?\n+/)
+    .map((line) => line.replace(/^[-*•\d.\s]+/, "").trim())
+    .filter(Boolean)
+    .slice(-1)[0] || "整理推理摘要";
+
+  return (
+    <Reasoning
+      isStreaming={active}
+      open={open}
+      onOpenChange={onOpenChange}
+      defaultOpen={false}
+      className="mb-0"
+    >
+      <ReasoningTrigger className="h-6 appearance-none justify-start gap-2 border-0 bg-transparent px-0 text-left hover:bg-transparent">
+        {active ? (
+          <ThinkingOrb state="solving" size={20} theme="auto" className="size-4 shrink-0" />
+        ) : (
+          <CircleDashedIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        )}
+        <ActivityStatus active={active} activeLabel="思考中" doneLabel="思考" className="text-sm" />
+        <ReasoningDuration />
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-xs text-muted-foreground transition-opacity duration-150",
+            open ? "opacity-0" : "opacity-100"
+          )}
+          aria-hidden={open || undefined}
+        >
+          {preview}
+        </span>
+      </ReasoningTrigger>
+      <AnimatedCollapsibleContent open={open} className="pb-2 pl-3 text-sm text-muted-foreground">
+        <StreamingMarkdownBlock
+          text={text}
+          streaming={active}
+          renderMarkdown={renderMarkdown}
+          className="min-w-0 max-w-full select-text break-words [overflow-wrap:anywhere]"
+        />
+      </AnimatedCollapsibleContent>
+    </Reasoning>
+  );
+}
+
 function ContextGroup({
   timelineKey,
   group,
@@ -1450,7 +1564,7 @@ function ContextGroup({
   forceInactive?: boolean;
   shellToolPartsExpanded: boolean;
   editToolPartsExpanded: boolean;
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenToolFile: (target: AgentToolFileTarget) => void;
 }) {
   const counts = summarizeAgentContextToolCounts(group.parts);
@@ -1480,7 +1594,7 @@ function ContextGroup({
           <TraceLine status={active ? "running" : undefined}>
             <TraceIcon>
               {active ? (
-                <LoaderCircleIcon className="animate-spin" />
+                <ThinkingOrb state="searching" size={20} theme="auto" className="size-4" />
               ) : (
                 <CircleCheckIcon />
               )}
@@ -1535,6 +1649,41 @@ function CopyReplyAction({ text }: { text: string }) {
   );
 }
 
+/**
+ * 思考标签摘要节流：流式 delta 高频到达时限制「外部标签」的文本变化节奏，
+ * 只让截断摘要按固定间隔推进，避免整行持续跳字；结束后立即同步最终摘要。
+ * 展开正文不走这里，始终用实时全文。
+ */
+function useSmoothedReasoningPreview(text: string, active: boolean, intervalMs = 180): string {
+  const [smoothed, setSmoothed] = useState(text);
+  const latestRef = useRef(text);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    latestRef.current = text;
+    if (!active) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setSmoothed((prev) => (prev === text ? prev : text));
+      return;
+    }
+    if (timerRef.current !== null) return;
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      const next = latestRef.current;
+      setSmoothed((prev) => (prev === next ? prev : next));
+    }, intervalMs);
+  }, [text, active, intervalMs]);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+
+  return active ? smoothed : text;
+}
+
 /** 思考耗时（vendored Reasoning 根组件在流式结束后计算秒数）。 */
 function ReasoningDuration() {
   const { isStreaming, duration } = useReasoning();
@@ -1555,11 +1704,13 @@ function ReasoningGroup({
   onOpenChange: (open: boolean) => void;
   renderMarkdown: RenderMarkdown;
 }) {
-  const text = group.parts
+  const rawText = group.parts
     .map((part) => String((part as { text?: string }).text || "").trim())
     .filter(Boolean)
     .join("\n\n");
-  if (!text) return null;
+  // 标签摘要节流；展开正文保持 rawText 实时。
+  const text = useSmoothedReasoningPreview(rawText, active);
+  if (!rawText) return null;
 
   const preview = text
     .split(/\r?\n+/)
@@ -1579,12 +1730,22 @@ function ReasoningGroup({
       className="mb-0"
     >
       <ReasoningTrigger className="h-6 appearance-none justify-start gap-2 border-0 bg-transparent px-0 text-left hover:bg-transparent">
-        <BrainIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-        <ActivityStatus active={active} activeLabel="思考中" doneLabel="已思考" className="text-sm" />
-        <ReasoningDuration />
-        {open ? null : (
-          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{preview}</span>
+        {active ? (
+          <ThinkingOrb state="solving" size={20} theme="auto" className="size-4 shrink-0" />
+        ) : (
+          <CircleDashedIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         )}
+        <ActivityStatus active={active} activeLabel="思考中" doneLabel="思考" className="text-sm" />
+        <ReasoningDuration />
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-xs text-muted-foreground transition-opacity duration-150",
+            open ? "opacity-0" : "opacity-100"
+          )}
+          aria-hidden={open || undefined}
+        >
+          {preview}
+        </span>
       </ReasoningTrigger>
       <CollapsibleContent className="min-w-0 max-w-full pb-2 pl-3 text-sm text-muted-foreground">
         <StreamingMarkdownBlock
@@ -1654,7 +1815,7 @@ function AssistantTextBlock({
   );
 }
 
-function AssistantTimeline({
+export function AssistantTimeline({
   stableKey,
   isStreaming,
   timelineGroups,
@@ -1676,7 +1837,7 @@ function AssistantTimeline({
   showReasoningSummaries: boolean;
   shellToolPartsExpanded: boolean;
   editToolPartsExpanded: boolean;
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenToolFile: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
   renderMarkdown: RenderMarkdown;
@@ -2058,7 +2219,7 @@ function AssistantMessage({
   showReasoningSummaries: boolean;
   shellToolPartsExpanded: boolean;
   editToolPartsExpanded: boolean;
-  onOpenTaskSession: (sessionId: string, titleHint?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenToolFile: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
   renderMarkdown: RenderMarkdown;

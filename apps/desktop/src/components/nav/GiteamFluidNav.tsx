@@ -10,9 +10,9 @@ import {
 import gsap from "gsap";
 import { Settings, Smartphone } from "lucide-react";
 import giteamLogo from "../../assets/app-icon-mark.png";
-import { MemoryOrbitIcon, PluginsIcon, TasksCalendarIcon } from "../icons";
+import { MemoryOrbitIcon, PluginsIcon, StatsBarsIcon, TasksCalendarIcon } from "../icons";
 
-export type GiteamNavId = "home" | "tasks" | "memory" | "plugins" | "settings";
+export type GiteamNavId = "home" | "tasks" | "memory" | "plugins" | "stats" | "settings";
 
 export type GiteamFluidNavProps = {
   /** 当前选中项；传 `null` 表示无选中（例如仓库首页展开中）。 */
@@ -40,6 +40,7 @@ const BASE_ITEMS: NavItem[] = [
   { id: "tasks", label: "任务", shortcut: "⌘2", icon: TasksCalendarIcon },
   { id: "memory", label: "记忆", shortcut: "⌘3", icon: MemoryOrbitIcon },
   { id: "plugins", label: "插件", shortcut: "⌘4", icon: PluginsIcon },
+  { id: "stats", label: "统计", shortcut: "⌘6", icon: StatsBarsIcon },
   { id: "settings", label: "设置", shortcut: "⌘5", icon: Settings },
 ];
 

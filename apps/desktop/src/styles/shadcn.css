@@ -97,7 +97,7 @@
   --popover: #ffffff;
   --border-color: rgba(0, 0, 0, 0.07);
   --input: rgba(0, 0, 0, 0.08);
-  --muted-foreground: color-mix(in srgb, var(--text) 52%, transparent);
+  --muted-foreground: color-mix(in srgb, var(--text) 62%, var(--bg));
   --secondary: #ebebef;
   --muted-surface: #ebebef;
   --sidebar-border: transparent;

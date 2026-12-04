@@ -82,3 +82,20 @@ textarea,
 .gt-subtle-scrollbar::-webkit-scrollbar-corner {
   background: transparent;
 }
+
+/*
+ * 子会话面板隐藏滚动条：滚动条出现/消失会挤压内容宽度（长正文换行重排变形）。
+ * 滚动能力保留（overflow-y-auto + Lenis 惯性 + 触控板/滚轮均可用），仅不绘制滚动条；
+ * 读进度由面板头部状态行与贴底跟随承担。
+ */
+.gt-hidden-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.gt-hidden-scrollbar::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  -webkit-appearance: none;
+  background: transparent;
+}

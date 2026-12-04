@@ -211,6 +211,15 @@ fn matches_inline_background_amp(unquoted: &str) -> bool {
         if prev_amp || next_amp {
             continue;
         }
+        // 跳过重定向语法：`&>` / `>&`（整体重定向）、`N>&M` / `N>&file`
+        // （描述符复制/重定向，如 `2>&1`）。这些位置不产生后台进程。
+        let prev_gt = i > 0 && bytes[i - 1] == '>';
+        let next_gt = i + 1 < bytes.len() && bytes[i + 1] == '>';
+        let prev_digit_then_gt =
+            i > 0 && bytes[i - 1].is_ascii_digit() && i + 1 < bytes.len() && bytes[i + 1] == '>';
+        if prev_gt || next_gt || prev_digit_then_gt {
+            continue;
+        }
         return true;
     }
     false
@@ -864,11 +873,7 @@ impl Tool for GiteamBashTool {
             &input.command,
             policy.mode,
         ) {
-            return Ok(text_output(
-                format!("bash 未执行：{reason}。"),
-                None,
-                true,
-            ));
+            return Ok(text_output(format!("bash 未执行：{reason}。"), None, true));
         }
 
         let notices = self.registry.take_completion_notices();
@@ -988,11 +993,12 @@ impl ForegroundResult {
         }
     }
 
-    /// 是否作为错误结果返回（spawn 失败 / 超时 / 非零退出）。
+    /// 是否作为错误结果返回（仅 spawn 失败 / 超时）。
+    /// 非零退出是命令事实，在输出里标注 `Exited with code N`（dsh 风格），
+    /// 不标记工具错误，避免模型把 `grep`/`test` 的正常非零退出误判成失败
+    /// 而绕路重发或放弃任务。
     fn is_error(&self) -> bool {
-        self.spawn_error.is_some()
-            || self.timed_out
-            || matches!(self.exit_code, Some(code) if code != 0)
+        self.spawn_error.is_some() || self.timed_out
     }
 }
 
@@ -1412,6 +1418,34 @@ impl Tool for KillShellTool {
 mod tests {
     use super::*;
 
+    /// 非零退出是命令事实（输出标注 `Exited with code N`），不是工具错误。
+    /// dsh 风格：只有 spawn 失败 / 超时才是工具错误，避免 grep/test 的
+    /// 正常非零退出被模型误判成失败。
+    #[test]
+    fn nonzero_exit_is_fact_not_tool_error() {
+        let result = ForegroundResult {
+            stdout: String::new(),
+            stderr: "no matches".into(),
+            exit_code: Some(1),
+            timed_out: false,
+            spawn_error: None,
+        };
+        assert!(!result.is_error());
+        let body = format_foreground_output(&result, "grep -r missing .", 120);
+        assert!(body.contains("Exited with code 1"), "body: {body}");
+        // spawn 失败和超时仍然是工具错误
+        let spawn_fail = ForegroundResult::failed("command not found");
+        assert!(spawn_fail.is_error());
+        let timeout = ForegroundResult {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: None,
+            timed_out: true,
+            spawn_error: None,
+        };
+        assert!(timeout.is_error());
+    }
+
     #[test]
     fn guard_rejects_zero_timeout() {
         let guidance = foreground_guard("sleep 5", Some(0)).expect("timeout 0 must be rejected");
@@ -1500,6 +1534,16 @@ mod tests {
         );
         // 逻辑与 && 不算后台符号
         assert!(foreground_guard("cargo build && cargo test", None).is_none());
+        // 重定向语法中的 & 不是后台符号：2>&1 / &> / >& / 2>&file
+        assert!(foreground_guard("git log --oneline -15 2>&1; echo done", None).is_none());
+        assert!(foreground_guard("find . -name '*.rs' 2>/dev/null | head -30", None).is_none());
+        assert!(foreground_guard("cargo build &> build.log", None).is_none());
+        assert!(foreground_guard("cargo build >& build.log", None).is_none());
+        assert!(foreground_guard("cargo build 2>& build.log", None).is_none());
+        assert!(foreground_guard("grep -r TODO . > out.txt 2>&1", None).is_none());
+        // 真正的后台符号仍要拦住
+        assert!(foreground_guard("sleep 5 &", None).is_some());
+        assert!(foreground_guard("sleep 5 & echo done", None).is_some());
     }
 
     #[test]
