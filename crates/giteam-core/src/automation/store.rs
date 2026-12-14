@@ -691,6 +691,16 @@ impl AutomationStore {
     pub fn recalibrate_next_runs(&self) -> AutomationResult<()> {
         let now = now_ms();
         for task in self.list_tasks(TaskFilter::Enabled, None)? {
+            // 错过补偿：单次任务时刻已过但从未跑（调度线程死亡/进程中途退出）→
+            // 保留过期 next_run，交给 claim_due_tasks 首个 tick 立即补跑；跑完
+            // mark_task_finished 会 advance 到 None 并自动暂停。重算会把过期
+            // once_at 洗成 None（enabled 但永久哑火），补跑窗口就此关闭。
+            // 周期任务仍重算到下一个未来时刻，不补历史。
+            if task.schedule_kind == ScheduleKind::OnceAt
+                && task.next_run_at_ms.is_some_and(|next| next <= now)
+            {
+                continue;
+            }
             let next = compute_next_run_at_with_overrides(
                 task.schedule_kind,
                 &task.schedule_expr,
@@ -978,6 +988,34 @@ mod tests {
             .unwrap();
         let fetched = store.get_task(&task.id).unwrap().unwrap();
         assert_eq!(fetched.last_status.as_deref(), Some("running"));
+    }
+
+    /// 错过补偿：单次任务时刻已过但从未跑，recalibrate 必须保留过期 next_run，
+    /// 让 claim_due_tasks 立即补跑；重算成 None 会让 enabled 任务永久哑火。
+    #[test]
+    fn recalibrate_keeps_overdue_once_task_due_for_catchup() {
+        use std::time::Duration;
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let store = AutomationStore::open(&dir.path().join("automation.db")).unwrap();
+        let mut input = sample_input(&repo);
+        input.schedule_kind = ScheduleKind::OnceAt;
+        // 创建时必须指向未来（过期时刻会在 create_task 即被洗成 None），
+        // 随后等待其自然过期，还原「创建时未来、重启时已过期」的真实时间线。
+        input.schedule_expr = (now_ms() + 1_500).to_string();
+        let task = store.create_task(input).unwrap();
+        assert!(task.next_run_at_ms.is_some());
+        std::thread::sleep(Duration::from_millis(1_800));
+        store.recalibrate_next_runs().unwrap();
+        let kept = store.get_task(&task.id).unwrap().unwrap();
+        assert!(
+            kept.enabled && kept.next_run_at_ms.is_some_and(|n| n <= now_ms()),
+            "overdue once task must stay due for catch-up after recalibrate"
+        );
+        let due = store.claim_due_tasks(now_ms()).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, task.id);
     }
 
     #[test]

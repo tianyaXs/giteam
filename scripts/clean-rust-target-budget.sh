@@ -1,27 +1,33 @@
 #!/usr/bin/env bash
-# 磁盘预算守护：当某个 cargo target 目录超过阈值且当前没有编译在跑时，清理它。
+# 磁盘预算守护：当 cargo target 目录超过阈值且没有编译在跑时清理它。
 #
 # 背景：cargo 1.100 的新 build-dir 布局会把 rlib/rmeta 放进
 # <target>/<profile>/build/<crate>/<hash>/out/，每次 rustc 参数/feature/工具链变化
 # 都会生成新 hash 且不回收旧 hash，单日可堆积 30GB+。cargo 官方的 target gc
 # （-Z gc / PR #16929）尚未合并，cargo-sweep 也不认新布局，因此只能按总量兜底。
 #
-# 安全措施：
-#   - target 最近 IDLE_MIN 分钟内有过写入 → 视为正在编译，跳过
-#   - 正在运行的 cargo/rustc 进程持有该 target → 跳过
-#   - 删除前先 df 检查；仅删除 target 目录本身（CACHEDIR.TAG 标记）
+# launchd (cn.giteam.rust-target-budget) 每 15 分钟调用 ~/.local/bin/ 下的副本；
+# macOS TCC 禁止 launchd 执行 ~/Documents 下的文件，因此副本通过 GITEAM_ROOT
+# 环境变量指向仓库根目录。
 #
 # 用法：
-#   scripts/clean-rust-target-budget.sh                 # 使用默认阈值
+#   GITEAM_ROOT=/path/to/repo scripts/clean-rust-target-budget.sh [--dry-run]
 #   MAX_GB=20 IDLE_MIN=30 scripts/clean-rust-target-budget.sh
-#   scripts/clean-rust-target-budget.sh --dry-run
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="${GITEAM_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 MAX_GB="${MAX_GB:-12}"
 IDLE_MIN="${IDLE_MIN:-10}"
+EMERGENCY_FREE_GB="${EMERGENCY_FREE_GB:-10}"
 DRY_RUN=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+free_kb=$(df -k / | awk 'NR==2 {print $4}')
+emergency=0
+[ "$free_kb" -lt $((EMERGENCY_FREE_GB * 1024 * 1024)) ] && emergency=1
+budget_kb=$((MAX_GB * 1024 * 1024))
 
 TARGETS=(
   "$ROOT/crates/giteam-core/target"
@@ -29,31 +35,35 @@ TARGETS=(
   "$ROOT/apps/cli/target"
 )
 
-budget_kb=$((MAX_GB * 1024 * 1024))
-busy_targets=$(pgrep -fl 'rustc|cargo' 2>/dev/null | grep -oE "$ROOT[^ ]*target" || true)
+active_builds=$(pgrep -fl '(^|/)(rustc|cargo)( |$)' 2>/dev/null || true)
 
 for target in "${TARGETS[@]}"; do
-  [ -d "$target/CACHEDIR.TAG" ] || [ -f "$target/CACHEDIR.TAG" ] || { [ -d "$target" ] || continue; }
+  [ -f "$target/CACHEDIR.TAG" ] || continue
   size_kb=$(du -sk "$target" | cut -f1)
-  size_gb=$((size_kb / 1024 / 1024))
-  if [ "$size_kb" -lt "$budget_kb" ]; then
+  threshold_kb=$budget_kb
+  [ "$emergency" -eq 1 ] && threshold_kb=$((8 * 1024 * 1024))
+  [ "$size_kb" -ge "$threshold_kb" ] || continue
+
+  if printf '%s' "$active_builds" | grep -qF "$ROOT"; then
+    log "[skip] $target: cargo/rustc running"
     continue
   fi
-  if [ -n "$busy_targets" ] && printf '%s' "$busy_targets" | grep -qF "$target"; then
-    echo "[skip] $target is in use by a running cargo/rustc process"
+
+  recent_min=$IDLE_MIN
+  [ "$emergency" -eq 1 ] && recent_min=1
+  if [ "$(find "$target" -type f -newermt "-${recent_min} minutes" -print -quit 2>/dev/null | wc -l | tr -d ' ')" != "0" ]; then
+    log "[skip] $target: written within ${recent_min}min"
     continue
   fi
-  last_write_epoch=$(find "$target" -type f -newermt "-${IDLE_MIN} minutes" -print -quit 2>/dev/null | wc -l | tr -d ' ')
-  if [ "$last_write_epoch" != "0" ]; then
-    echo "[skip] $target was written within ${IDLE_MIN} minutes"
-    continue
-  fi
+
+  desc="$((size_kb / 1048576))GB, free $((free_kb / 1048576))GB"
+  [ "$emergency" -eq 1 ] && desc="$desc, emergency"
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] would clean $target (${size_gb}GB >= ${MAX_GB}GB)"
-    continue
+    log "[dry-run] would clean $target ($desc)"
+  else
+    log "[clean] $target ($desc)"
+    cargo clean --target-dir "$target" >/dev/null 2>&1 || find "$target" -mindepth 1 -delete
   fi
-  echo "[clean] $target (${size_gb}GB >= ${MAX_GB}GB)"
-  cargo clean --target-dir "$target" >/dev/null 2>&1 || find "$target" -mindepth 1 -delete
 done
 
-df -h / | tail -1
+log "free: $(df -h / | awk 'NR==2 {print $4}')"

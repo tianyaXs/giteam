@@ -15,7 +15,7 @@ import {
 
 type RightSidebarProps = {
   openTabs: RightPaneTab[];
-  activeTab: RightPaneTab;
+  activeTab: RightPaneTab | "";
   tabLabels: Record<RightPaneTab, string>;
   fileTabLabel?: string;
   closeFileLabel: string;

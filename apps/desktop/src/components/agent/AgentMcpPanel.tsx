@@ -183,6 +183,8 @@ export type AgentMcpSectionProps = {
   onAddOpenChange?: (open: boolean) => void;
   /** 服务数量变化时回调（用于标签计数） */
   onServiceCountChange?: (count: number) => void;
+  /** 统一插件页模式：只保留添加对话框，列表由 AgentPluginGrid 渲染 */
+  embeddedUnified?: boolean;
 };
 
 export function AgentMcpSection({
@@ -190,7 +192,8 @@ export function AgentMcpSection({
   searchQuery = "",
   addOpen: addOpenProp,
   onAddOpenChange,
-  onServiceCountChange
+  onServiceCountChange,
+  embeddedUnified = false
 }: AgentMcpSectionProps) {
   const [services, setServices] = useState<McpServiceStatus[]>([]);
   const [tools, setTools] = useState<McpToolInfo[]>([]);
@@ -336,47 +339,72 @@ export function AgentMcpSection({
     }
   };
 
+  if (embeddedUnified) {
+    return (
+      <Dialog
+        open={addOpen}
+        onOpenChange={(open) => {
+          setAddOpen(open);
+          if (!open) {
+            setForm(EMPTY_FORM);
+            setFormError("");
+          }
+        }}
+      >
+        <AddMcpDialogContent
+          form={form}
+          setForm={setForm}
+          formError={formError}
+          submitAdd={submitAdd}
+          busy={busy}
+          repoPath={repoPath}
+        />
+      </Dialog>
+    );
+  }
+
   return (
     <div className="grid gap-3">
-      {notice ? (
-        <p className="text-[13px] text-muted-foreground">{notice}</p>
-      ) : null}
-      {error ? (
-        <Empty className="min-h-16 flex-none border border-dashed border-destructive/40 bg-destructive/10 p-3">
-          <EmptyHeader>
-            <EmptyTitle className="text-sm">MCP 操作失败</EmptyTitle>
-            <EmptyDescription>{error}</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      ) : null}
+      <div className="grid gap-3">
+        {notice ? (
+          <p className="text-[13px] text-muted-foreground">{notice}</p>
+        ) : null}
+        {error ? (
+          <Empty className="min-h-16 flex-none border border-dashed border-destructive/40 bg-destructive/10 p-3">
+            <EmptyHeader>
+              <EmptyTitle className="text-sm">MCP 操作失败</EmptyTitle>
+              <EmptyDescription>{error}</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : null}
 
-      {loading && services.length === 0 ? (
-        <Empty className="min-h-24">
-          <EmptyHeader>
-            <EmptyTitle className="text-sm">正在加载 MCP…</EmptyTitle>
-          </EmptyHeader>
-        </Empty>
-      ) : null}
+        {loading && services.length === 0 ? (
+          <Empty className="min-h-24">
+            <EmptyHeader>
+              <EmptyTitle className="text-sm">正在加载 MCP…</EmptyTitle>
+            </EmptyHeader>
+          </Empty>
+        ) : null}
 
-      {!loading && services.length === 0 ? (
-        <Empty className="min-h-24">
-          <EmptyHeader>
-            <EmptyTitle className="text-sm">暂无 MCP 服务</EmptyTitle>
-            <EmptyDescription>添加 stdio 或 streamable-http 服务后，新会话即可使用其工具。</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      ) : null}
+        {!loading && services.length === 0 ? (
+          <Empty className="min-h-24">
+            <EmptyHeader>
+              <EmptyTitle className="text-sm">暂无 MCP 服务</EmptyTitle>
+              <EmptyDescription>添加 stdio 或 streamable-http 服务后，新会话即可使用其工具。</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : null}
 
-      {!loading && services.length > 0 && filteredServices.length === 0 ? (
-        <Empty className="min-h-24">
-          <EmptyHeader>
-            <EmptyTitle className="text-sm">无匹配服务</EmptyTitle>
-            <EmptyDescription>试试其他关键词。</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      ) : null}
+        {!loading && services.length > 0 && filteredServices.length === 0 ? (
+          <Empty className="min-h-24">
+            <EmptyHeader>
+              <EmptyTitle className="text-sm">无匹配服务</EmptyTitle>
+              <EmptyDescription>试试其他关键词。</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : null}
 
-      {filteredServices.length > 0 ? (
+        {filteredServices.length > 0 ? (
         <div className="overflow-hidden rounded-2xl border border-border/80 bg-card">
           <ul className="divide-y divide-border/60">
             {filteredServices.map((service) => {
@@ -458,16 +486,16 @@ export function AgentMcpSection({
         </div>
       ) : null}
 
-      {toolErrors.length > 0 ? (
-        <div className="grid gap-1 rounded-2xl border border-dashed border-destructive/40 bg-destructive/10 p-3 text-[13px] text-destructive">
-          {toolErrors.map((entry) => (
-            <p key={`${entry.service}:${entry.message}`} className="truncate" title={entry.message}>
-              {entry.service}: {entry.message}
-            </p>
-          ))}
-        </div>
-      ) : null}
-
+        {toolErrors.length > 0 ? (
+          <div className="grid gap-1 rounded-2xl border border-dashed border-destructive/40 bg-destructive/10 p-3 text-[13px] text-destructive">
+            {toolErrors.map((entry) => (
+              <p key={`${entry.service}:${entry.message}`} className="truncate" title={entry.message}>
+                {entry.service}: {entry.message}
+              </p>
+            ))}
+          </div>
+        ) : null}
+      </div>
       <Dialog
         open={addOpen}
         onOpenChange={(open) => {
@@ -478,10 +506,40 @@ export function AgentMcpSection({
           }
         }}
       >
-        <DialogContent
-          className="z-[2701] flex w-[min(92vw,560px)] flex-col gap-5 overflow-hidden rounded-2xl border-border/60 bg-background p-6 shadow-[0_16px_48px_rgba(15,23,42,0.12)] sm:max-w-none"
-          overlayClassName="z-[2700]"
-        >
+        <AddMcpDialogContent
+          form={form}
+          setForm={setForm}
+          formError={formError}
+          submitAdd={submitAdd}
+          busy={busy}
+          repoPath={repoPath}
+        />
+      </Dialog>
+    </div>
+  );
+}
+
+/** “连接自定义 MCP”弹窗内容；统一插件页 embedded 模式与非 embedded 模式共用。 */
+function AddMcpDialogContent({
+  form,
+  setForm,
+  formError,
+  submitAdd,
+  busy,
+  repoPath,
+}: {
+  form: AddForm;
+  setForm: (form: AddForm) => void;
+  formError: string;
+  submitAdd: () => void;
+  busy: string;
+  repoPath: string;
+}) {
+  return (
+    <DialogContent
+      className="z-[2701] flex w-[min(92vw,560px)] flex-col gap-5 overflow-hidden rounded-2xl border-border/60 bg-background p-6 shadow-[0_16px_48px_rgba(15,23,42,0.12)] sm:max-w-none"
+      overlayClassName="z-[2700]"
+    >
           <DialogHeader className="gap-1 pr-8">
             <DialogTitle className="text-[17px] font-semibold tracking-tight text-foreground">
               连接至自定义 MCP
@@ -685,8 +743,6 @@ export function AgentMcpSection({
               保存
             </Button>
           </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </div>
+    </DialogContent>
   );
 }

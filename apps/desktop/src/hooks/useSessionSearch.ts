@@ -88,6 +88,13 @@ export function useSessionSearch(args: UseSessionSearchArgs): UseSessionSearchRe
   const [crossHits, setCrossHits] = useState<SearchHit[]>([]);
   const [loading, setLoading] = useState(false);
 
+  // listSessions/agentClient 是基础设施函数，调用方常用内联闭包传入（身份每渲染变）。
+  // 用 ref 锁存最新值，effect deps 不含它们——否则调用方每次渲染都会重跑 effect。
+  const listSessionsRef = useRef(listSessions);
+  listSessionsRef.current = listSessions;
+  const agentClientRef = useRef(agentClient);
+  agentClientRef.current = agentClient;
+
   // 当前会话命中：纯同步派生，流式时随 currentMessages 实时更新。
   const currentHits = useMemo<SearchHit[]>(() => {
     const queryTrimmed = query.trim();
@@ -107,7 +114,9 @@ export function useSessionSearch(args: UseSessionSearchArgs): UseSessionSearchRe
   useEffect(() => {
     const queryTrimmed = query.trim();
     if (scope === "current-session" || !queryTrimmed) {
-      setCrossHits([]);
+      // 返回同引用让 React bailout：App 高频渲染下 effect 每次重跑，若每次 dispatch
+      // 新数组会推高一串无意义 render（曾参与 Maximum update depth 级联）。
+      setCrossHits((prev) => (prev.length ? [] : prev));
       setLoading(false);
       return;
     }
@@ -118,7 +127,7 @@ export function useSessionSearch(args: UseSessionSearchArgs): UseSessionSearchRe
       void (async () => {
         setLoading(true);
         try {
-          const all = await listSessions();
+          const all = await listSessionsRef.current();
           if (cancelled || seq !== seqRef.current) return;
           const candidates = all
             .filter((s) => scope === "all-repos" || normalizeWorkspacePath(s.repoPath) === normalizeWorkspacePath(currentRepoPath))
@@ -134,7 +143,7 @@ export function useSessionSearch(args: UseSessionSearchArgs): UseSessionSearchRe
             if (!items) {
               let messages: AgentMessage[];
               try {
-                messages = await agentClient.getMessages(session.sessionId);
+                messages = await agentClientRef.current.getMessages(session.sessionId);
               } catch {
                 // 单会话加载失败不阻断整体搜索：静默跳过。
                 return;
@@ -174,7 +183,9 @@ export function useSessionSearch(args: UseSessionSearchArgs): UseSessionSearchRe
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, scope, currentRepoPath, currentSessionId, repos, agentClient, listSessions, maxConcurrentLoads, maxResults]);
+  // deps 不含 agentClient/listSessions（ref 锁存）；repos 是 state 数组、值级变化才换引用。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, scope, currentRepoPath, currentSessionId, repos, maxConcurrentLoads, maxResults]);
 
   const queryTrimmed = query.trim();
   const searched = queryTrimmed.length > 0;

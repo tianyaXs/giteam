@@ -9,8 +9,8 @@ import {
 } from "react";
 import gsap from "gsap";
 import { Settings, Smartphone } from "lucide-react";
-import giteamLogo from "../../assets/app-icon-mark.png";
-import { MemoryOrbitIcon, PluginsIcon, StatsBarsIcon, TasksCalendarIcon } from "../icons";
+import { IS_TAURI } from "../../lib/platform";
+import { ChatBubbleIcon, MemoryOrbitIcon, PluginsIcon, StatsBarsIcon, TasksCalendarIcon } from "../icons";
 
 export type GiteamNavId = "home" | "tasks" | "memory" | "plugins" | "stats" | "settings";
 
@@ -21,7 +21,6 @@ export type GiteamFluidNavProps = {
   /** 点击导航轨空白区域（非按钮）时展开仓库首页。 */
   onOpenHome?: () => void;
   profileLabel?: string;
-  logoSrc?: string;
   className?: string;
   reducedMotion?: boolean;
   mobileConnected?: boolean;
@@ -36,7 +35,7 @@ type NavItem = {
 };
 
 const BASE_ITEMS: NavItem[] = [
-  { id: "home", label: "对话", shortcut: "⌘1" },
+  { id: "home", label: "对话", shortcut: "⌘1", icon: ChatBubbleIcon },
   { id: "tasks", label: "任务", shortcut: "⌘2", icon: TasksCalendarIcon },
   { id: "memory", label: "记忆", shortcut: "⌘3", icon: MemoryOrbitIcon },
   { id: "plugins", label: "插件", shortcut: "⌘4", icon: PluginsIcon },
@@ -49,7 +48,6 @@ export function GiteamFluidNav({
   onSelect,
   onOpenHome,
   profileLabel = "对话",
-  logoSrc,
   className,
   reducedMotion,
   mobileConnected = false,
@@ -91,18 +89,8 @@ export function GiteamFluidNav({
     (typeof window !== "undefined" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
-  // 会话栏 z-index 高于导航以承接左向投影；tip 展开时临时抬高导航层，避免菜单名被遮
-  useEffect(() => {
-    const activity = rootRef.current?.closest(".wb-activity") as HTMLElement | null;
-    if (!activity) return;
-    const open = hint >= 0;
-    activity.style.zIndex = open ? "5" : "2";
-    activity.dataset.navTipOpen = open ? "true" : "false";
-    return () => {
-      activity.style.zIndex = "2";
-      delete activity.dataset.navTipOpen;
-    };
-  }, [hint]);
+  // 层叠模型（抽屉制）：轨条 z-auto 不创建层叠上下文，tip 的 z-20 直接参与上层叠，
+  // 高于侧栏（2）与内容区（3）——无需抬升轨条；抬升会让轨条画布盖住内容区左缘落影
 
   function paint() {
     const tip = tipRef.current;
@@ -236,15 +224,46 @@ export function GiteamFluidNav({
     if (next !== active) onSelect?.(next);
   }
 
+  // 导航轨空白交互分流：按下后位移 ≥4px 判定为拖窗（startDragging 接管
+  // 事件循环，后续 pointerup 不再派发）；松手时未超阈值视为「点击空白」
+  // → 展开仓库首页。按钮 / tip / 手机入口不算空白。
+  const RAIL_DRAG_THRESHOLD_PX = 4;
+  const dragStateRef = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
+
   function handleBlankPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!onOpenHome) return;
+    if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
-    if (!target) return;
-    // 按钮 / tip / 手机入口不算空白
-    if (target.closest("button, a, [role='button'], [role='tooltip'], input, textarea, select")) {
+    if (target?.closest("button, a, [role='button'], [role='tooltip'], input, textarea, select")) {
       return;
     }
-    onOpenHome();
+    if (!IS_TAURI && !onOpenHome) return;
+    dragStateRef.current = { x: event.clientX, y: event.clientY, dragging: false };
+    // 捕获指针：按住拖出轨条也能持续判定
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handleBlankPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const state = dragStateRef.current;
+    if (!state || state.dragging) return;
+    const dx = event.clientX - state.x;
+    const dy = event.clientY - state.y;
+    if (Math.hypot(dx, dy) < RAIL_DRAG_THRESHOLD_PX) return;
+    state.dragging = true;
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
+      .catch(() => {
+        // 非 Tauri 环境（浏览器 harness）没有窗口可拖，回退为普通点击
+        dragStateRef.current = null;
+      });
+  }
+
+  function handleBlankPointerEnd(event: ReactPointerEvent<HTMLDivElement>) {
+    const state = dragStateRef.current;
+    dragStateRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (state && !state.dragging) onOpenHome?.();
   }
 
   function fit() {
@@ -318,15 +337,16 @@ export function GiteamFluidNav({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const resolvedLogo = logoSrc || giteamLogo;
-
   return (
     <div
       ref={rootRef}
       className={className}
       data-giteam-fluid-nav=""
       onPointerDown={handleBlankPointerDown}
-      title={onOpenHome ? "点击空白处打开首页" : undefined}
+      onPointerMove={handleBlankPointerMove}
+      onPointerUp={handleBlankPointerEnd}
+      onPointerCancel={handleBlankPointerEnd}
+      title={onOpenHome ? "点击空白处打开首页，按住拖动可移动窗口" : undefined}
       style={{
         position: "relative",
         display: "flex",
@@ -360,7 +380,7 @@ export function GiteamFluidNav({
         ref={clusterRef}
         style={{
           position: "relative",
-          zIndex: 2,
+          // 不设 z-index：保持非层叠上下文，tip(z-20) 才能越过轨条直达上层叠
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
@@ -395,7 +415,6 @@ export function GiteamFluidNav({
         >
           {items.map((item, index) => {
             const Icon = item.icon;
-            const isHome = item.id === "home";
             const selected = active != null && item.id === active;
             return (
               <button
@@ -468,34 +487,7 @@ export function GiteamFluidNav({
                     : "background-color 0.13s ease, color 0.13s ease, box-shadow 0.13s ease",
                 }}
               >
-                {isHome ? (
-                  <img
-                    className="gfn-logo"
-                    src={resolvedLogo}
-                    alt=""
-                    draggable={false}
-                    onError={(event) => {
-                      const img = event.currentTarget;
-                      if (img.src !== giteamLogo) img.src = giteamLogo;
-                    }}
-                    style={{
-                      display: "block",
-                      width: 28,
-                      height: 28,
-                      objectFit: "contain",
-                      border: "1px solid var(--nav-logo-border)",
-                      borderRadius: "50%",
-                      background: "var(--nav-logo-bg)",
-                      padding: 0,
-                      boxSizing: "border-box",
-                      pointerEvents: "none",
-                      filter: "var(--nav-logo-filter, none)",
-                      // 未选中时压暗，避免 Logo 圆标被误认为「对话」选中
-                      opacity: selected ? 1 : 0.55,
-                      transition: "opacity 0.13s ease",
-                    }}
-                  />
-                ) : Icon ? (
+                {Icon ? (
                   <Icon className="size-[22px]" strokeWidth={1.6} aria-hidden />
                 ) : null}
               </button>
@@ -523,7 +515,7 @@ export function GiteamFluidNav({
             pointerEvents: "none",
             opacity: 0,
             willChange: "transform,width,opacity",
-            // 高于会话栏（3）；父级 .wb-activity 在 tip 打开时也会抬到 5
+            // 参与上层叠上下文（轨条 z-auto 不拦截），高于侧栏(2)/内容区(3)
             zIndex: 20,
           }}
         >

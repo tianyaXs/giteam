@@ -14,6 +14,7 @@ import {
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
+import { formatTimeDigits, normalizeTimeValue } from "../common/TimeInput";
 import { QueueItem } from "../ai-elements/queue";
 import {
   DropdownMenu,
@@ -344,21 +345,9 @@ function scheduleNeedsTime(preset: SchedulePreset): boolean {
   return preset !== "interval";
 }
 
-/** 完整且合法的 HH:MM（00:00–23:59）。 */
+/** 完整且合法的 HH:MM（00:00–23:59）——共享实现（common/TimeInput），自动化的时刻校验同源。 */
 function isValidTimeValue(raw: string): boolean {
-  const match = raw.trim().match(/^(\d{1,2}):(\d{2})$/);
-  if (!match) return false;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59;
-}
-
-function normalizeTimeValue(raw: string): string | null {
-  if (!isValidTimeValue(raw)) return null;
-  const match = raw.trim().match(/^(\d{1,2}):(\d{2})$/)!;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  return normalizeTimeValue(raw) !== null;
 }
 
 function canSubmit(draft: DraftForm, reposEmpty: boolean): boolean {
@@ -1474,12 +1463,6 @@ function RowTrailing(props: {
   );
 }
 
-function formatTimeDigits(raw: string): string {
-  const digits = raw.replace(/\D/g, "").slice(0, 4);
-  if (digits.length <= 2) return digits;
-  return `${digits.slice(0, 2)}:${digits.slice(2)}`;
-}
-
 function TimeRow(props: { value: string; onChange: (value: string) => void; invalid?: boolean }) {
   const showInvalid = props.invalid ?? !isValidTimeValue(props.value);
 
@@ -1502,6 +1485,8 @@ function TimeRow(props: { value: string; onChange: (value: string) => void; inva
             if (normalized) props.onChange(normalized);
           }}
           onKeyDown={(e) => {
+            // IME 组合中的回车是选词，不触发失焦提交。
+            if (e.nativeEvent.isComposing) return;
             if (e.key === "Enter") (e.target as HTMLInputElement).blur();
           }}
           className={cn(

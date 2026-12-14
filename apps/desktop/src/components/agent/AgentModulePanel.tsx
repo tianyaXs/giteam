@@ -345,6 +345,8 @@ function SkillsSection(props: AgentModulePanelProps) {
           value={props.skillSearchQuery}
           onChange={(event) => props.onSkillSearchQueryChange(event.target.value)}
           onKeyDown={(event) => {
+            // IME 组合中的回车是选词，不触发搜索。
+            if (event.nativeEvent.isComposing) return;
             if (event.key === "Enter") props.onSearchSkillRegistry();
           }}
         />

@@ -1,4 +1,5 @@
 import type { AgentChatMessage, AgentDetailedPart, AgentTodoItem } from "./agentSessions";
+import type { AgentMessage } from "./agent/client";
 
 export type AgentAssistantRenderGroup =
   | { kind: "context"; key: string; parts: AgentDetailedPart[] }
@@ -213,6 +214,28 @@ export function readAgentTodosFromPart(part: AgentDetailedPart | undefined | nul
   const metaTodos = parseAgentTodoItems(details.todos);
   if (metaTodos.length > 0) return metaTodos;
   return parseAgentTodoItems(input.todos);
+}
+
+/**
+ * 从权威历史消息（getMessages 返回）解析最近一次 todowrite。
+ * live parts 与 details 镜像在 run 收口阶段会换键/清空，onboarding 收尾判定
+ * 不能依赖它们；这里的输入是持久化后的 AgentMessage，toolCall.input 与
+ * toolResult.details 两条路径都能还原 todo 状态。
+ */
+export function readAgentTodosFromMessages(
+  messages: Array<Pick<AgentMessage, "role" | "parts">> | undefined | null
+): AgentTodoItem[] {
+  const rows = Array.isArray(messages) ? messages : [];
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const msg = rows[i];
+    if (!msg || msg.role !== "assistant") continue;
+    const parts = Array.isArray(msg.parts) ? msg.parts : [];
+    for (let j = parts.length - 1; j >= 0; j -= 1) {
+      const todos = readAgentTodosFromPart(parts[j] as AgentDetailedPart);
+      if (todos.length > 0) return todos;
+    }
+  }
+  return [];
 }
 
 export function isAgentContextTool(tool: string): boolean {

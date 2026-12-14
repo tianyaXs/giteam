@@ -2,7 +2,9 @@
 
 use super::runner::RunOutcome;
 use super::scheduler::NotifyHook;
-use super::types::{effective_notify_channel, has_dingtalk_webhook, AutomationTask, NotifyChannel};
+use super::types::{
+    effective_notify_channel, has_dingtalk_webhook, AutomationTask, NotifyChannel, RunStatus,
+};
 use crate::dingtalk::{send_message, SendMessageRequest};
 
 /// 钉钉自定义机器人消息上限约 20000 字节；预留分段标记与 title 开销。
@@ -249,6 +251,32 @@ pub fn deliver_run_notification(
     outcome: &RunOutcome,
     desktop_hook: Option<&NotifyHook>,
 ) -> Option<String> {
+    // 首页消息流（系统层数据出口）：运行失败即推一条 warn——首页是被动收件箱
+    // 而非打断式通知，不受 notify_on_failure 静音影响（用户关的是弹窗打扰）。
+    // 10 分钟去重窗口由消息流出口负责，重复失败不会刷屏。
+    if outcome.run.status == RunStatus::Failure {
+        let body = outcome.notify_body.trim();
+        let text = if body.is_empty() {
+            format!("任务「{}」最近一次运行失败。", outcome.task.title)
+        } else {
+            let short: String = body.chars().take(100).collect();
+            format!("任务「{}」运行失败：{short}", outcome.task.title)
+        };
+        // 带 task 引用（点击直达任务页）与「任务」徽章（滑动折叠徽章）。
+        let reference = crate::pi_agent::home_messages::HomeMessageRef {
+            kind: "task".to_string(),
+            id: outcome.task.id.clone(),
+            label: outcome.task.title.clone(),
+        };
+        let _ = crate::pi_agent::home_messages::append_home_message_full(
+            text,
+            &outcome.task.title,
+            "warn",
+            vec![reference],
+            vec!["任务".to_string()],
+            None,
+        );
+    }
     if !outcome.should_notify {
         if has_dingtalk_webhook(&outcome.task) {
             eprintln!(

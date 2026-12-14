@@ -38,6 +38,8 @@ type ChildSessionPanelProps = {
   onOpenToolFile?: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
   showReasoningSummaries?: boolean;
+  /** 思考流式进行中（reasoning.delta 未收口）：驱动外层段卡思考动效；思考行自身不画图标。 */
+  reasoningStreaming?: boolean;
 };
 
 /** 段卡 orb 状态映射：与主会话 SEGMENT_ORB_STATES 同源（子面板头部随主导工具实时切换）。 */
@@ -81,12 +83,14 @@ export function ChildSessionPanel({
   state,
   onOpenBrowserUrl,
   onOpenToolFile,
-  showReasoningSummaries = false
+  showReasoningSummaries = false,
+  reasoningStreaming = false
 }: ChildSessionPanelProps) {
   // 面板头部状态：子会话里还有 running/pending 工具即视为执行中（随事件实时切换）。
   // orb 状态取最后一个工具的语义（读写/搜索/编辑/子任务…），无工具时退 working。
+  // 思考流式没有 running 工具，由 reasoningStreaming 补位，保证段卡思考动效照常转。
   const panelBusy = useMemo(() => {
-    let busy = false;
+    let busy = reasoningStreaming;
     let latestTool = "";
     for (const message of state.messages) {
       const detail = state.detailsById[message.id];
@@ -99,8 +103,9 @@ export function ChildSessionPanel({
         }
       }
     }
-    return { busy, orbState: (busy && CHILD_PANEL_ORB_STATES[latestTool]) || "working" as OrbState };
-  }, [state.messages, state.detailsById]);
+    // 思考进行中且无工具事件时，段头动效统一走 solving（思考态）。
+    return { busy, orbState: (busy && CHILD_PANEL_ORB_STATES[latestTool]) || (busy ? "solving" : "working") as OrbState };
+  }, [state.messages, state.detailsById, reasoningStreaming]);
 
   // 助手 parts 汇总（保持消息时序）：供 AssistantTimeline 分组渲染。
   const assistantPartsByMessage: Array<{ messageId: string; parts: AgentDetailedPart[] }> = [];
@@ -341,6 +346,8 @@ export function ChildSessionPanel({
                   timelineOpenState={timelineOpenState}
                   setTimelineOpenState={setTimelineOpenState}
                   showReasoningSummaries={showReasoningSummaries}
+                  // 子会话思考行只要文字内容：图标交给面板头部与外层段卡动效表达。
+                  reasoningShowIcon={false}
                   shellToolPartsExpanded={false}
                   editToolPartsExpanded={false}
                   onOpenTaskSession={() => undefined}

@@ -324,6 +324,14 @@ fn main() {
                 }));
             }
 
+            // 首页消息流（系统检查 / home_notify / 任务失败）追加时即时推给前端。
+            {
+                let handle = app.handle().clone();
+                giteam_core::pi_agent::set_home_feed_hook(std::sync::Arc::new(move || {
+                    let _ = handle.emit("giteam://home-messages-changed", ());
+                }));
+            }
+
             // giteam://import?url=… 深链（落地页「在 Giteam 中打开」）→ 前端确认导入。
             #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
             {
@@ -447,12 +455,18 @@ fn main() {
             commands::asset_graph::asset_graph_sessions,
             commands::asset_graph::asset_graph_rebuild,
             commands::pi_agent::agent_runtime_info,
+            commands::onboarding::onboarding_bootstrap_home,
+            commands::onboarding::onboarding_get_state,
+            commands::onboarding::onboarding_set_state,
+            commands::onboarding::onboarding_home_dir,
+            commands::onboarding::onboarding_get_profile,
             commands::pi_agent::agent_create_session,
             commands::pi_agent::agent_list_sessions,
             commands::pi_agent::agent_usage_stats,
             commands::pi_agent::agent_list_child_sessions,
             commands::pi_agent::agent_get_session,
             commands::pi_agent::agent_get_session_messages,
+            commands::pi_agent::agent_get_session_message_page,
             commands::pi_agent::agent_prompt,
             commands::pi_agent::agent_steer,
             commands::pi_agent::agent_abort,
@@ -491,6 +505,16 @@ fn main() {
             commands::pi_agent_mcp::agent_mcp_connect_service,
             commands::pi_agent_mcp::agent_mcp_disconnect_service,
             commands::pi_agent_mcp::agent_mcp_authenticate_service,
+            commands::pi_agent_plugins::plugin_marketplace_list,
+            commands::pi_agent_plugins::plugin_icon_read,
+            commands::pi_agent_plugins::plugin_icon_resolve,
+            commands::pi_agent_plugins::plugin_install_from_git,
+            commands::pi_agent_plugins::plugin_install_marketplace,
+            commands::pi_agent_plugins::plugin_set_enabled,
+            commands::pi_agent_plugins::plugin_remove,
+            commands::pi_agent_plugins::plugin_set_skill_enabled,
+            commands::pi_agent_plugins::plugin_detail,
+            commands::pi_agent_plugins::plugin_set_hooks_trusted,
             commands::db::db_save_review_record,
             commands::db::db_list_review_records,
             commands::db::db_save_review_action,
@@ -505,6 +529,16 @@ fn main() {
             commands::automation::automation_list_tasks,
             commands::automation::automation_get_task,
             commands::automation::automation_create_task,
+            commands::dashboard::dashboard_snapshot,
+            commands::dashboard::dashboard_clear_stale_approvals,
+            
+            commands::curate::home_latest_curation,
+            commands::home_feed::home_messages_list,
+            commands::home_feed::system_inspect_run,
+            commands::home_feed::home_proactive_get,
+            commands::home_feed::home_proactive_set,
+            commands::home_feed::system_inspect_last_run,
+            commands::home_feed::system_data_dir,
             commands::automation::automation_update_task,
             commands::automation::automation_set_enabled,
             commands::automation::automation_delete_task,
@@ -624,6 +658,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let menu = tauri::menu::Menu::with_items(app, &[&show, &demo_marker, &quit])?;
+    #[cfg(not(target_os = "macos"))]
     let icon = app.default_window_icon().cloned();
     let mut builder = tauri::tray::TrayIconBuilder::new()
         .tooltip("Giteam")
@@ -651,6 +686,13 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 show_main_window(tray.app_handle());
             }
         });
+    // macOS 菜单栏用单色模板剪影（系统按深浅模式自动反色）；其余平台沿用窗口图标。
+    #[cfg(target_os = "macos")]
+    {
+        let template = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+        builder = builder.icon(template).icon_as_template(true);
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = icon {
         builder = builder.icon(icon);
     }

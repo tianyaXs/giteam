@@ -313,6 +313,8 @@ export function AddProjectDialog({
                 className="h-11 rounded-2xl border-border/70 text-[14px] shadow-none"
                 onChange={(event) => onShareUrlChange(event.target.value)}
                 onKeyDown={(event) => {
+                  // IME 组合中的回车是选词，不是确认。
+                  if (event.nativeEvent.isComposing) return;
                   if (event.key === "Enter" && canConfirmRemote && !busy) {
                     event.preventDefault();
                     void onConfirmRemote();

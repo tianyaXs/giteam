@@ -247,6 +247,17 @@ fn persist_theme(app: &AppHandle, theme: &str) {
     let _ = fs::write(config_dir.join("theme"), theme.trim().to_ascii_lowercase());
 }
 
+/// 控件底色跟随主题：WKWebView/WebView2 默认白底，且窗口 resize 时新扩展区域
+/// 会先露出控件底色再被内容盖住——底色与主题不一致就会闪出反色块
+/// （浅色主题下窗口底色残留创建时的深色 → 拖动窗口边缘出现大片黑色区域）。
+fn apply_window_background_color(window: &tauri::WebviewWindow, theme: Option<Theme>) {
+    let bg = match theme {
+        Some(Theme::Light) => Color(255, 255, 255, 255),
+        _ => Color(30, 30, 30, 255),
+    };
+    let _ = window.set_background_color(Some(bg));
+}
+
 pub fn apply_saved_window_theme(app: &AppHandle) {
     giteam_core::pi_agent::migrate_legacy_tauri_data_into_canonical();
     let theme = giteam_core::pi_agent::default_data_dir()
@@ -256,13 +267,8 @@ pub fn apply_saved_window_theme(app: &AppHandle) {
 
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_theme(theme);
-        // WebView2 / WKWebView 控件默认白底，HTML 解析前的空白帧是白色，
-        // 深色主题下表现为启动白闪。设控件底色与主题一致消除首帧白闪。
-        let bg = match theme {
-            Some(Theme::Light) => Color(255, 255, 255, 255),
-            _ => Color(30, 30, 30, 255),
-        };
-        let _ = window.set_background_color(Some(bg));
+        // HTML 解析前的空白帧也走控件底色，与主题一致消除首帧白闪。
+        apply_window_background_color(&window, theme);
     }
 }
 
@@ -272,6 +278,11 @@ pub fn set_window_theme(app: AppHandle, window: Window, theme: &str) -> Result<(
     window
         .set_theme(value)
         .map_err(|e| format!("failed to set window theme: {e}"))?;
+    // 底色必须与 set_theme 同步更新：漏更会让 resize 露出旧主题底色
+    // （浅色主题下出现大片黑色区域）。走主窗口句柄拿 WebviewWindow。
+    if let Some(main) = app.get_webview_window("main") {
+        apply_window_background_color(&main, value);
+    }
     persist_theme(&app, theme);
     #[cfg(target_os = "macos")]
     crate::macos_context_menu::reapply(&app);

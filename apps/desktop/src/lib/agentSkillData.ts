@@ -14,6 +14,7 @@ export type AgentSkillInfo = {
   path?: string;
   agents?: string[];
   sourceGroup?: string;
+  enabled?: boolean;
 };
 
 export type AgentInstalledSkillGroup = {
@@ -58,6 +59,7 @@ export type InstalledAgentSkillRecord = {
   filePath?: string;
   source?: string;
   disableModelInvocation?: boolean;
+  enabled?: boolean;
 };
 
 export type AgentSkillCatalogCacheEntry = {
@@ -78,7 +80,8 @@ export function normalizeInstalledAgentSkills(raw: unknown): InstalledAgentSkill
       description: typeof item?.description === "string" ? item.description : "",
       filePath: typeof item?.filePath === "string" ? item.filePath : "",
       source: typeof item?.source === "string" ? item.source : "",
-      disableModelInvocation: Boolean(item?.disableModelInvocation)
+      disableModelInvocation: Boolean(item?.disableModelInvocation),
+      enabled: item?.enabled !== false
     }))
     .filter((item) => item.name && isInstalledAgentSkill(item));
 }
@@ -129,7 +132,8 @@ export function buildInstalledSkillInfoRows(
     scope: installed.scope,
     path: installed.path,
     agents: installed.agents,
-    sourceGroup: installed.sourceGroup || sourceGroupMap[installed.path] || ""
+    sourceGroup: installed.sourceGroup || sourceGroupMap[installed.path] || "",
+    enabled: installed.enabled !== false
   }));
 }
 

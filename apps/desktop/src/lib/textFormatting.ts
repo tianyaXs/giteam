@@ -18,6 +18,17 @@ export function withLineNumbers(text: string, maxLines = 400): string {
 
 export function formatRelativeTime(timestamp: number): string {
   const diff = Date.now() - timestamp;
+  // 未来时间（如任务下次运行）：镜像过去分支的粒度加「后」；不足 1 分钟即「即将」。
+  if (diff < 0) {
+    const ahead = -diff;
+    const minutes = Math.floor(ahead / 60000);
+    const hours = Math.floor(ahead / 3600000);
+    const days = Math.floor(ahead / 86400000);
+    if (days > 0) return `${days}d 后`;
+    if (hours > 0) return `${hours}h 后`;
+    if (minutes > 0) return `${minutes}m 后`;
+    return "即将";
+  }
   const minutes = Math.floor(diff / 60000);
   const hours = Math.floor(diff / 3600000);
   const days = Math.floor(diff / 86400000);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../../lib/utils";
 import type { AppText } from "../../lib/generalSettings";
@@ -30,8 +30,8 @@ export type NavigatorMarker = {
 type AgentMessageNavigatorProps = {
   markers: NavigatorMarker[];
   totalCount: number;
-  /** 滚动进度映射到的消息下标，其最近 marker 变蓝。 */
-  activeIndex: number | null;
+  /** 滚动进度映射到的消息下标（ref 直写，滚动热路径零 React 渲染）；其最近 marker 变蓝。 */
+  activeIndexRef: MutableRefObject<number>;
   onNavigate: (index: number, behavior: "smooth" | "auto") => void;
   text: AppText;
   hidden?: boolean;
@@ -72,7 +72,7 @@ function fisheyeFactor(distance: number): number {
 export function AgentMessageNavigator({
   markers,
   totalCount,
-  activeIndex,
+  activeIndexRef,
   onNavigate,
   text,
   hidden = false,
@@ -81,6 +81,10 @@ export function AgentMessageNavigator({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  // 高亮下标在本组件内管理：消息流滚动热路径只写 ref（每帧 setState 会重渲染整条消息流），
+  // 这里用 document 捕获阶段的 scroll 事件（scroll 不冒泡）+ rAF 读 ref，值变才 setState——
+  // 重渲染范围只有本标尺的几十根 marker。
+  const [activeIndex, setActiveIndex] = useState(() => activeIndexRef.current);
   const [preview, setPreview] = useState<{
     x: number;
     y: number;
@@ -102,7 +106,7 @@ export function AgentMessageNavigator({
 
   // 当前可视消息 → 采样数组中 originalIndex 最接近的那根 marker 高亮变蓝。
   const activeMarkerIndex = useMemo(() => {
-    if (activeIndex == null || count === 0) return -1;
+    if (count === 0) return -1;
     let best = -1;
     let bestDist = Infinity;
     for (let i = 0; i < count; i += 1) {
@@ -114,6 +118,26 @@ export function AgentMessageNavigator({
     }
     return best;
   }, [sampled, count, activeIndex]);
+
+  // 从 ref 同步高亮下标：scroll 不冒泡，document 捕获阶段能收到本面板 scroller 的滚动；
+  // 其他面板滚动也会触发 schedule，但 ref 未变时 setState 值等直接 bail。
+  useEffect(() => {
+    if (hidden) return;
+    let raf = 0;
+    const sync = () => {
+      raf = 0;
+      setActiveIndex((prev) => (prev === activeIndexRef.current ? prev : activeIndexRef.current));
+    };
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(sync);
+    };
+    document.addEventListener("scroll", schedule, { capture: true, passive: true });
+    schedule();
+    return () => {
+      document.removeEventListener("scroll", schedule, { capture: true });
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [hidden, activeIndexRef, markers.length]);
 
   // hover 预览的 intent 调度（参考 DesktopSidebar ProjectHoverCard 的开/关延迟握手）。
   const clearPreviewTimers = useCallback(() => {

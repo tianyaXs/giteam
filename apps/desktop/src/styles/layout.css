@@ -3,8 +3,8 @@
   height: 100vh;
   display: grid;
   grid-template-columns: 84px var(--wb-sidebar-width, 320px) 1px 1fr;
-  transition: grid-template-columns var(--gt-sidebar-motion-duration) var(--gt-sidebar-motion-ease);
-  will-change: grid-template-columns;
+  /* 实际布局由 Workbench 内联 flex 接管；grid 声明仅作回退。
+     不设 transition/will-change：margin 扫动逐帧触发布局，整窗合成层提升会放大重绘抖动 */
   /* Give editor more height; panel is a smaller dock like VSCode. */
   grid-template-rows: 1fr 0px;
   grid-template-areas:
@@ -12,6 +12,14 @@
     "activity sidebar split panel";
   /* 轨条画布铺底，侧栏左圆角露出，形成无分割线浮层（深浅色共用） */
   background: var(--activity-bg);
+  /*
+   * 溢出收口（机制级）：clip 的盒子不是滚动容器（MDN：no scrolling allowed,
+   * including programmatic）——即使未来某处违反「保活层非激活态位移归零」铁律
+   * 再把溢出冒到这里，原生 scroll-into-view 也推不动 .wb，「开启会话整页上移」
+   * 在机制上不可能发生。投影要越过的边界是 editor 的边界不是 .wb 的边界，
+   * 轨条/画布/抽屉投影都落在 .wb 内部不受影响；视觉裁剪与 hidden 完全一致。
+   */
+  overflow: clip;
 }
 
 .wb-panel-right {
@@ -75,11 +83,11 @@
   grid-area: activity;
   background: var(--activity-bg);
   border-right: none;
-  /* 导航作画布，承接会话栏左向投影；自身不投影 */
+  /* 导航作画布，承接内容区左向投影；自身不投影。
+     不设 z-index：保持非层叠上下文，tooltip 才能越过本层参与上层叠 */
   box-shadow: none;
   overflow: visible;
   position: relative;
-  z-index: 2;
 }
 
 .wb-no-activity .wb-activity {
@@ -91,19 +99,23 @@
   background: var(--sidebar-bg);
   border-right: none;
   border-radius: 14px 0 0 14px;
-  /* 会话栏突出：左落导航、右落内容 */
-  box-shadow: var(--gt-elev-sidebar);
+  /* 抽屉层：只向左落影（右缘压在内容区之下，右影会在扫动中悬空暴露）。
+     opacity 由 motion 按通道驱动（模式切换单元淡入 / 手动扫动尾段隐去），CSS 不参与 */
+  box-shadow: var(--gt-elev-drawer);
   overflow: visible;
   display: flex;
   flex-direction: column;
   min-height: 0;
   position: relative;
-  z-index: 3;
+  z-index: 2;
 }
 
-.wb-sidebar-collapsed .wb-sidebar,
-.wb-sidebar-collapsed .wb-splitter-left {
-  pointer-events: none;
+/* 侧栏收起时无需 pointer-events 关闭：面板溢出部分压在内容区（z-3）之下，命中测试天然落在内容区 */
+
+/* 阅读面/模块面是顶层面板：左缘圆角常驻（压在抽屉/画布之上，弧线透出下层），不再硬边直切 */
+.wb-editor-inner {
+  border-top-left-radius: 14px;
+  border-bottom-left-radius: 14px;
 }
 
 .wb-splitter {
@@ -145,14 +157,27 @@ html.wb-split-resizing * {
 
 .wb-editor {
   grid-area: editor;
-  /* 画布色铺底，圆角面板露出；阅读面由内部 shell / 设置导航承担 */
+  /* 画布色铺底，圆角面板露出；阅读面由内部 shell / 设置导航承担。
+     不裁剪：浮层投影需越过边界落到轨条/画布上，越窗由系统裁剪 */
   background: var(--activity-bg);
-  overflow: hidden;
   display: flex;
   flex-direction: column;
   min-height: 0;
   position: relative;
   z-index: 1;
+}
+
+/* react-resizable-panels v4：Panel 外壳内联 overflow:visible，flex 交叉轴
+   min-size 按内容计算 → 长会话把分组撑过视口，消息顶穿标题栏/底栏漏窗。
+   !important 才能压过库的内联 visible；内层一并收口，避免再靠 overflow:auto 撑高。 */
+[data-panel] {
+  overflow: hidden !important;
+  min-height: 0 !important;
+}
+
+[data-panel] > div {
+  overflow: hidden !important;
+  min-height: 0 !important;
 }
 
 .wb-panel {

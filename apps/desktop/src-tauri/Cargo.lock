@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "giteam-desktop"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "arboard",
  "async-trait",
@@ -3580,6 +3580,7 @@ dependencies = [
  "tokio",
  "url",
  "urlencoding",
+ "uuid",
  "wait-timeout",
  "xcap",
 ]
@@ -10245,6 +10246,7 @@ dependencies = [
  "gtk",
  "heck 0.5.0",
  "http",
+ "image",
  "jni 0.21.1",
  "libc",
  "log",

@@ -3,6 +3,7 @@ mod compaction;
 mod context_breakdown;
 mod environment;
 mod events;
+pub mod home_messages;
 mod interactions;
 mod managed_bins;
 mod mcp;
@@ -12,9 +13,11 @@ mod path_guard;
 mod permission_presets;
 mod permissions;
 mod pi_runtime;
+mod plugins;
 mod project_memory;
 mod prompt;
 mod prompt_assembly;
+pub mod proactive;
 mod provider_sanitizer;
 mod providers;
 pub(crate) mod runtime_context;
@@ -23,6 +26,7 @@ mod secrets;
 mod service;
 mod skills;
 mod subagents;
+pub mod system_inspect;
 mod tools;
 mod wire_normalizer;
 
@@ -50,6 +54,10 @@ pub use events::{
     set_ui_event_hook, AgentEvent, AgentEventEnvelope, PiEventTranslator,
     AGENT_EVENT_SCHEMA_VERSION,
 };
+pub use home_messages::{
+    append_home_message, append_home_message_draft, append_home_message_full, list_home_messages,
+    set_home_feed_hook, HomeMessage, HomeMessageDraft, HomeMessageRef,
+};
 pub use managed_bins::{
     agent_bin_dir, agent_bin_dir_string, ensure_agent_bins, prepend_agent_bin_to_path,
     BinEnsureReport, BinSource,
@@ -66,9 +74,23 @@ pub use mcp::{
     repo_config_path as mcp_repo_config_path, McpError, McpMutationResult, McpRuntime,
     McpServiceError, McpServiceInput, McpServiceStatus, McpToolInfo, McpToolSpec, McpToolsSnapshot,
 };
-pub use messages::{AgentMessage, AgentPart, AgentPromptImage, AgentRole, AgentTokenUsage};
+pub use messages::{
+    paginate_agent_messages, AgentMessage, AgentMessagePage, AgentPart, AgentPromptImage,
+    AgentRole, AgentTokenUsage,
+};
 pub use os_controller::{OsActionResult, OsController, SharedOsController};
-pub use prompt::default_system_prompt;
+pub use plugins::{
+    install_marketplace_plugin, install_plugin_from_git,
+    list_plugin_marketplace_groups, plugin_detail, read_plugin_icon_data_url,
+    read_plugin_icon_with_fallback, remove_giteam_plugin, set_agent_skill_enabled,
+    set_giteam_plugin_enabled, set_plugin_hooks_trusted, GitClonePluginResult,
+    PluginCatalogEntry, PluginDetail, PluginHookItem, PluginKind, PluginMarketplaceGroup,
+    PluginMcpServer, PluginSkillItem,
+};
+pub use prompt::{default_system_prompt, system_assistant_system_prompt};
+pub use proactive::{
+    load_proactive_settings, save_proactive_settings, ProactiveSettings, ProactiveSources,
+};
 pub use providers::{
     AgentModelCost, AgentModelInfo, AgentProviderInfo, CustomProviderInput, ProviderCatalog,
 };
@@ -96,6 +118,7 @@ pub use subagents::{
     SubagentSpawnResult, SubagentType, DEFAULT_CHILD_STALL_SECS, DEFAULT_CHILD_TIMEOUT_SECS,
     EXPLORE_ENABLED_TOOLS, MAX_CONCURRENT_CHILDREN, PLAN_ENABLED_TOOLS,
 };
+pub use system_inspect::{run_system_inspect, spawn_system_inspect, CurateSuggestion};
 pub use types::{
     AgentInteraction, AgentInteractionReply, AgentQuestion, AgentQuestionOption,
     AgentSessionStatus, AgentTodo, AgentTodoStatus, PiRuntimeInfo, RuntimeCapabilities,

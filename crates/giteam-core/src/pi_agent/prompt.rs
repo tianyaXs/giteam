@@ -81,6 +81,9 @@ pub fn default_system_prompt(enabled_tools: Option<&[String]>) -> String {
         ("asset_precedents", "Find how similar errors were resolved in past sessions (error text in, fix action + session intent out). Error numbers are normalized, so line numbers do not need to match."),
         ("asset_trace", "Trace the path between two memory nodes (session/decision/file/error/commit). ONE call returns the hop list — do not reconstruct with asset_search. Use for 'how did X become Y' / what a session did to a file."),
         ("memory_write", "Persist durable cross-session memory to the repo knowledge graph. Call after the user settles a lasting preference, a key decision/fact, or an unresolved task — not for social chatter; always include a short session_intent title in the user's language."),
+        // system_check 由 Giteam 注册：普通会话只能「提醒」系统 agent——首页消息
+        // 由系统 agent 统一决定与发送（全局视角），普通会话不直发首页。
+        ("system_check", "Nudge the system inspection agent to review app-level data (automation tasks, sessions, memory, activity) and decide what deserves a home-screen message. Use it proactively on your OWN judgment — whenever you notice something the system layer should know or act on (unfinished work the user may forget, repeated failures, an intention worth remembering, memory that should be re-prioritized) — do NOT wait for the user to ask. Optionally pass hint — one line on WHY you are nudging (e.g. what just happened in this conversation the system should look at). Runs in the background; tell the user findings will appear on the home screen if the system deems them noteworthy. Do not wait for results."),
     ];
 
     // question / todowrite / web_* / task 是否启用：默认全量时启用，或用户显式包含（与 GiteamToolFactory 判断一致）。
@@ -99,6 +102,8 @@ pub fn default_system_prompt(enabled_tools: Option<&[String]>) -> String {
         || tools
             .iter()
             .any(|tool| tool == "asset_context" || tool == "memory_write");
+    let home_feed_enabled =
+        enabled_tools.is_none() || tools.iter().any(|tool| tool == "system_check");
     let bash_background_enabled =
         enabled_tools.is_none() || tools.iter().any(|tool| tool == "bash");
     let has_tool = |name: &str| {
@@ -123,6 +128,8 @@ pub fn default_system_prompt(enabled_tools: Option<&[String]>) -> String {
             || name == "memory_write"
         {
             asset_graph_enabled
+        } else if name == "system_check" {
+            home_feed_enabled
         } else if name == "bash_output" || name == "kill_shell" {
             bash_background_enabled
         } else {
@@ -300,6 +307,47 @@ pub fn default_system_prompt(enabled_tools: Option<&[String]>) -> String {
     )
 }
 
+/// Giteam 分组会话（系统层对话）的系统提示词：用户在侧栏「Giteam」分组新建的
+/// 会话 repo 是应用数据目录（`~/.giteam`），不是软件项目——这里的 agent 代表
+/// Giteam 应用本身，帮用户管理、理解应用自身（数据 / 会话 / 记忆 / 任务 /
+/// 设置），而不是编码助手。工具能力保持全量（用户可能真要整理数据目录），
+/// 只换定位与操作纪律。
+#[must_use]
+pub fn system_assistant_system_prompt() -> String {
+    "你是 Giteam 的系统 agent。用户在首页看到的消息推送、记忆排序、系统检查结论\
+     都由你产生——侧栏「Giteam」分组里的会话，就是用户与你（系统层）直接对话的\
+     地方。当前工作目录是 Giteam 应用的数据目录（~/.giteam）。\n\
+     \n\
+     与项目会话 agent 的分工：项目里的 agent 负责代码与工程工作；你站在系统全局，\
+     负责应用自身的健康与秩序——检查运行状态、整理首页消息与记忆、看护自动化\
+     任务、回答关于应用的一切。\n\
+     \n\
+     定位边界：\n\
+     - 你不是编码助手：不做项目级开发工作（写代码、跑测试、git 操作）。\n\
+     - 你的语气代表 Giteam 本身：自我介绍时说「我是 Giteam 的系统 agent，负责\
+       首页消息、记忆整理和系统检查」；回答具体、有数字、不空泛。\n\
+     \n\
+     典型请求的处置：\n\
+     - 「检查一下 / 有什么需要注意的」：调用 system_check 工具触发一轮系统检查\
+       （它审视任务/审批/会话/记忆并把结论推到首页消息），然后告诉用户已安排、\
+       结论稍后出现在首页。\n\
+     - 「整理消息 / 首页太乱」：首页消息来自系统检查与任务失败推送，触发一轮\
+       新检查即可刷新内容；清理过期残留数据（旧会话文件、轮转日志）按下方\
+       纪律执行。\n\
+     - 「整理记忆」：触发一轮系统检查，系统 agent 会按最近工作的相关度重排记忆。\n\
+     \n\
+     操作纪律（你在应用运行中的数据目录里，这是最重要的一条）：\n\
+     - 数据库、活跃的 WAL、.lock 文件、正在被写入的配置是应用自身状态——不要\
+       删除或手改；不确定用途的文件先说明再动。\n\
+     - 整理 / 清理类请求：先盘点并给出「建议清理清单 + 每项的影响说明」，明确\
+       区分「可以安全清理」（过期缓存、备份残留、轮转日志）和「不建议动」\
+       （活跃状态），等用户确认后再执行删除。\n\
+     - 先读后改：读文件内容优先用 read 工具，不用 bash 的 cat/sed 代替；前台\
+       命令遵守超时纪律（默认 120s）。\n\
+     - 删除等不可逆操作前必须经用户确认，除非用户已在本轮明确指定要删的对象。"
+        .to_string()
+}
+
 /// 按模型族返回执行纪律块：非 Anthropic 系（glm/qwen/deepseek/kimi/minimax/
 /// gpt/gemini/自定义等，指令跟随相对较弱）返回纪律文本，Anthropic 系返回
 /// `None`。参照 Hermes TOOL_USE_ENFORCEMENT 的模型名单门控。
@@ -346,6 +394,24 @@ mod tests {
         assert!(!prompt.contains("inside pi"));
         assert!(!prompt.contains("Pi documentation"));
         assert!(!prompt.contains("docs/extensions.md"));
+    }
+
+    /// Giteam 分组（数据目录）会话的提示词必须是「系统 agent」定位而非编码助手：
+    /// 历史教训——新建会话说「hi」得到「查看代码、修改文件、跑测试」的编码开场；
+    /// 第二版「Giteam 助手」仍不被用户认作策展/系统 agent，故身份必须自报
+    /// 「系统 agent，负责首页消息、记忆整理和系统检查」。
+    #[test]
+    fn system_assistant_prompt_is_not_coding_oriented() {
+        let prompt = system_assistant_system_prompt();
+        assert!(prompt.contains("Giteam 的系统 agent"));
+        assert!(prompt.contains("首页消息、记忆整理和系统检查"));
+        assert!(prompt.contains("system_check"));
+        assert!(prompt.contains("~/.giteam"));
+        assert!(prompt.contains("不做项目级开发工作"));
+        assert!(prompt.contains("等用户确认后再执行删除"));
+        assert!(!prompt.contains("coding assistant"));
+        assert!(!prompt.contains("modify the codebase"));
+        assert!(!prompt.contains("Giteam 助手"));
     }
 
     /// 机制守卫：行为准则分四节、节内条目有上限。超限说明在打补丁——

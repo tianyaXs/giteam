@@ -300,6 +300,48 @@ pub(crate) fn assign_stable_message_ids(messages: Vec<AgentMessage>) -> Vec<Agen
     messages
 }
 
+/// 消息分页结果（DSH 控基数语义）：`messages` 为旧→新的一页，
+/// `next_cursor` = 本页最旧一条的 id（作为下一页的 `before` 游标）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessagePage {
+    pub messages: Vec<AgentMessage>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+/// 对旧→新的全量消息做尾向分页：`before` = 当前已载最旧一条的 id
+/// （空/None = 取尾页），`limit` = 页大小。游标不命中（compaction 裁剪/
+/// 历史收缩）返回空页并 `has_more=false`，让调用方停止上翻而不是重复给尾页。
+pub fn paginate_agent_messages(all: Vec<AgentMessage>, before: Option<&str>, limit: usize) -> AgentMessagePage {
+    let limit = limit.max(1);
+    let end = match before.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(cursor) => match all.iter().position(|message| message.id == cursor) {
+            Some(index) => index,
+            None => {
+                return AgentMessagePage {
+                    messages: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                };
+            }
+        },
+        None => all.len(),
+    };
+    let start = end.saturating_sub(limit);
+    let has_more = start > 0;
+    let next_cursor = if has_more {
+        all.get(start).map(|message| message.id.clone())
+    } else {
+        None
+    };
+    AgentMessagePage {
+        messages: all[start..end].to_vec(),
+        next_cursor,
+        has_more,
+    }
+}
+
 fn timestamp_ms(timestamp: i64) -> u64 {
     timestamp.try_into().unwrap_or_default()
 }
@@ -356,6 +398,51 @@ mod tests {
         // 反序列化同样走 camelCase（历史消息读取路径）。
         let round_trip: AgentMessage = serde_json::from_value(json).expect("deserialize message");
         assert_eq!(round_trip, message);
+    }
+
+    /// 真分页契约：尾页含 has_more+游标；游标页衔接上一页；游标不命中给空页停翻。
+    #[test]
+    fn paginate_agent_messages_tails_and_cursors() {
+        let make = |index: usize| AgentMessage {
+            id: format!("msg-{index}"),
+            role: AgentRole::Assistant,
+            created_at_ms: index as u64,
+            parts: Vec::new(),
+            usage: None,
+            session_usage: None,
+            context_breakdown: None,
+        };
+        let all: Vec<AgentMessage> = (0..7).map(make).collect();
+
+        // 尾页：before 为空取最后 3 条，has_more 指向更早的第 4 条（msg-3）。
+        let tail = paginate_agent_messages(all.clone(), None, 3);
+        assert_eq!(tail.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["msg-4", "msg-5", "msg-6"]);
+        assert!(tail.has_more);
+        assert_eq!(tail.next_cursor.as_deref(), Some("msg-4"));
+
+        // 游标页：接住 msg-4 之前的 3 条，游标推进到 msg-1。
+        let middle = paginate_agent_messages(all.clone(), tail.next_cursor.as_deref(), 3);
+        assert_eq!(middle.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["msg-1", "msg-2", "msg-3"]);
+        assert!(middle.has_more);
+        assert_eq!(middle.next_cursor.as_deref(), Some("msg-1"));
+
+        // 最后一页：不足 limit 时 has_more=false，游标收口。
+        let head = paginate_agent_messages(all.clone(), middle.next_cursor.as_deref(), 3);
+        assert_eq!(head.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["msg-0"]);
+        assert!(!head.has_more);
+        assert_eq!(head.next_cursor, None);
+
+        // 游标不命中（compaction 裁剪/历史收缩）：空页停翻，绝不重复给尾页。
+        let missing = paginate_agent_messages(all, Some("msg-gone"), 3);
+        assert!(missing.messages.is_empty());
+        assert!(!missing.has_more);
+        assert_eq!(missing.next_cursor, None);
+
+        // 分页字段走 camelCase（前端 nextCursor 消费）。
+        let wire = serde_json::to_value(&tail).expect("serialize page");
+        assert_eq!(wire["nextCursor"], "msg-4");
+        assert_eq!(wire["hasMore"], true);
+        assert!(wire.get("next_cursor").is_none());
     }
 
     /// JSONL 实证：同一批 assistant/toolResult 消息可能共享同一毫秒时间戳。

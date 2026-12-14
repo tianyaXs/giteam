@@ -519,7 +519,7 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
               return (
                 <div
                   key={request.id}
-                  className="rounded-xl border border-border/70 bg-card px-3 py-2 shadow-[var(--gt-elev-card)] dark:shadow-none"
+                  className="rounded-xl border border-border/70 bg-background px-3 py-2"
                   title={view.target || undefined}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">

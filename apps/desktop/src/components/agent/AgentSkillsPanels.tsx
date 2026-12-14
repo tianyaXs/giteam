@@ -418,6 +418,8 @@ export function AgentSkillsMarketPanel(props: SkillsMarketPanelProps) {
               value={searchQuery}
               onChange={(event) => onSearchQueryChange(event.target.value)}
               onKeyDown={(event) => {
+                // IME 组合中的回车是选词，不触发搜索。
+                if (event.nativeEvent.isComposing) return;
                 if (event.key === "Enter") void onSearch();
               }}
             />

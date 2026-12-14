@@ -15,7 +15,9 @@ mod mcp;
 mod memory_write;
 pub mod office;
 mod question;
+mod session_title;
 mod shell_resolver;
+mod system_check;
 mod task;
 mod todo;
 mod tool_budget;
@@ -85,11 +87,14 @@ pub use computer_use::ComputerUseTool;
 pub use edit_guard::{EditGuardTool, ReadRecorderTool};
 pub use mcp::McpTool;
 pub use memory_write::MemoryWriteTool;
+pub use session_title::SessionTitleTool;
+pub(crate) use session_title::SessionIdSlot;
 pub use office::{
     EditDocxTool, EditPptxTool, EditXlsxTool, ReadDocxTool, ReadPptxTool, ReadXlsxTool,
     WriteDocxTool, WritePptxTool, WriteXlsxTool,
 };
 pub use question::QuestionTool;
+pub use system_check::SystemCheckTool;
 pub use task::TaskTool;
 pub use todo::TodoTool;
 pub use tool_budget::{ToolBudgetConfig, ToolBudgetTool};
@@ -147,6 +152,9 @@ pub struct GiteamToolFactory {
     /// Office 文档工具（read_xlsx / write_xlsx）：默认全量或显式包含同名项。
     /// 子 agent 白名单默认不含；显式 enabled 时才注册。
     office_enabled: bool,
+    /// system_check（提醒系统 agent）：默认全量（普通会话即可提醒系统层）
+    /// 或显式包含同名项；策展/检查等显式空清单的 subagent 不含。
+    home_feed_enabled: bool,
     /// 仓库级 MCP 运行时：快照工具全部注册（enabled 只控制服务层）。
     /// 经 wrap 链：ToolBudget + Approval（mcp__* 归 Write，fail-closed）。
     /// 配置变化只对新会话生效（load_for_repo 在 create_session 异步边界）。
@@ -154,6 +162,13 @@ pub struct GiteamToolFactory {
     /// 子会话专用：父 run 事件投影 sink。ApprovalTool 用它把子会话审批事件
     /// 镜像到父会话 stream；主会话恒为 None。
     parent_event_sink: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    /// 会话 id 延迟回填槽（session_title 用）：工厂在 pi 内核建会话前构造，
+    /// 此时 session_id 还不存在；id 生成后由 service 回填（slot 经
+    /// `sdk_options_with_factory` 返回）。每工厂独立 slot，多会话不串扰。
+    session_slot: session_title::SessionIdSlot,
+    /// session_title（总结会话主题改标题）：默认全量（普通会话）或显式包含
+    /// 同名项；系统巡检（显式空清单）与子 agent（受限清单）不含。
+    title_tool_enabled: bool,
 }
 
 impl GiteamToolFactory {
@@ -238,9 +253,16 @@ impl GiteamToolFactory {
                 )
             })
         });
+        let home_feed_enabled =
+            enabled_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "system_check"));
+        let title_tool_enabled =
+            enabled_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "session_title"));
         Self {
             asset_graph_enabled,
             office_enabled,
+            home_feed_enabled,
+            title_tool_enabled,
+            session_slot: Arc::new(std::sync::Mutex::new(None)),
             hub,
             question_enabled,
             todo_enabled,
@@ -258,6 +280,13 @@ impl GiteamToolFactory {
             parent_event_sink,
         }
     }
+
+    /// 会话 id 回填槽：`sdk_options_with_factory` 取出交给 service，
+    /// id 生成后回填（见 service.rs 两个调用点）。
+    #[must_use]
+    pub fn session_slot(&self) -> session_title::SessionIdSlot {
+        Arc::clone(&self.session_slot)
+    }
 }
 
 impl ToolFactory for GiteamToolFactory {
@@ -272,6 +301,8 @@ impl ToolFactory for GiteamToolFactory {
         let wants_browser_use = enabled.contains(&"browser_use");
         let wants_computer_use = enabled.contains(&"computer_use");
         let wants_task = enabled.contains(&"task");
+        let wants_home_feed = enabled.contains(&"system_check");
+        let wants_session_title = enabled.contains(&"session_title");
         let wants_office = enabled.iter().any(|name| {
             matches!(
                 *name,
@@ -301,6 +332,7 @@ impl ToolFactory for GiteamToolFactory {
                         | "web_search"
                         | "browser_use"
                         | "task"
+                        | "system_check"
                         | "read_xlsx"
                         | "write_xlsx"
                         | "read_docx"
@@ -406,6 +438,18 @@ impl ToolFactory for GiteamToolFactory {
             registry.push(Box::new(AssetTraceTool::new(cwd.to_path_buf())));
             // agent 自主记忆写入（只写 ~/.giteam 记忆库，Read 免审批）。
             registry.push(Box::new(MemoryWriteTool::new(cwd.to_path_buf())));
+        }
+        // system_check：普通会话提醒系统 agent 做一轮检查（结论经统一出口落
+        // ~/.giteam，由系统 agent 决定推什么消息——普通会话不直发首页）。
+        // Read 免审批，不经 wrap（输出极小）。
+        if self.home_feed_enabled || wants_home_feed {
+            registry.push(Box::new(SystemCheckTool::new()));
+        }
+        // session_title：普通会话 agent 总结本会话主题并改标题（只写 catalog
+        // 元数据，Read 免审批不经 wrap）。系统巡检（显式空清单）与子 agent
+        // （受限清单）不含——标题改写另有系统 agent 巡检通道兜底。
+        if self.title_tool_enabled || wants_session_title {
+            registry.push(Box::new(SessionTitleTool::new(self.session_slot())));
         }
         if self.todo_enabled || wants_todo {
             registry.push(Box::new(TodoTool::new()));

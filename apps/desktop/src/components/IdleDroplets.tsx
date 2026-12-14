@@ -345,7 +345,10 @@ export function IdleDroplets({
   const [wantActive, setWantActive] = useState(false);
   const [canvasVisible, setCanvasVisible] = useState(false);
   const [hasPlate, setHasPlate] = useState(false);
-  const [cssFog, setCssFog] = useState(0);
+  // 无板降级的模糊进度不走 React state：历史实现每帧 setCssFog(浮点) 推动壳
+  // re-render，且逐帧变化的 filter 让 WKWebView 对整棵内容树每帧重新栅格化
+  // （窗口/Dock 周期性抖动的直接来源）。进度存 ref，样式直写 + CSS transition。
+  const cssFogRef = useRef(0);
 
   const native = useSyncExternalStore(
     emptySubscribe,
@@ -450,11 +453,23 @@ export function IdleDroplets({
     }, Math.max(1000, idleMs));
   };
 
+  /** 直写内容树的模糊遮罩；transitionMs>0 时交给 CSS 过渡，React 零参与。 */
+  const applyCssFog = (value: number, transitionMs = 0) => {
+    cssFogRef.current = value;
+    const node = contentRef.current;
+    if (!node) return;
+    node.style.transition = transitionMs > 0 ? `filter ${transitionMs}ms cubic-bezier(0.65, 0, 0.35, 1)` : "none";
+    node.style.filter =
+      wantActiveRef.current && value > 0.001
+        ? `blur(${(6 + 6 * value).toFixed(1)}px) brightness(${(1 - 0.1 * value).toFixed(3)})`
+        : "none";
+  };
+
   const applyProgress = (progress: number, fadeOutput: boolean) => {
     progressRef.current = progress;
     const has = Boolean(instanceRef.current?.hasContent());
     setHasPlate(has);
-    setCssFog(has ? 0 : progress);
+    if (!has) applyCssFog(progress);
     instanceRef.current?.setOptions(
       optionsAtProgress(effectRef.current, progress),
     );
@@ -498,7 +513,7 @@ export function IdleDroplets({
     instanceRef.current = null;
     progressRef.current = 0;
     setCanvasVisible(false);
-    setCssFog(0);
+    applyCssFog(0);
     setHasPlate(false);
     const output = outputRef.current;
     if (output) output.style.opacity = "0";
@@ -540,25 +555,15 @@ export function IdleDroplets({
 
     if (!wantActive) {
       bootGenRef.current += 1;
-      if (!instanceRef.current && cssFog <= 0) {
+      if (!instanceRef.current && cssFogRef.current <= 0.001) {
         destroyInstance();
         return;
       }
       const from = progressRef.current;
       if (!instanceRef.current) {
-        const start = performance.now();
-        const fromFog = cssFog;
-        stopAnim();
-        const tick = (now: number) => {
-          const u = exitMs <= 0 ? 1 : Math.min(1, (now - start) / exitMs);
-          setCssFog(fromFog * (1 - u));
-          if (u < 1) {
-            animRafRef.current = requestAnimationFrame(tick);
-            return;
-          }
-          destroyInstance();
-        };
-        animRafRef.current = requestAnimationFrame(tick);
+        // 无板退场：实例已为空、canvas 已隐藏，只差模糊淡出——交给 CSS transition
+        // 一次 style 写入完成，不再逐帧 setState；延迟清理没有必要。
+        applyCssFog(0, exitMs);
         return;
       }
       animateProgress(from, 0, exitMs * Math.max(0.2, from), true, () => {
@@ -588,7 +593,7 @@ export function IdleDroplets({
       const content = contentRef.current;
       const output = outputRef.current;
       if (!source || !content || !output) {
-        setCssFog(1);
+        applyCssFog(1, enterMs);
         return;
       }
 
@@ -615,12 +620,12 @@ export function IdleDroplets({
           return;
         }
         if (!instance) {
-          setCssFog(1);
+          applyCssFog(1, enterMs);
           return;
         }
         instanceRef.current = instance;
         setHasPlate(true);
-        setCssFog(0);
+        applyCssFog(0);
         progressRef.current = 0;
         setCanvasVisible(true);
         applyProgress(0, false);
@@ -632,7 +637,7 @@ export function IdleDroplets({
       if (!isUsablePlate(plate)) {
         setHasPlate(false);
         setCanvasVisible(false);
-        setCssFog(1);
+        applyCssFog(1, enterMs);
         return;
       }
 
@@ -651,13 +656,13 @@ export function IdleDroplets({
         instance?.destroy();
         setHasPlate(false);
         setCanvasVisible(false);
-        setCssFog(1);
+        applyCssFog(1, enterMs);
         return;
       }
 
       instanceRef.current = instance;
       setHasPlate(true);
-      setCssFog(0);
+      applyCssFog(0);
       progressRef.current = 0;
       setCanvasVisible(true);
       applyProgress(0, false);
@@ -684,10 +689,8 @@ export function IdleDroplets({
     width: "100%",
     height: "100%",
     overflow: "hidden",
-    filter:
-      wantActive && cssFog > 0.001 && !hasPlate
-        ? `blur(${(6 + 6 * cssFog).toFixed(1)}px) brightness(${(1 - 0.1 * cssFog).toFixed(3)})`
-        : undefined,
+    // 模糊遮罩由 applyCssFog 直写 style + CSS transition 驱动（见 cssFogRef 注释），
+    // 渲染期不再逐帧计算/下发 filter。
     willChange: wantActive && !hasPlate ? "filter" : "auto",
   };
 

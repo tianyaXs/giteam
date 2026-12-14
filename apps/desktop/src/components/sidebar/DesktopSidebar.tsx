@@ -4,6 +4,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  FileDiff,
   LoaderCircle,
   MessageCircle,
   MoreHorizontal,
@@ -17,13 +18,14 @@ import { motion, useReducedMotion } from "motion/react";
 import { memo, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-import type { OptionalRightPaneTab, RightPaneTab } from "../common/AppChromeIcons";
+import { PINNED_RIGHT_PANE_TAB, type OptionalRightPaneTab, type RightPaneTab } from "../common/AppChromeIcons";
 import { BranchPickerNavItem, type BranchPickerNavItemProps } from "../git/BranchPickerNavItem";
 
 import type { AppText } from "../../lib/generalSettings";
 import type { AgentChatSession } from "../../lib/agentSessions";
 import type { RepositoryEntry } from "../../lib/types";
 import { cn } from "../../lib/utils";
+import { ScrollingText } from "../common/ScrollingText";
 import { REMOTE_REPO_MODULE_ENABLED } from "../../lib/featureFlags";
 import {
   Collapsible,
@@ -66,23 +68,11 @@ function formatRelativeTimeLocalized(timestamp: number, text: AppText): string {
   return text.timeNow || "刚刚";
 }
 
-type DesktopSidebarProps = {
-  text: AppText;
-  noRepos: boolean;
-  busy: boolean;
-  agentInstalled: boolean;
-  repos: RepositoryEntry[];
-  pinnedRepoIds: string[];
-  expandedProjectIds: string[];
-  selectedRepoId: string;
-  activeSessionId: string;
-  draftRepoId: string;
-  sessionBusyById: Record<string, boolean>;
-  getVisibleRepoSessions: (repoId: string) => AgentChatSession[];
-  hasMoreRepoSessions: (repoId: string) => boolean;
-  isRepoSessionsLoading: (repoId: string) => boolean;
-  isRepoSessionsPaging: (repoId: string) => boolean;
-  isRepoSessionsLoaded: (repoId: string) => boolean;
+/**
+ * 侧栏动作集：App 侧以 ref 中转的稳定对象下发（身份恒定，闭包每次渲染换新），
+ * 本组件与 ProjectRow/SessionRow 的 memo 才能闭合——回调不再参与浅比较。
+ */
+export type SidebarActions = {
   onImportRepository: () => void | Promise<void>;
   onCreateSession: () => void | Promise<void>;
   onOpenSearch: () => void;
@@ -93,16 +83,52 @@ type DesktopSidebarProps = {
   onStartDraftSession: (repo: RepositoryEntry) => void;
   onFocusDraftSession: () => void;
   onOpenSession: (repo: RepositoryEntry, session: AgentChatSession) => void;
+  onOpenSystemSession: (session: AgentChatSession) => void;
+  onCreateSystemSession: () => void;
+  onArchiveSystemSession: (sessionId: string) => void | Promise<void>;
   onArchiveSession: (repo: RepositoryEntry, sessionId: string) => void | Promise<void>;
   onLoadMoreSessions: (repo: RepositoryEntry) => void | Promise<void>;
+  onOpenRightPane: (tab: RightPaneTab) => void;
+  onOpenRemoteRepos: () => void;
+};
+
+/**
+ * 侧栏会话数据：按 repoId 查表。表由 App useMemo 派生（引用按 repo 稳定），
+ * 替代逐渲染调用 accessor 函数（函数会换引用、返回数组会换引用，双重击穿 memo）。
+ */
+export type SidebarSessionMaps = {
+  /** repoId → 可见会话（已按加载上限截断；数组引用按 repo 稳定）。 */
+  sessionsByRepo: Record<string, AgentChatSession[]>;
+  hasMoreByRepo: Record<string, boolean>;
+  loadingByRepo: Record<string, boolean>;
+  pagingByRepo: Record<string, boolean>;
+  loadedByRepo: Record<string, boolean>;
+};
+
+type DesktopSidebarProps = {
+  text: AppText;
+  noRepos: boolean;
+  /** 首次使用流程进行中：认识会话挂在 onboarding 工作区，「新对话」不走导入兜底。 */
+  onboardingActive: boolean;
+  busy: boolean;
+  agentInstalled: boolean;
+  repos: RepositoryEntry[];
+  pinnedRepoIds: string[];
+  expandedProjectIds: string[];
+  selectedRepoId: string;
+  activeSessionId: string;
+  draftRepoId: string;
+  sessionBusyById: Record<string, boolean>;
+  actions: SidebarActions;
+  sessionMaps: SidebarSessionMaps;
+  /** 「系统」分组会话（不属于任何项目：系统 agent 会话 + 认识会话）。 */
+  systemSessions: AgentChatSession[];
   rightDrawerOpen: boolean;
-  rightPaneTab: RightPaneTab;
+  rightPaneTab: RightPaneTab | "";
   rightOptionalTabs: OptionalRightPaneTab[];
   rightModules: Record<RightPaneTab, boolean>;
   branchPicker?: Omit<BranchPickerNavItemProps, "text"> | null;
-  onOpenRightPane: (tab: RightPaneTab) => void;
   remoteRepoActive: boolean;
-  onOpenRemoteRepos: () => void;
 };
 
 const SECTION_LABEL_CLASS = "h-6 min-w-0 flex-1 px-1.5 text-sm font-medium text-muted-foreground";
@@ -113,15 +139,21 @@ type LeftNavPaneTab = Exclude<RightPaneTab, "changes" | "remoteRepos" | "browser
 const LEFT_NAV_PANES: Array<{
   tab: LeftNavPaneTab;
   icon: React.ComponentType<{ className?: string }>;
-  labelKey?: keyof Pick<AppText, "terminal">;
+  labelKey?: keyof Pick<AppText, "terminal" | "changes">;
   /** labelKey 覆盖不到的 pane 用固定文案（对齐 tabLabels 的「远程仓库」做法）。 */
   label?: string;
 }> = [
+  // 审查在终端上方：点击=右栏展开并钉定到当前项目（openRightPane 内 pinGitPaneToSelectedRepo），
+  // 之后不随会话/项目切换漂移，关闭审查页签即解除。
+  { tab: "review", icon: FileDiff, labelKey: "changes" },
   { tab: "terminal", icon: SquareTerminal, labelKey: "terminal" },
 ];
 
 const SIDEBAR_SCROLL_EDGE_EPSILON = 1;
 const SIDEBAR_TRACKPAD_DELTA_THRESHOLD = 10;
+
+/** 查表兜底空数组：模块级常量，避免每次渲染为未加载项目造新 [] 击穿 ProjectRow memo。 */
+const EMPTY_REPO_SESSIONS: AgentChatSession[] = [];
 
 function SmoothSidebarContent({ className, children, ...props }: ComponentPropsWithoutRef<typeof SidebarContent>) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -182,6 +214,9 @@ function SmoothSidebarContent({ className, children, ...props }: ComponentPropsW
   return (
     <SidebarContent
       ref={wrapperRef}
+      // 会话列表整列拖拽区：滚动条隐藏（宽 0）无劫持冲突；会话行是按钮
+      // （App.tsx interactive selector 排除），仅行间/底部空白可拖窗
+      data-tauri-drag-region
       className={cn(
         "overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         className
@@ -195,10 +230,11 @@ function SmoothSidebarContent({ className, children, ...props }: ComponentPropsW
   );
 }
 
-export function DesktopSidebar(props: DesktopSidebarProps) {
+const DesktopSidebarImpl = memo(function DesktopSidebar(props: DesktopSidebarProps) {
   const {
     text,
     noRepos,
+    onboardingActive,
     busy,
     agentInstalled,
     repos,
@@ -208,31 +244,15 @@ export function DesktopSidebar(props: DesktopSidebarProps) {
     activeSessionId,
     draftRepoId,
     sessionBusyById,
-    getVisibleRepoSessions,
-    hasMoreRepoSessions,
-    isRepoSessionsLoading,
-    isRepoSessionsPaging,
-    isRepoSessionsLoaded,
-    onImportRepository,
-    onCreateSession,
-    onOpenSearch,
-    onToggleRepoSessions,
-    onEnsureRepoSessions,
-    onOpenRepoContextMenu,
-    onTogglePinnedRepo,
-    onStartDraftSession,
-    onFocusDraftSession,
-    onOpenSession,
-    onArchiveSession,
-    onLoadMoreSessions,
+    actions,
+    sessionMaps,
+    systemSessions,
     rightDrawerOpen,
     rightPaneTab,
     rightOptionalTabs,
     rightModules,
     branchPicker,
-    onOpenRightPane,
     remoteRepoActive,
-    onOpenRemoteRepos,
   } = props;
 
   const { pinnedRepos, otherRepos } = useMemo(() => {
@@ -255,20 +275,20 @@ export function DesktopSidebar(props: DesktopSidebarProps) {
           <NavItem
             icon={PencilLine}
             label={text.newSession}
-            onClick={() => void (noRepos ? onImportRepository() : onCreateSession())}
-            disabled={noRepos ? busy : busy || !agentInstalled}
+            onClick={() => void (noRepos && !onboardingActive ? actions.onImportRepository() : actions.onCreateSession())}
+            disabled={noRepos && !onboardingActive ? busy : busy || !agentInstalled}
           />
           <NavItem
             icon={Search}
             label={text.search}
-            onClick={onOpenSearch}
+            onClick={actions.onOpenSearch}
           />
           {REMOTE_REPO_MODULE_ENABLED ? (
             <NavItem
               icon={Cloud}
               label="远程仓库"
               isActive={remoteRepoActive}
-              onClick={onOpenRemoteRepos}
+              onClick={actions.onOpenRemoteRepos}
             />
           ) : null}
           {rightModules.worktree && branchPicker ? (
@@ -280,8 +300,8 @@ export function DesktopSidebar(props: DesktopSidebarProps) {
                 key={tab}
                 icon={icon}
                 label={fixedLabel ?? text[labelKey ?? "terminal"]}
-                isActive={rightDrawerOpen && rightOptionalTabs.includes(tab) && rightPaneTab === tab}
-                onClick={() => onOpenRightPane(tab)}
+                isActive={rightDrawerOpen && (tab === PINNED_RIGHT_PANE_TAB || rightOptionalTabs.includes(tab as OptionalRightPaneTab)) && rightPaneTab === tab}
+                onClick={() => actions.onOpenRightPane(tab)}
               />
             ) : null
           )}
@@ -295,12 +315,12 @@ export function DesktopSidebar(props: DesktopSidebarProps) {
               <SidebarGroupLabel className={SECTION_LABEL_CLASS}>
                 <span className="truncate">{text.projects}</span>
               </SidebarGroupLabel>
-              <ProjectImportAction label={text.openWorkspace} disabled={busy} onClick={onImportRepository} />
+              <ProjectImportAction label={text.openWorkspace} disabled={busy} onClick={actions.onImportRepository} />
             </div>
             <SidebarGroupContent>
               <SidebarMenu>
                 <SidebarMenuItem>
-                  <SidebarMenuButton onClick={() => void onImportRepository()} disabled={busy}>
+                  <SidebarMenuButton onClick={() => void actions.onImportRepository()} disabled={busy}>
                     <Folder />
                     <span className="truncate">{text.openWorkspace}</span>
                   </SidebarMenuButton>
@@ -324,20 +344,8 @@ export function DesktopSidebar(props: DesktopSidebarProps) {
             activeSessionId={activeSessionId}
             draftRepoId={draftRepoId}
             sessionBusyById={sessionBusyById}
-            getVisibleRepoSessions={getVisibleRepoSessions}
-            hasMoreRepoSessions={hasMoreRepoSessions}
-            isRepoSessionsLoading={isRepoSessionsLoading}
-            isRepoSessionsPaging={isRepoSessionsPaging}
-            onToggleRepoSessions={onToggleRepoSessions}
-            onEnsureRepoSessions={onEnsureRepoSessions}
-            onOpenRepoContextMenu={onOpenRepoContextMenu}
-            onTogglePinnedRepo={onTogglePinnedRepo}
-            onStartDraftSession={onStartDraftSession}
-            onFocusDraftSession={onFocusDraftSession}
-            onOpenSession={onOpenSession}
-            onArchiveSession={onArchiveSession}
-            onLoadMoreSessions={onLoadMoreSessions}
-            isRepoSessionsLoaded={isRepoSessionsLoaded}
+            actions={actions}
+            sessionMaps={sessionMaps}
           />
         ) : null}
 
@@ -353,30 +361,60 @@ export function DesktopSidebar(props: DesktopSidebarProps) {
             activeSessionId={activeSessionId}
             draftRepoId={draftRepoId}
             sessionBusyById={sessionBusyById}
-            getVisibleRepoSessions={getVisibleRepoSessions}
-            hasMoreRepoSessions={hasMoreRepoSessions}
-            isRepoSessionsLoading={isRepoSessionsLoading}
-            isRepoSessionsPaging={isRepoSessionsPaging}
-            onToggleRepoSessions={onToggleRepoSessions}
-            onEnsureRepoSessions={onEnsureRepoSessions}
-            onOpenRepoContextMenu={onOpenRepoContextMenu}
-            onTogglePinnedRepo={onTogglePinnedRepo}
-            onStartDraftSession={onStartDraftSession}
-            onFocusDraftSession={onFocusDraftSession}
-            onOpenSession={onOpenSession}
-            onArchiveSession={onArchiveSession}
-            onLoadMoreSessions={onLoadMoreSessions}
-            isRepoSessionsLoaded={isRepoSessionsLoaded}
+            actions={actions}
+            sessionMaps={sessionMaps}
             headerAction={
-              <ProjectImportAction label={text.openWorkspace} disabled={busy} onClick={onImportRepository} />
+              <ProjectImportAction label={text.openWorkspace} disabled={busy} onClick={actions.onImportRepository} />
             }
           />
+        ) : null}
+
+        {/* 「Giteam」分组垫底：系统 agent 会话（repo 在 giteam 数据目录）+ 认识会话，
+            不属于任何项目。顶层紧凑行（无项目树缩进），可在此新建与 Giteam 的会话。 */}
+        {systemSessions.length > 0 ? (
+          <SidebarGroup className="gap-0 p-0 pt-1">
+            <div className="group/project-heading flex min-h-6 items-center gap-1">
+              <SidebarGroupLabel className={SECTION_LABEL_CLASS}>
+                <span className="truncate">Giteam</span>
+              </SidebarGroupLabel>
+              <SidebarGroupAction
+                className="static text-muted-foreground opacity-0 transition-[background-color,color,opacity,transform] duration-150 ease-out hover:text-sidebar-accent-foreground focus-visible:opacity-100 group-hover/project-heading:opacity-100 group-focus-within/project-heading:opacity-100 active:scale-95"
+                title={text.newSession}
+                aria-label={text.newSession}
+                onClick={actions.onCreateSystemSession}
+                disabled={busy}
+              >
+                <SquarePen />
+              </SidebarGroupAction>
+            </div>
+            <SidebarGroupContent>
+              <SidebarMenuSub className="mx-0 gap-1 border-l-0 px-2 py-1">
+                {systemSessions.map((session) => (
+                  <SessionRow
+                    key={`system-session-${session.id}`}
+                    dense
+                    active={session.id === activeSessionId}
+                    title={session.title}
+                    running={Boolean(sessionBusyById[session.id])}
+                    time={session.updatedAt || session.createdAt ? formatRelativeTimeLocalized(session.updatedAt || session.createdAt, text) : ""}
+                    actions={actions}
+                    session={session}
+                    rowKind="system"
+                    archiveLabel={text.archiveSession}
+                  />
+                ))}
+              </SidebarMenuSub>
+            </SidebarGroupContent>
+          </SidebarGroup>
         ) : null}
 
       </SmoothSidebarContent>
     </Sidebar>
   );
-}
+});
+
+/** App 每次渲染全量重建子树；memo 在此收口：数据 props 走状态引用，动作走稳定 actions。 */
+export const DesktopSidebar = DesktopSidebarImpl;
 
 type NavItemProps = {
   icon: React.ComponentType<{ className?: string }>;
@@ -458,20 +496,8 @@ type ProjectSectionProps = {
   activeSessionId: string;
   draftRepoId: string;
   sessionBusyById: Record<string, boolean>;
-  getVisibleRepoSessions: (repoId: string) => AgentChatSession[];
-  hasMoreRepoSessions: (repoId: string) => boolean;
-  isRepoSessionsLoading: (repoId: string) => boolean;
-  isRepoSessionsPaging: (repoId: string) => boolean;
-  isRepoSessionsLoaded: (repoId: string) => boolean;
-  onToggleRepoSessions: (repo: RepositoryEntry) => void;
-  onEnsureRepoSessions: (repo: RepositoryEntry) => void;
-  onOpenRepoContextMenu: (x: number, y: number, repo: RepositoryEntry) => void;
-  onTogglePinnedRepo: (repoId: string) => void;
-  onStartDraftSession: (repo: RepositoryEntry) => void;
-  onFocusDraftSession: () => void;
-  onOpenSession: (repo: RepositoryEntry, session: AgentChatSession) => void;
-  onArchiveSession: (repo: RepositoryEntry, sessionId: string) => void | Promise<void>;
-  onLoadMoreSessions: (repo: RepositoryEntry) => void | Promise<void>;
+  actions: SidebarActions;
+  sessionMaps: SidebarSessionMaps;
   headerAction?: ReactNode;
 };
 
@@ -488,20 +514,8 @@ function ProjectSection(props: ProjectSectionProps) {
     activeSessionId,
     draftRepoId,
     sessionBusyById,
-    getVisibleRepoSessions,
-    hasMoreRepoSessions,
-    isRepoSessionsLoading,
-    isRepoSessionsPaging,
-    isRepoSessionsLoaded,
-    onToggleRepoSessions,
-    onEnsureRepoSessions,
-    onOpenRepoContextMenu,
-    onTogglePinnedRepo,
-    onStartDraftSession,
-    onFocusDraftSession,
-    onOpenSession,
-    onArchiveSession,
-    onLoadMoreSessions,
+    actions,
+    sessionMaps,
     headerAction,
   } = props;
 
@@ -528,20 +542,8 @@ function ProjectSection(props: ProjectSectionProps) {
               activeSessionId={activeSessionId}
               hasDraftForRepo={draftRepoId === repo.id}
               sessionBusyById={sessionBusyById}
-              sessions={getVisibleRepoSessions(repo.id)}
-              hasMoreSessions={hasMoreRepoSessions(repo.id)}
-              sessionsLoading={isRepoSessionsLoading(repo.id)}
-              sessionsPaging={isRepoSessionsPaging(repo.id)}
-              onToggleRepoSessions={onToggleRepoSessions}
-              onEnsureRepoSessions={onEnsureRepoSessions}
-              onOpenRepoContextMenu={onOpenRepoContextMenu}
-              onTogglePinnedRepo={onTogglePinnedRepo}
-              onStartDraftSession={onStartDraftSession}
-              onFocusDraftSession={onFocusDraftSession}
-              onOpenSession={onOpenSession}
-              onArchiveSession={onArchiveSession}
-              onLoadMoreSessions={onLoadMoreSessions}
-              sessionsLoaded={isRepoSessionsLoaded(repo.id)}
+              actions={actions}
+              sessionMaps={sessionMaps}
             />
           ))}
         </SidebarMenu>
@@ -561,20 +563,8 @@ type ProjectRowProps = {
   activeSessionId: string;
   hasDraftForRepo: boolean;
   sessionBusyById: Record<string, boolean>;
-  sessions: AgentChatSession[];
-  hasMoreSessions: boolean;
-  sessionsLoading: boolean;
-  sessionsPaging: boolean;
-  onToggleRepoSessions: (repo: RepositoryEntry) => void;
-  onEnsureRepoSessions: (repo: RepositoryEntry) => void;
-  onOpenRepoContextMenu: (x: number, y: number, repo: RepositoryEntry) => void;
-  onTogglePinnedRepo: (repoId: string) => void;
-  onStartDraftSession: (repo: RepositoryEntry) => void;
-  onFocusDraftSession: () => void;
-  onOpenSession: (repo: RepositoryEntry, session: AgentChatSession) => void;
-  onArchiveSession: (repo: RepositoryEntry, sessionId: string) => void | Promise<void>;
-  onLoadMoreSessions: (repo: RepositoryEntry) => void | Promise<void>;
-  sessionsLoaded: boolean;
+  actions: SidebarActions;
+  sessionMaps: SidebarSessionMaps;
 };
 
 const PROJECT_HOVER_CARD_OPEN_DELAY_MS = 400;
@@ -659,21 +649,16 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
     activeSessionId,
     hasDraftForRepo,
     sessionBusyById,
-    sessions,
-    hasMoreSessions,
-    sessionsLoading,
-    sessionsPaging,
-    onToggleRepoSessions,
-    onEnsureRepoSessions,
-    onOpenRepoContextMenu,
-    onTogglePinnedRepo,
-    onStartDraftSession,
-    onFocusDraftSession,
-    onOpenSession,
-    onArchiveSession,
-    onLoadMoreSessions,
-    sessionsLoaded,
+    actions,
+    sessionMaps,
   } = props;
+
+  // 会话数据查表（App 侧 memo 保证按 repo 引用稳定），不再逐渲染调用 accessor 函数。
+  const sessions = sessionMaps.sessionsByRepo[repo.id] || EMPTY_REPO_SESSIONS;
+  const hasMoreSessions = Boolean(sessionMaps.hasMoreByRepo[repo.id]);
+  const sessionsLoading = Boolean(sessionMaps.loadingByRepo[repo.id]);
+  const sessionsPaging = Boolean(sessionMaps.pagingByRepo[repo.id]);
+  const sessionsLoaded = Boolean(sessionMaps.loadedByRepo[repo.id]);
 
   const hasCollapsibleContent = sessionsLoading || sessions.length > 0 || hasMoreSessions || hasDraftForRepo || !agentInstalled;
   const showLoadMoreRow = agentInstalled && (hasMoreSessions || sessionsPaging);
@@ -700,7 +685,7 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
         y: Math.min(Math.max(rect.top - 6, 8), window.innerHeight - 132)
       });
       // 未加载过会话列表的目录，打开卡片时顺带拉取，保证任务数量准确。
-      if (!sessionsLoaded) onEnsureRepoSessions(repo);
+      if (!sessionsLoaded) actions.onEnsureRepoSessions(repo);
     }, PROJECT_HOVER_CARD_OPEN_DELAY_MS);
   };
   const scheduleHoverCardClose = () => {
@@ -724,7 +709,7 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
       open={expanded}
       onOpenChange={(open) => {
         if (busy || open === expanded) return;
-        onToggleRepoSessions(repo);
+        actions.onToggleRepoSessions(repo);
       }}
     >
       <SidebarMenuItem className="min-w-0 overflow-x-hidden">
@@ -740,7 +725,7 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
               event.stopPropagation();
               clearHoverCardTimers();
               setHoverCard(null);
-              onOpenRepoContextMenu(event.clientX, event.clientY, repo);
+              actions.onOpenRepoContextMenu(event.clientX, event.clientY, repo);
             }}
           >
             {!expanded && sessionsLoading ? <LoaderCircle className="animate-spin" /> : expanded ? <FolderOpen /> : <Folder />}
@@ -754,7 +739,7 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
                 clearHoverCardTimers();
                 setHoverCard(null);
                 const rect = event.currentTarget.getBoundingClientRect();
-                onOpenRepoContextMenu(rect.left, rect.bottom + 4, repo);
+                actions.onOpenRepoContextMenu(rect.left, rect.bottom + 4, repo);
               }}
               title="更多操作"
               aria-label="更多操作"
@@ -766,7 +751,7 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
               showOnHover
               onClick={(event) => {
                 event.stopPropagation();
-                onStartDraftSession(repo);
+                actions.onStartDraftSession(repo);
               }}
               title={text.newSession}
               aria-label={text.newSession}
@@ -784,7 +769,7 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
             sessionCountLabel={sessionCountLabel}
             sessionsLoaded={sessionsLoaded}
             position={hoverCard}
-            onTogglePin={() => onTogglePinnedRepo(repo.id)}
+            onTogglePin={() => actions.onTogglePinnedRepo(repo.id)}
             onMouseEnter={cancelHoverCardClose}
             onMouseLeave={scheduleHoverCardClose}
           />
@@ -816,7 +801,7 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
               >
                 <SidebarMenuSub className="mx-0 gap-1 border-l-0 px-2 py-1">
                   {hasDraftForRepo ? (
-                    <SessionRow active title={text.newSession} onClick={onFocusDraftSession} />
+                    <SessionRow active title={text.newSession} actions={actions} rowKind="draft" />
                   ) : null}
 
                   {!agentInstalled ? (
@@ -831,8 +816,10 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
                         title={session.title}
                         running={Boolean(sessionBusyById[session.id])}
                         time={session.updatedAt || session.createdAt ? formatRelativeTimeLocalized(session.updatedAt || session.createdAt, text) : ""}
-                        onClick={() => onOpenSession(repo, session)}
-                        onArchive={() => void onArchiveSession(repo, session.id)}
+                        actions={actions}
+                        repo={repo}
+                        session={session}
+                        rowKind="repo"
                         archiveLabel={text.archiveSession}
                       />
                     ))
@@ -845,7 +832,7 @@ const ProjectRow = memo(function ProjectRow(props: ProjectRowProps) {
                       <button
                         type="button"
                         className="flex h-8 w-full min-w-0 items-center rounded-lg border-0 bg-transparent py-0 pl-[34px] pr-3 text-left text-sm text-muted-foreground outline-none ring-sidebar-ring transition-[background-color,color,box-shadow] duration-150 ease-out hover:bg-[color-mix(in_srgb,var(--text)_5%,transparent)] hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-[color-mix(in_srgb,var(--text)_7%,transparent)] disabled:pointer-events-none disabled:opacity-50"
-                        onClick={() => void onLoadMoreSessions(repo)}
+                        onClick={() => void actions.onLoadMoreSessions(repo)}
                         disabled={loadMorePending}
                         aria-busy={loadMorePending}
                       >
@@ -868,101 +855,58 @@ type SessionRowProps = {
   active?: boolean;
   running?: boolean;
   time?: string;
-  onClick: () => void;
-  onArchive?: () => void;
   archiveLabel?: string;
+  /** 紧凑模式（顶层分组用）：去掉项目树两级的 34px 缩进空白。 */
+  dense?: boolean;
+  /** 动作走稳定 actions（App 侧 ref 中转），memo 浅比较不再被回调闭包击穿。 */
+  actions: SidebarActions;
+  /** repo 行的打开/归档载荷。 */
+  repo?: RepositoryEntry;
+  /** 打开/归档的会话载荷；草稿行（新会话）无 session。 */
+  session?: AgentChatSession;
+  /** draft=聚焦草稿输入框；system=系统分组行；repo=项目树会话行。 */
+  rowKind: "draft" | "system" | "repo";
 };
 
 /** 悬浮滚动标题：溢出时用 motion 驱动横向循环滚动，两端遮罩淡入淡出；不溢出/减少动态时保持普通截断。 */
 const SessionScrollingTitle = memo(function SessionScrollingTitle({ title }: { title: string }) {
-  const reduceMotion = useReducedMotion();
-  const containerRef = useRef<HTMLSpanElement>(null);
-  const textRef = useRef<HTMLSpanElement>(null);
-  const overflowRef = useRef(0);
-  const [scrolling, setScrolling] = useState(false);
-  const [masked, setMasked] = useState(false);
-
-  const handleMouseEnter = () => {
-    if (reduceMotion) return;
-    const container = containerRef.current;
-    if (!container) return;
-    // 容器级 truncate（省略号）不会丢弃 scrollable overflow，scrollWidth 仍等于完整文本宽度。
-    const overflow = Math.ceil(container.scrollWidth - container.clientWidth);
-    if (overflow <= 0) return;
-    overflowRef.current = overflow;
-    setScrolling(true);
-    setMasked(true);
-  };
-  const handleMouseLeave = () => setScrolling(false);
-  const handleReturnComplete = (target: { x?: number | number[] }) => {
-    // 滚动归位动画结束后再撤掉边缘遮罩，避免淡出时文字被硬边裁切。
-    if (!scrolling && target.x === 0) setMasked(false);
-  };
-
-  // 速度约 30px/s：滚动段时长随溢出宽度变化，到末端停顿后再循环回来。
-  const scrollDuration = Math.min(6, Math.max(1.4, overflowRef.current / 30));
-  const endPause = 0.45;
-  const cycleDuration = scrollDuration * 2 + endPause;
-  const cycleTimes = [0, scrollDuration / cycleDuration, (scrollDuration + endPause) / cycleDuration, 1];
-
-  return (
-    <span
-      ref={containerRef}
-      className={cn(
-        "relative min-w-0 flex-1 truncate text-left",
-        masked && "[mask-image:linear-gradient(to_right,transparent,black_10px,black_calc(100%-10px),transparent)]"
-      )}
-      // 滚动期间关闭容器省略号，避免"..."与滚过的文字叠画；静止时恢复。
-      style={{ textOverflow: masked ? "clip" : "ellipsis" }}
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
-    >
-      <motion.span
-        ref={textRef}
-        className="inline-block whitespace-nowrap align-top"
-        initial={false}
-        animate={scrolling ? { x: [0, -overflowRef.current, -overflowRef.current, 0] } : { x: 0 }}
-        transition={
-          scrolling
-            ? { duration: cycleDuration, times: cycleTimes, ease: ["easeInOut", "linear", "easeInOut"], repeat: Infinity, repeatDelay: 1.2 }
-            : { duration: 0.2, ease: "easeOut" }
-        }
-        onAnimationComplete={handleReturnComplete}
-      >
-        {title}
-      </motion.span>
-    </span>
-  );
+  return <ScrollingText text={title} className="relative min-w-0 flex-1" />;
 });
 
-const SessionRow = memo(function SessionRow({ title, active = false, running = false, time = "", onClick, onArchive, archiveLabel = "归档会话" }: SessionRowProps) {
+const SessionRow = memo(function SessionRow({ title, active = false, running = false, time = "", archiveLabel = "归档会话", dense = false, actions, repo, session, rowKind }: SessionRowProps) {
   // 进行中的会话不允许归档：隐藏归档按钮——既避免与运行中 spinner 在右列重叠，
   // 也防止误归档正在运行的会话（归档会中断/丢失进行中的工作）
-  const hasArchive = Boolean(onArchive) && !running;
+  const hasArchive = rowKind !== "draft" && !running;
   const hasTrailing = running || Boolean(time);
-  const reduceMotion = useReducedMotion();
+  const openRow = () => {
+    if (rowKind === "draft") actions.onFocusDraftSession();
+    else if (rowKind === "system" && session) actions.onOpenSystemSession(session);
+    else if (repo && session) actions.onOpenSession(repo, session);
+  };
+  const archiveRow = () => {
+    if (rowKind === "system" && session) void actions.onArchiveSystemSession(session.id);
+    else if (repo && session) void actions.onArchiveSession(repo, session.id);
+  };
 
   return (
     <SidebarMenuSubItem className="group/session-row relative -mx-2">
       <button
         type="button"
         className={cn(
-          "relative flex h-8 w-full min-w-0 items-center rounded-lg border-0 bg-transparent py-0 pl-[34px] pr-3 text-left text-sm text-sidebar-foreground outline-none ring-sidebar-ring transition-[background-color,color,box-shadow] duration-150 ease-out hover:bg-[color-mix(in_srgb,var(--text)_5%,transparent)] hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-[color-mix(in_srgb,var(--text)_7%,transparent)]",
+          // overflow-hidden：ScrollingText hover 平移时裁在行内，避免标题画到侧栏外/顶栏。
+          "relative flex h-8 w-full min-w-0 items-center overflow-hidden rounded-lg border-0 bg-transparent py-0 pr-3 text-left text-sm text-sidebar-foreground outline-none ring-sidebar-ring transition-[background-color,color,box-shadow] duration-150 ease-out hover:bg-[color-mix(in_srgb,var(--text)_5%,transparent)] hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-[color-mix(in_srgb,var(--text)_7%,transparent)]",
+          dense ? "pl-[10px]" : "pl-[34px]",
           hasTrailing && "pr-[58px]",
           hasArchive && !hasTrailing && "pr-9",
           // 底色交给共享 spring 滑块渲染，行本身只保留 hover 反馈与文字态
           active && "bg-transparent font-medium text-sidebar-accent-foreground hover:bg-transparent"
         )}
         data-active={active}
-        onClick={onClick}
+        onClick={openRow}
       >
-        {active ? (
-          <motion.span
-            layoutId="desktop-sidebar-session-active"
-            className="absolute inset-0 rounded-lg bg-[color-mix(in_srgb,var(--text)_8%,transparent)]"
-            transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 430, damping: 36, mass: 0.82 }}
-          />
-        ) : null}
+        {/* 选中底色纯静态渲染。曾经的共享 spring 滑块（layoutId 跨行动画 + spring ζ≈0.96
+         * 落点过冲）在切会话时从旧行弹到新行，用户裁决：选中要稳定，弹起抖动多余（2026-12-14）。 */}
+        {active ? <span className="absolute inset-0 rounded-lg bg-[var(--selection-sidebar-bg)]" /> : null}
         <SessionScrollingTitle title={title} />
         {running ? (
           <LoaderCircle className="absolute right-3 size-4 animate-spin text-muted-foreground" aria-hidden="true" />
@@ -978,7 +922,7 @@ const SessionRow = memo(function SessionRow({ title, active = false, running = f
           aria-label={archiveLabel}
           onClick={(event) => {
             event.stopPropagation();
-            onArchive?.();
+            archiveRow();
           }}
         >
           <Archive className="size-4" aria-hidden="true" />

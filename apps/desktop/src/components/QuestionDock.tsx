@@ -1,19 +1,9 @@
 import { useCallback, useMemo, useState } from "react";
 import { CheckIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import type { QuestionAnswer, QuestionInfo, QuestionRequest } from "../lib/types";
-import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardFooter,
-  CardHeader,
-  CardTitle,
-} from "./ui/card";
 import { Collapsible, CollapsibleContent } from "./ui/collapsible";
 import { Input } from "./ui/input";
-import { Separator } from "./ui/separator";
 import { cn } from "../lib/utils";
 
 /** 多选答案的硬上限，与后端 question 工具 options≤4 校验对齐。 */
@@ -160,103 +150,122 @@ export function QuestionDock({ request, onReply, onDismiss, disabledReason }: Qu
   const renderOptionContent = (option: { label: string; description?: string }, picked: boolean) => (
     <span className="flex min-w-0 flex-1 items-start justify-between gap-3 text-left">
       <span className="min-w-0">
-        <span className="block truncate text-sm font-medium">{option.label}</span>
+        <span className={cn("block truncate text-sm", picked ? "font-medium" : "font-normal")}>
+          {option.label}
+        </span>
         {option.description ? (
           <span className="mt-1 block text-xs leading-5 text-muted-foreground">{option.description}</span>
         ) : null}
       </span>
-      {picked ? <CheckIcon data-icon="inline-end" /> : null}
+      {picked ? <CheckIcon className="mt-0.5 size-4 shrink-0" /> : null}
     </span>
   );
 
   const customDescription = currentCustomValue || "输入你的答案...";
   const canSubmitCurrent = currentAnswers.length > 0;
 
+  // 行式轻量卡：单层容器（细边框、无阴影、无分隔线），内部全部行式排版，
+  // 分隔靠留白；唯一色锚是右下的主动作按钮（视觉语言对齐首页行式收件箱）。
   return (
-    <Card className="mx-3 mb-3 overflow-hidden shadow-sm">
+    <div className="mx-3 mb-3 overflow-hidden rounded-xl border border-border/70 bg-background">
       <Collapsible open={!collapsed} onOpenChange={(open) => setCollapsed(!open)}>
-        <CardHeader className="flex-row items-center justify-between gap-3 p-3">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
-            <Badge variant={disabledReason ? "secondary" : "default"}>
-              {singleQuestion ? "问题" : `${Math.min(currentTab + 1, questions.length)}/${questions.length}`}
-            </Badge>
-            <CardTitle className="truncate text-sm">
+        {/* 头行：纯文本态 + 裸圆点进度，不再用实心 Badge / outline 圆点按钮 */}
+        <div className="flex items-center justify-between gap-3 py-2.5 pl-3 pr-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <span className="text-[13px] font-medium text-foreground">
               {disabledReason ? "等待处理" : "需要确认"}
-            </CardTitle>
+            </span>
             {!singleQuestion ? (
-              <div className="flex items-center gap-1">
-                {questions.map((_, index) => (
-                  <Button
-                    key={index}
-                    variant={index === currentTab ? "default" : answers[index]?.length ? "secondary" : "outline"}
-                    className="size-2.5 rounded-full p-0"
-                    aria-label={`第 ${index + 1} 个问题`}
-                    onClick={() => goToQuestion(index)}
-                  />
-                ))}
-              </div>
+              <>
+                <span className="text-xs tabular-nums text-muted-foreground">
+                  {Math.min(currentTab + 1, questions.length)}/{questions.length}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {questions.map((_, index) => (
+                    <button
+                      key={index}
+                      type="button"
+                      aria-label={`第 ${index + 1} 个问题`}
+                      onClick={() => goToQuestion(index)}
+                      className={cn(
+                        "size-2 rounded-full transition-colors",
+                        index === currentTab
+                          ? "bg-primary"
+                          : answers[index]?.length
+                            ? "bg-muted-foreground/50"
+                            : "bg-muted-foreground/20 hover:bg-muted-foreground/35",
+                      )}
+                    />
+                  ))}
+                </div>
+              </>
             ) : null}
           </div>
           <Button
             variant="ghost"
             size="icon"
-            className="size-8"
+            className="size-7 text-muted-foreground hover:text-foreground"
             aria-label={collapsed ? "展开问题" : "收起问题"}
             onClick={() => setCollapsed((value) => !value)}
           >
-            {collapsed ? <ChevronUpIcon data-icon="icon" /> : <ChevronDownIcon data-icon="icon" />}
+            {collapsed ? <ChevronUpIcon className="size-4" /> : <ChevronDownIcon className="size-4" />}
           </Button>
-        </CardHeader>
+        </div>
 
         <CollapsibleContent>
-          <Separator />
-          <CardContent className="flex flex-col gap-3 p-3">
+          <div className="flex flex-col gap-3 px-3 pb-2.5">
             {isConfirmTab ? (
-              <div className="flex flex-col gap-3">
-                <div className="flex flex-col gap-1">
-                  <CardTitle>确认您的选择</CardTitle>
-                  <CardDescription>提交前快速检查每个问题的答案。</CardDescription>
-                </div>
-                <div className="flex flex-col gap-2">
+              <div className="flex flex-col gap-1">
+                <p className="text-[13px] font-medium text-foreground">确认您的选择</p>
+                <p className="text-xs leading-5 text-muted-foreground">提交前快速检查每个问题的答案。</p>
+                <div className="mt-1 flex flex-col">
                   {questions.map((question, index) => (
-                    <div key={index} className="rounded-lg bg-muted/45 p-3">
+                    <button
+                      key={index}
+                      type="button"
+                      onClick={() => goToQuestion(index)}
+                      className="rounded-lg px-2 py-2 text-left transition-colors hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
                       <p className="text-xs leading-5 text-muted-foreground">{question.question}</p>
-                      <p className="mt-1 text-sm font-medium">
+                      <p className="mt-0.5 text-[13px] text-foreground">
                         {(answers[index] || []).length > 0 ? answers[index].join(", ") : "未选择"}
                       </p>
-                    </div>
+                    </button>
                   ))}
                 </div>
               </div>
             ) : (
-              <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-2.5">
                 <div className="flex flex-col gap-1">
                   {currentQuestion?.header ? (
-                    <CardDescription>{currentQuestion.header}</CardDescription>
+                    <p className="text-xs leading-5 text-muted-foreground">{currentQuestion.header}</p>
                   ) : null}
-                  <CardTitle className="text-base leading-6">{currentQuestion?.question}</CardTitle>
-                  <CardDescription>{isMultiSelect ? `选择多个答案（最多 ${MAX_MULTI_SELECT} 项）` : "选择一个答案"}</CardDescription>
+                  <p className="text-sm leading-6 text-foreground">{currentQuestion?.question}</p>
+                  <p className="text-xs leading-5 text-muted-foreground/80">
+                    {isMultiSelect ? `选择多个答案（最多 ${MAX_MULTI_SELECT} 项）` : "选择一个答案"}
+                  </p>
                 </div>
 
-                {/* 选项交互与视觉对齐 ai-elements QuestionOption(选中→default 变体、
-                    aria-checked),但保留我们的向导契约:单选点选即自动前进。 */}
+                {/* 行式选项：无外框，hover 淡底；选中 = muted 淡底 + 加重 + 勾。
+                    交互契约不变（aria-checked、单选点选即自动前进）。 */}
                 <div
-                  className="flex flex-col items-stretch gap-2"
+                  className="flex flex-col items-stretch gap-0.5"
                   role={isMultiSelect ? "group" : "radiogroup"}
                 >
                   {options.map((option, index) => {
                     const picked = currentAnswers.includes(option.label);
                     return (
-                      <Button
+                      <button
                         key={option.label}
                         type="button"
-                        variant="outline"
                         role={isMultiSelect ? "checkbox" : "radio"}
                         aria-checked={picked}
                         disabled={!!disabledReason}
                         className={cn(
-                          "h-auto w-full justify-start rounded-lg border px-3 py-2 text-left font-normal",
-                          picked && "border-primary/35 bg-primary text-primary-foreground hover:bg-primary/90"
+                          "flex w-full items-start rounded-lg px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55",
+                          picked
+                            ? "bg-muted/60 text-foreground"
+                            : "text-foreground/85 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         )}
                         onClick={() => {
                           setSelectedOption(index);
@@ -268,75 +277,80 @@ export function QuestionDock({ request, onReply, onDismiss, disabledReason }: Qu
                         }}
                       >
                         {renderOptionContent(option, picked)}
-                      </Button>
+                      </button>
                     );
                   })}
-                </div>
 
-                {allowCustom ? (
-                  <div
-                    className={cn(
-                      "rounded-lg border border-border p-3",
-                      isOtherOption || isCustomPicked ? "bg-accent text-accent-foreground" : "bg-background"
-                    )}
-                  >
-                    {isEditing ? (
-                      <Input
-                        type="text"
-                        value={currentCustomInput}
-                        onChange={(event) => updateCustomInputForCurrent(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            handleCustomSubmit();
-                          } else if (event.key === "Escape") {
-                            setIsEditing(false);
-                          }
-                        }}
-                        onBlur={handleCustomSubmit}
-                        autoFocus
-                        placeholder="输入你的答案..."
-                      />
-                    ) : (
-                      <Button
-                        variant="ghost"
-                        className="h-auto w-full justify-between px-0 py-0 text-left hover:bg-transparent"
-                        disabled={!!disabledReason}
-                        onClick={() => {
-                          setSelectedOption(options.length);
-                          if (isMultiSelect && currentCustomValue) {
-                            updateAnswersForCurrent(
-                              isCustomPicked
-                                ? currentAnswers.filter((answer) => answer !== currentCustomValue)
-                                : [...currentAnswers, currentCustomValue]
-                            );
-                            return;
-                          }
-                          setIsEditing(true);
-                        }}
-                      >
+                  {allowCustom && !isEditing ? (
+                    <button
+                      type="button"
+                      role={isMultiSelect ? "checkbox" : "radio"}
+                      aria-checked={isCustomPicked}
+                      disabled={!!disabledReason}
+                      className={cn(
+                        "flex w-full items-start rounded-lg px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55",
+                        isCustomPicked || isOtherOption
+                          ? "bg-muted/60 text-foreground"
+                          : "text-foreground/85 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      )}
+                      onClick={() => {
+                        setSelectedOption(options.length);
+                        if (isMultiSelect && currentCustomValue) {
+                          updateAnswersForCurrent(
+                            isCustomPicked
+                              ? currentAnswers.filter((answer) => answer !== currentCustomValue)
+                              : [...currentAnswers, currentCustomValue]
+                          );
+                          return;
+                        }
+                        setIsEditing(true);
+                      }}
+                    >
+                      <span className="flex min-w-0 flex-1 items-start justify-between gap-3 text-left">
                         <span className="min-w-0">
-                          <span className="block text-sm font-medium">输入自己的答案</span>
+                          <span className={cn("block truncate text-sm", isCustomPicked ? "font-medium" : "font-normal")}>
+                            输入自己的答案
+                          </span>
                           <span className="mt-1 block truncate text-xs leading-5 text-muted-foreground">
                             {customDescription}
                           </span>
                         </span>
-                        {isCustomPicked ? <CheckIcon data-icon="inline-end" /> : null}
-                      </Button>
-                    )}
-                  </div>
-                ) : null}
+                        {isCustomPicked ? <CheckIcon className="mt-0.5 size-4 shrink-0" /> : null}
+                      </span>
+                    </button>
+                  ) : null}
+                  {allowCustom && isEditing ? (
+                    <Input
+                      type="text"
+                      value={currentCustomInput}
+                      onChange={(event) => updateCustomInputForCurrent(event.target.value)}
+                      onKeyDown={(event) => {
+                        // IME 组合中的回车是选词，不是提交。
+                        if (event.nativeEvent.isComposing) return;
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          handleCustomSubmit();
+                        } else if (event.key === "Escape") {
+                          setIsEditing(false);
+                        }
+                      }}
+                      onBlur={handleCustomSubmit}
+                      autoFocus
+                      placeholder="输入你的答案..."
+                    />
+                  ) : null}
+                </div>
               </div>
             )}
-          </CardContent>
+          </div>
 
-          <Separator />
-          <CardFooter className="justify-between p-3">
-            <Button variant="secondary" size="sm" onClick={handleDismiss}>
+          {/* 底行：无边框分隔；「忽略」幽灵文本，主动作是全卡唯一实心色锚 */}
+          <div className="flex items-center justify-between gap-3 px-3 pb-2.5">
+            <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-foreground" onClick={handleDismiss}>
               忽略
             </Button>
             {disabledReason ? (
-              <CardDescription className="max-w-[60%] text-right">{disabledReason}</CardDescription>
+              <span className="max-w-[60%] truncate text-xs text-right text-muted-foreground">{disabledReason}</span>
             ) : isConfirmTab ? (
               <Button size="sm" onClick={handleSubmitAll}>
                 提交
@@ -358,10 +372,10 @@ export function QuestionDock({ request, onReply, onDismiss, disabledReason }: Qu
                 下一步
               </Button>
             )}
-          </CardFooter>
+          </div>
         </CollapsibleContent>
       </Collapsible>
-    </Card>
+    </div>
   );
 }
 

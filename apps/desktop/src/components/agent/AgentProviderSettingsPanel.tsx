@@ -1,17 +1,14 @@
 import { normalizeModelRef, resolveProviderAliasWithNames } from "../../lib/agentModels";
-import {
-  isOpenAICompatibleProviderId,
-  OPENAI_COMPATIBLE_PROVIDER_ID,
-} from "../../lib/agentProviderCatalog";
+import { isOpenAICompatibleProviderId } from "../../lib/agentProviderCatalog";
 import { PlusIcon } from "../icons";
 import { AgentProviderModelList } from "./AgentProviderModelList";
+import { AddProviderDialog } from "../settings/AddProviderDialog";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
 import { Input } from "../ui/input";
 import { ScrollArea } from "../ui/scroll-area";
 import { cn } from "@/lib/utils";
-import { ChevronDown } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 type AgentProviderSettingsPanelProps = {
@@ -19,8 +16,6 @@ type AgentProviderSettingsPanelProps = {
   modelSearch: string;
   /** 外层列表：仅已配置（已连接）的供应商 */
   providers: string[];
-  /** 新增下拉：尚未配置的可选供应商（含 OpenAI Completions 模板） */
-  availableProviders: string[];
   selectedProvider: string;
   connectedProviders: string[];
   providerNames: Record<string, string>;
@@ -47,6 +42,15 @@ type AgentProviderSettingsPanelProps = {
   resolveProviderBaseUrlHint: (providerId: string) => string;
   onToggleInlineAuth: (providerId: string, providerName: string) => void;
   onConnectProvider: (providerId: string, connected: boolean) => void;
+  /** 新增弹窗专用：连接供应商并把实际写入的实例 id 回传给弹窗流程推进（错误经 onError 在弹窗内展示）。 */
+  onConnectProviderOnboarding: (
+    providerId: string,
+    onError: (message: string) => void,
+  ) => Promise<{ providerId: string } | null>;
+  /** 新增弹窗专用：模型列表为空时补拉（幂等由弹窗内部保证）。 */
+  onRefreshProviderModels: (providerId: string) => Promise<unknown>;
+  /** 打开新增弹窗前由外层清空全局 connect 输入，避免上一个供应商的密钥残留串写。 */
+  onBeginAdd: () => void;
   onRemoveCustomProvider: (providerId: string) => void;
   removingProvider: string;
   onSelectModel: (modelRef: string) => void;
@@ -61,7 +65,6 @@ export function AgentProviderSettingsPanel({
   providerSearch,
   modelSearch,
   providers,
-  availableProviders,
   selectedProvider,
   connectedProviders,
   providerNames,
@@ -88,6 +91,9 @@ export function AgentProviderSettingsPanel({
   resolveProviderBaseUrlHint,
   onToggleInlineAuth,
   onConnectProvider,
+  onConnectProviderOnboarding,
+  onRefreshProviderModels,
+  onBeginAdd,
   onRemoveCustomProvider,
   removingProvider,
   onSelectModel,
@@ -98,9 +104,8 @@ export function AgentProviderSettingsPanel({
   getProviderDisplayName,
 }: AgentProviderSettingsPanelProps) {
   const [confirmRemoveFor, setConfirmRemoveFor] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [addProviderQuery, setAddProviderQuery] = useState("");
-  const [addPickerOpen, setAddPickerOpen] = useState(true);
+  // 「新增供应商」改为弹窗承载：内嵌认识阶段前的配置流程，不再占用右栏区域。
+  const [addDialogOpen, setAddDialogOpen] = useState(false);
 
   const panelHeight = "h-[clamp(380px,calc(100svh-210px),760px)]";
 
@@ -113,33 +118,22 @@ export function AgentProviderSettingsPanel({
     });
   }, [configuredQuery, getProviderDisplayName, providers]);
 
-  const addOptions = useMemo(() => {
-    const q = addProviderQuery.trim().toLowerCase();
-    if (!q) return availableProviders;
-    return availableProviders.filter((id) => {
-      const name = getProviderDisplayName(id).toLowerCase();
-      return id.toLowerCase().includes(q) || name.includes(q);
-    });
-  }, [addProviderQuery, availableProviders, getProviderDisplayName]);
-
   const resolved = resolveProviderAliasWithNames(selectedProvider, modelsByProvider, providerNames);
   const cfgResolved = resolveProviderAliasWithNames(selectedProvider, configuredModelsByProvider, providerNames);
-  const providerId = adding
-    ? (connectProviderId.trim() || availableProviders[0] || OPENAI_COMPATIBLE_PROVIDER_ID)
-    : ((resolved || selectedProvider.trim()) || "");
+  const providerId = (resolved || selectedProvider.trim()) || "";
   const configuredProviderId = (cfgResolved || providerId) || "";
-  const pool = (providerId && !adding ? (modelsByProvider[providerId] ?? []) : []).slice().sort((a, b) => a.localeCompare(b));
+  const pool = (providerId ? (modelsByProvider[providerId] ?? []) : []).slice().sort((a, b) => a.localeCompare(b));
   const modelQuery = modelSearch.trim().toLowerCase();
   const filteredModels = modelQuery ? pool.filter((model) => model.toLowerCase().includes(modelQuery)) : pool;
-  const connected = !adding && connectedProviders.includes(providerId);
+  const connected = connectedProviders.includes(providerId);
   const providerName = getProviderDisplayName(providerId);
   const keyValue = connectProviderId === providerId ? connectApiKey : "";
-  const authOpen = adding || !connected || inlineAuthOpenFor === providerId;
+  const authOpen = !connected || inlineAuthOpenFor === providerId;
   const confirmRemove = confirmRemoveFor === providerId;
 
   const activeNorm = normalizeModelRef(activeModel);
   const defaultModelLabel = useMemo(() => {
-    if (!providerId || !activeNorm || adding) return "";
+    if (!providerId || !activeNorm) return "";
     if (!activeNorm.startsWith(`${providerId}/`)) return "";
     const modelId = activeNorm.slice(providerId.length + 1);
     return (
@@ -150,7 +144,6 @@ export function AgentProviderSettingsPanel({
     );
   }, [
     activeNorm,
-    adding,
     configuredModelNamesByProvider,
     configuredProviderId,
     modelNamesByProvider,
@@ -158,14 +151,14 @@ export function AgentProviderSettingsPanel({
   ]);
 
   const enabledCount = useMemo(() => {
-    if (!providerId || adding) return 0;
+    if (!providerId) return 0;
     let count = 0;
     for (const modelId of pool) {
       const ref = normalizeModelRef(`${providerId}/${modelId}`);
       if (ref && enabledModels.has(ref) && !hiddenModels.has(ref)) count += 1;
     }
     return count;
-  }, [adding, enabledModels, hiddenModels, pool, providerId]);
+  }, [enabledModels, hiddenModels, pool, providerId]);
 
   function setAllModelsVisible(visible: boolean) {
     if (!providerId) return;
@@ -180,51 +173,22 @@ export function AgentProviderSettingsPanel({
 
   useEffect(() => {
     setConfirmRemoveFor("");
-  }, [providerId, adding]);
-
-  // 保存成功后 selected 会切到已配置项 → 退出新增态
-  useEffect(() => {
-    if (!adding) return;
-    if (selectedProvider && providers.includes(selectedProvider)) {
-      setAdding(false);
-      setAddProviderQuery("");
-    }
-  }, [adding, providers, selectedProvider]);
+  }, [providerId]);
 
   // 进入设置时若未选中已配置项，自动选第一个
   useEffect(() => {
-    if (adding) return;
     if (providers.length === 0) return;
     if (selectedProvider && providers.includes(selectedProvider)) return;
     onSelectProvider(providers[0], true);
     // onSelectProvider 来自 App 内联闭包，不列入 deps，避免无意义重跑
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adding, providers, selectedProvider]);
+  }, [providers, selectedProvider]);
 
-  function beginAdd(preferredId?: string) {
-    const nextId =
-      preferredId
-      || availableProviders.find((id) => id === OPENAI_COMPATIBLE_PROVIDER_ID)
-      || availableProviders[0]
-      || OPENAI_COMPATIBLE_PROVIDER_ID;
-    setAdding(true);
-    setAddProviderQuery("");
-    setAddPickerOpen(true);
+  /** 打开新增弹窗；外层先清空全局 connect 输入，防止上一供应商的密钥残留串写。 */
+  function openAddDialog() {
     setConfirmRemoveFor("");
-    onSelectProvider(nextId, false);
-  }
-
-  function selectConfigured(id: string) {
-    setAdding(false);
-    setAddProviderQuery("");
-    setAddPickerOpen(false);
-    onSelectProvider(id, connectedProviders.includes(id));
-  }
-
-  function pickAddProvider(id: string) {
-    onSelectProvider(id, false);
-    setAddPickerOpen(false);
-    setAddProviderQuery("");
+    onBeginAdd();
+    setAddDialogOpen(true);
   }
 
   const isCompat = isOpenAICompatibleProviderId(providerId);
@@ -249,8 +213,7 @@ export function AgentProviderSettingsPanel({
             type="button"
             variant="outline"
             className="h-9 shrink-0 gap-1.5 px-3 text-[13px]"
-            onClick={() => beginAdd()}
-            disabled={availableProviders.length === 0 && !adding}
+            onClick={() => openAddDialog()}
           >
             <PlusIcon className="size-3.5" />
             新增
@@ -263,16 +226,16 @@ export function AgentProviderSettingsPanel({
               <Empty className="min-h-48 border-0 p-4">
                 <EmptyHeader>
                   <EmptyTitle>尚未配置供应商</EmptyTitle>
-                  <EmptyDescription>点击「新增」选择供应商并填写参数后保存。</EmptyDescription>
+                  <EmptyDescription>点击「新增供应商」，在弹窗中选择服务商并填写参数。</EmptyDescription>
                 </EmptyHeader>
-                <Button className="mt-3 h-9 gap-1.5 px-3 text-[13px]" variant="contrast" onClick={() => beginAdd()}>
+                <Button className="mt-3 h-9 gap-1.5 px-3 text-[13px]" variant="contrast" onClick={() => openAddDialog()}>
                   <PlusIcon className="size-3.5" />
                   新增供应商
                 </Button>
               </Empty>
             ) : (
               configuredList.map((id) => {
-                const selected = !adding && selectedProvider === id;
+                const selected = selectedProvider === id;
                 const count = modelCountsByProvider[id] || 0;
                 return (
                   <button
@@ -284,7 +247,7 @@ export function AgentProviderSettingsPanel({
                         ? "bg-muted text-foreground ring-1 ring-black/8 dark:bg-background dark:ring-white/10"
                         : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
                     )}
-                    onClick={() => selectConfigured(id)}
+                    onClick={() => onSelectProvider(id, connectedProviders.includes(id))}
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="size-1.5 shrink-0 rounded-full bg-[var(--success)]" aria-hidden />
@@ -303,149 +266,13 @@ export function AgentProviderSettingsPanel({
         </ScrollArea>
       </section>
 
-      {/* 右：新增表单 / 详情 */}
+      {/* 右：选中供应商详情 */}
       <section className="flex min-h-0 flex-col">
-        {adding ? (
-          <div className="flex min-h-0 flex-1 flex-col gap-4 px-1">
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h3 className="m-0 text-[17px] font-semibold leading-7 text-foreground">新增供应商</h3>
-                <p className="m-0 mt-1 text-[13px] leading-5 text-muted-foreground">
-                  下拉选择供应商，填写参数后保存到本地配置。
-                </p>
-              </div>
-              {providers.length > 0 ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  className="h-8 shrink-0 px-2 text-[13px] text-muted-foreground"
-                  onClick={() => {
-                    setAdding(false);
-                    const fallback = providers.includes(selectedProvider) ? selectedProvider : providers[0];
-                    if (fallback) selectConfigured(fallback);
-                  }}
-                >
-                  取消
-                </Button>
-              ) : null}
-            </div>
-
-            <div className="flex flex-col gap-3 rounded-xl bg-secondary/35 p-4">
-              <div className="flex flex-col gap-1.5">
-                <label className="text-[12px] font-medium text-muted-foreground">供应商</label>
-                {/* 筛选框固定在列表外，避免 sticky 进滚动容器后位置跳动 */}
-                <button
-                  type="button"
-                  className="flex h-10 w-full items-center justify-between rounded-lg bg-background px-3 text-left text-[14px] text-foreground shadow-[inset_0_0_0_1px_var(--chrome-line)] outline-none focus-visible:ring-2 focus-visible:ring-foreground/15"
-                  onClick={() => setAddPickerOpen((open) => !open)}
-                  aria-expanded={addPickerOpen}
-                >
-                  <span className="truncate">
-                    {providerId === OPENAI_COMPATIBLE_PROVIDER_ID
-                      ? `${getProviderDisplayName(providerId)} · 自定义端点`
-                      : `${getProviderDisplayName(providerId)} · ${providerId}`}
-                  </span>
-                  <ChevronDown className={cn("size-4 shrink-0 opacity-50 transition-transform", addPickerOpen && "rotate-180")} />
-                </button>
-                {addPickerOpen ? (
-                  <div className="flex h-64 flex-col overflow-hidden rounded-lg bg-background shadow-[inset_0_0_0_1px_var(--chrome-line)]">
-                    <div className="shrink-0 border-b border-border/50 p-2">
-                      <Input
-                        className="h-8 border-transparent bg-secondary/60 px-2.5 text-[13px] shadow-none"
-                        placeholder="筛选供应商…"
-                        value={addProviderQuery}
-                        onChange={(event) => setAddProviderQuery(event.target.value)}
-                        autoFocus
-                      />
-                    </div>
-                    <ScrollArea className="h-0 min-h-0 flex-1">
-                      <div className="flex flex-col gap-0.5 p-1">
-                        {addOptions.length === 0 ? (
-                          <div className="px-3 py-6 text-center text-[13px] text-muted-foreground">无匹配供应商</div>
-                        ) : (
-                          addOptions.map((id) => {
-                            const selected = id === providerId;
-                            const label = id === OPENAI_COMPATIBLE_PROVIDER_ID
-                              ? `${getProviderDisplayName(id)} · 自定义端点`
-                              : `${getProviderDisplayName(id)} · ${id}`;
-                            return (
-                              <button
-                                key={`add-opt-${id}`}
-                                type="button"
-                                className={cn(
-                                  "rounded-md px-2.5 py-2 text-left text-[13px] transition-colors",
-                                  selected
-                                    ? "bg-secondary font-medium text-foreground"
-                                    : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
-                                )}
-                                onClick={() => pickAddProvider(id)}
-                              >
-                                {label}
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                    </ScrollArea>
-                  </div>
-                ) : null}
-              </div>
-
-              {isCompat ? (
-                <div className="flex flex-col gap-1.5">
-                  <label className="text-[12px] font-medium text-muted-foreground">显示名称</label>
-                  <Input
-                    className="h-10 border-transparent bg-background px-3 text-[14px] shadow-none focus-visible:border-border"
-                    placeholder="例如 公司内网 vLLM"
-                    value={connectProviderId === providerId ? connectName : ""}
-                    onChange={(event) => onConnectNameChange(providerId, providerName, event.target.value)}
-                  />
-                </div>
-              ) : null}
-
-              <div className="flex flex-col gap-1.5">
-                <label className="text-[12px] font-medium text-muted-foreground">API Key</label>
-                <Input
-                  className="h-10 border-transparent bg-background px-3 text-[14px] shadow-none focus-visible:border-border"
-                  placeholder="API 密钥"
-                  value={keyValue}
-                  onChange={(event) => onConnectApiKeyChange(providerId, providerName, event.target.value)}
-                />
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <label className="text-[12px] font-medium text-muted-foreground">
-                  Base URL{isCompat ? "" : "（可选）"}
-                </label>
-                <Input
-                  className="h-10 border-transparent bg-background px-3 text-[14px] shadow-none focus-visible:border-border"
-                  placeholder={
-                    isCompat
-                      ? "例如 http://127.0.0.1:8000/v1"
-                      : `默认 ${resolveProviderBaseUrlHint(providerId) || "供应商预设"}`
-                  }
-                  value={connectProviderId === providerId ? connectBaseUrl : ""}
-                  onChange={(event) => onConnectBaseUrlChange(providerId, providerName, event.target.value)}
-                />
-              </div>
-
-              <div className="flex justify-end pt-1">
-                <Button
-                  className="h-9 px-4 text-[13px]"
-                  variant="contrast"
-                  disabled={!canSave}
-                  onClick={() => onConnectProvider(providerId, false)}
-                >
-                  {connectBusy ? "保存中…" : "保存"}
-                </Button>
-              </div>
-            </div>
-          </div>
-        ) : !providerId ? (
+        {!providerId ? (
           <Empty className="min-h-0 flex-1 border-0 p-0">
             <EmptyHeader>
               <EmptyTitle>选择或新增供应商</EmptyTitle>
-              <EmptyDescription>左侧选择已配置项，或点击新增填写参数。</EmptyDescription>
+              <EmptyDescription>左侧选择已配置项，或点击「新增」在弹窗中配置。</EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : (
@@ -597,6 +424,30 @@ export function AgentProviderSettingsPanel({
           </div>
         )}
       </section>
+
+      {/* 新增供应商弹窗：内嵌认识阶段前的配置流程（选服务商 → 凭据 → 选默认模型）。 */}
+      <AddProviderDialog
+        open={addDialogOpen}
+        onOpenChange={setAddDialogOpen}
+        connectedProviders={connectedProviders}
+        providerNames={providerNames}
+        modelsByProvider={modelsByProvider}
+        modelNamesByProvider={modelNamesByProvider}
+        activeModel={activeModel}
+        connectBusy={connectBusy}
+        connectApiKey={connectApiKey}
+        connectBaseUrl={connectBaseUrl}
+        connectName={connectName}
+        onConnectApiKeyChange={onConnectApiKeyChange}
+        onConnectBaseUrlChange={onConnectBaseUrlChange}
+        onConnectNameChange={onConnectNameChange}
+        onConnectProvider={onConnectProviderOnboarding}
+        onRefreshModels={onRefreshProviderModels}
+        onSelectModel={(ref) => {
+          onSelectModel(ref);
+          setAddDialogOpen(false);
+        }}
+      />
     </div>
   );
 }

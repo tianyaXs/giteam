@@ -121,8 +121,10 @@ function ToolEditorFrame({
 
 function ToolScrollBody({ children, className }: { children: ReactNode; className?: string }) {
   // 不用 ScrollArea：其 viewport 会 inherit 外层圆角，在标题下方顶角留出空隙
+  // data-lenis-prevent（Lenis 官方嵌套滚动方案）：区域内为纯原生滚动 + 浏览器 scroll
+  // chaining，替代 allowNestedScroll 的每手势 DOM 树遍历。
   return (
-    <div className={cn("max-h-[360px] select-text overflow-auto", className)}>
+    <div data-lenis-prevent className={cn("max-h-[360px] select-text overflow-auto", className)}>
       {children}
     </div>
   );

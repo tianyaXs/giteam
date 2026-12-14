@@ -471,11 +471,16 @@ impl ProviderCatalog {
         })?;
 
         let requested = provider.map(str::trim).filter(|value| !value.is_empty());
+        // 显式指定实例 id（设置页更新密钥/刷新）→ 原地更新；模板入口（首页 onboarding
+        // /设置页新增）没有实例 id，先按 baseUrl 找已有实例复用，找不到再分配新 id。
+        // 否则用户对同一端点重复提交会被注册成 `openai-compatible.<name>-2/-3`，
+        // 设置页出现成排重复条目（indemind 事故）。
         let provider_id = match requested {
             Some(id) if id != "openai-compatible" && id.starts_with("openai-compatible.") => {
                 id.to_string()
             }
-            _ => allocate_openai_compatible_provider_id(display_name, providers),
+            _ => find_openai_compatible_provider_by_base_url(base_url, providers)
+                .unwrap_or_else(|| allocate_openai_compatible_provider_id(display_name, providers)),
         };
 
         // 重连合并：保留已有模型的品牌 name、模态声明，并保留本次未返回但仍在
@@ -1484,6 +1489,31 @@ fn is_official_openai_codex_base(url: &str) -> bool {
     lower.contains("chatgpt.com") || lower.contains("api.openai.com")
 }
 
+/// 按 baseUrl 查找已有 openai-compatible 实例 id；找不到返回 None。
+/// 查找时两侧统一小写化，端点仅大小写不同（如 HTTP://…/V1）也视为同一实例；
+/// 写入保留用户原始大小写。同名不同址的实例不受影响。
+fn find_openai_compatible_provider_by_base_url(
+    base_url: &str,
+    providers: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let normalized = base_url.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    providers
+        .iter()
+        .find(|(id, entry)| {
+            id.starts_with("openai-compatible.")
+                && entry
+                    .get("baseUrl")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .map(|value| value.to_ascii_lowercase())
+                    .is_some_and(|value| value == normalized)
+        })
+        .map(|(id, _)| id.clone())
+}
+
 /// 从显示名生成 `openai-compatible.<slug>`，冲突时追加短后缀。
 fn allocate_openai_compatible_provider_id(
     display_name: &str,
@@ -1926,6 +1956,72 @@ mod tests {
                 model
             );
         }
+        server.join().expect("server thread");
+    }
+
+    /// 回归：用户对同一 baseUrl 重复提交（换 key / 重试流程）必须复用已有实例，
+    /// 不得注册成 `openai-compatible.<name>-2/-3` 成排重复条目（indemind 事故）。
+    #[test]
+    fn connect_openai_compatible_reuses_instance_for_same_base_url() {
+        let (catalog, auth_path) = temp_catalog("connect-dedupe");
+        let dir = auth_path.parent().expect("auth parent").to_path_buf();
+        let models_path = dir.join("models.json");
+        let catalog = catalog.with_models_path(models_path.clone());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let body = serde_json::json!({"data": [{"id": "glm-5.3"}]}).to_string();
+            // 三次提交各发一次 GET /models。
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut stream = stream;
+                use std::io::{Read as _, Write as _};
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let base_url = format!("http://{addr}/v1");
+        let (first, _) = catalog
+            .connect_openai_compatible(&base_url, "sk-one", "Indemind", None)
+            .expect("first connect");
+        // 第二次：同名 + 同 baseUrl（仅换 key）→ 必须复用同一实例。
+        let (second, _) = catalog
+            .connect_openai_compatible(&base_url, "sk-two", "Indemind", None)
+            .expect("second connect");
+        assert_eq!(second, first, "same baseUrl must reuse the existing instance");
+        // 第三次：显示名大小写不同 + baseUrl 大小写不同 → 仍复用（比较统一小写化）。
+        let upper_url = format!("HTTP://{addr}/V1");
+        let (third, _) = catalog
+            .connect_openai_compatible(&upper_url, "sk-three", "INDEMIND", None)
+            .expect("third connect");
+        assert_eq!(third, first, "case-variant baseUrl must reuse the instance");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).expect("read"))
+                .expect("parse models.json");
+        let providers = value["providers"].as_object().expect("providers object");
+        let custom: Vec<_> = providers
+            .keys()
+            .filter(|id| id.starts_with("openai-compatible."))
+            .collect();
+        assert_eq!(custom.len(), 1, "duplicate endpoint must not create extra instances, got {custom:?}");
+        // 最后一次提交的 key 应生效（覆盖旧凭据）。
+        let auth: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("auth.json")).expect("read auth"),
+        )
+        .expect("parse auth.json");
+        let stored = serde_json::to_string(&auth).expect("auth string");
+        assert!(stored.contains("sk-three"), "latest key must win after reuse");
         server.join().expect("server thread");
     }
 

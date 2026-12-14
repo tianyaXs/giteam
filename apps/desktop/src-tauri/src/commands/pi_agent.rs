@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use giteam_core::pi_agent::{
-    AgentEventEnvelope, AgentInstalledSkill, AgentInteraction, AgentInteractionReply, AgentMessage,
-    AgentModelInfo, AgentPromptImage, AgentProviderInfo, AgentSkillSourceGroupEntry,
-    CustomProviderInput, PiAgentService, PiRuntimeInfo, PiSessionConfig, PiSessionSummary,
-    usage_stats::UsageStatsReport,
+    paginate_agent_messages, AgentEventEnvelope, AgentInstalledSkill, AgentInteraction,
+    AgentInteractionReply, AgentMessage, AgentMessagePage, AgentModelInfo, AgentPromptImage,
+    AgentProviderInfo, AgentSkillSourceGroupEntry, CustomProviderInput, PiAgentService,
+    PiRuntimeInfo, PiSessionConfig, PiSessionSummary, usage_stats::UsageStatsReport,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -160,6 +160,15 @@ pub async fn agent_create_session(
     app: AppHandle,
     request: PiCreateSessionRequest,
 ) -> Result<PiSessionSummary, String> {
+    // Giteam 分组会话（repo 在数据目录之下）：默认提示词是编码助手定位，与
+    // 「和 Giteam 应用本身对话」的场景不符——未显式指定提示词时套用系统助手
+    // 提示词。组件级 starts_with，`.giteam-evil` 之类的同名前缀目录不会误判。
+    let system_prompt = request.system_prompt.or_else(|| {
+        let in_data_dir = giteam_core::pi_agent::default_data_dir()
+            .map(|data| Path::new(&request.repo_path).starts_with(&data))
+            .unwrap_or(false);
+        in_data_dir.then(giteam_core::pi_agent::system_assistant_system_prompt)
+    });
     let config = PiSessionConfig {
         repo_path: PathBuf::from(&request.repo_path),
         session_dir: match request.session_dir {
@@ -173,7 +182,7 @@ pub async fn agent_create_session(
         provider: request.provider,
         model: request.model,
         api_key: request.api_key,
-        system_prompt: request.system_prompt,
+        system_prompt,
         append_system_prompt: request.append_system_prompt,
         enabled_tools: request.enabled_tools,
         extension_paths: request
@@ -192,6 +201,7 @@ pub async fn agent_create_session(
         parent_tool_call_id: None,
         session_kind: "primary".to_string(),
         parent_event_sink: None,
+        display_title: None,
     };
     service()
         .create_session(config)
@@ -247,6 +257,21 @@ pub async fn agent_get_session_messages(session_id: String) -> Result<Vec<AgentM
         .messages(&session_id)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// 真分页读取（DSH 控基数语义）：首载只取尾页，翻页按 `before` 游标向更早推进。
+/// 全量读取仍走 `agent_get_session_messages`（身份对账等需要整史的路径）。
+#[tauri::command]
+pub async fn agent_get_session_message_page(
+    session_id: String,
+    before: Option<String>,
+    limit: Option<usize>,
+) -> Result<AgentMessagePage, String> {
+    let all = service()
+        .messages(&session_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(paginate_agent_messages(all, before.as_deref(), limit.unwrap_or(50)))
 }
 
 #[tauri::command]

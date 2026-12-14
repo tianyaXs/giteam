@@ -9,14 +9,26 @@ const ResizablePanelGroup = ({
 }: React.ComponentProps<typeof ResizablePrimitive.Group>) => (
   <ResizablePrimitive.Group
     className={cn(
-      "flex h-full w-full data-[panel-group-direction=vertical]:flex-col",
+      "flex h-full w-full min-h-0 min-w-0 data-[panel-group-direction=vertical]:flex-col",
       className
     )}
     {...props}
   />
 );
 
-const ResizablePanel = ResizablePrimitive.Panel;
+/** 库的 Panel 外壳写死 overflow:visible；内层默认 overflow:auto 且 className 盖不住。
+ *  不覆写 style.overflow 时，长内容会按 flex 内容最小高撑破分组，顶出窗口。 */
+const ResizablePanel = ({
+  className,
+  style,
+  ...props
+}: React.ComponentProps<typeof ResizablePrimitive.Panel>) => (
+  <ResizablePrimitive.Panel
+    className={cn("min-h-0 min-w-0", className)}
+    style={{ overflow: "hidden", ...style }}
+    {...props}
+  />
+);
 
 const ResizableHandle = ({
   withHandle,

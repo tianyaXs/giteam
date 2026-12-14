@@ -1,6 +1,6 @@
 [package]
 name = "giteam-desktop"
-version = "0.3.11"
+version = "0.3.12"
 edition = "2021"
 
 # tauri dev 不走 .app bundle，macOS 菜单栏会显示二进制名；与 productName 对齐。
@@ -17,9 +17,10 @@ giteam-core = { path = "../../../crates/giteam-core", features = ["tauri-app"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
 # macos-private-api：透明窗口（macOS）硬前置，后续 agent 覆盖层（虚拟光标/引导高亮）
 # 依赖；keyviz 同款配置。见 docs/computer-use-overlay-research.md §3。
-tauri = { version = "2", features = ["tray-icon", "unstable", "macos-private-api"] }
+tauri = { version = "2", features = ["tray-icon", "unstable", "macos-private-api", "image-png"] }
 tauri-plugin-window-state = "2"
 rusqlite = { version = "0.39", features = ["bundled"] }
 wait-timeout = "0.2"

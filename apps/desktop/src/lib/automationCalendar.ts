@@ -1,7 +1,24 @@
 import type { AutomationTask, ScheduleKind, ScheduleOverride } from "./automation";
 
+/** once_at 的 ISO 时刻转人话：今天/明天/M月D日 + HH:mm；解析失败原样返回（now 可注入便于测试）。 */
+export function formatOnceAtTime(expr: string, now: Date = new Date()): string {
+  const t = new Date(expr);
+  if (Number.isNaN(t.getTime())) return expr;
+  const hhmm = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+  const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((startOfDay(t) - startOfDay(now)) / 86_400_000);
+  if (diffDays === 0) return `今天 ${hhmm}`;
+  if (diffDays === 1) return `明天 ${hhmm}`;
+  if (diffDays === -1) return `昨天 ${hhmm}`;
+  const md = `${t.getMonth() + 1}月${t.getDate()}日`;
+  return t.getFullYear() === now.getFullYear() ? `${md} ${hhmm}` : `${t.getFullYear()}年${md} ${hhmm}`;
+}
+
 /** 避免拉入 tauri invoke，便于 node:test 直接跑本文件 */
-function formatScheduleLabel(task: Pick<AutomationTask, "scheduleKind" | "scheduleExpr">): string {
+export function formatScheduleLabel(
+  task: Pick<AutomationTask, "scheduleKind" | "scheduleExpr">,
+  now: Date = new Date(),
+): string {
   if (task.scheduleKind === "interval") {
     const secs = Number(task.scheduleExpr);
     if (!Number.isFinite(secs) || secs <= 0) return `间隔 ${task.scheduleExpr}`;
@@ -9,7 +26,7 @@ function formatScheduleLabel(task: Pick<AutomationTask, "scheduleKind" | "schedu
     if (secs < 3600) return `每 ${Math.round(secs / 60)} 分钟`;
     return `每 ${Math.round(secs / 3600)} 小时`;
   }
-  if (task.scheduleKind === "once_at") return `一次 · ${task.scheduleExpr}`;
+  if (task.scheduleKind === "once_at") return `单次 · ${formatOnceAtTime(task.scheduleExpr, now)}`;
   const parts = task.scheduleExpr.trim().split(/\s+/);
   if (parts.length === 5) {
     const [minute, hour, , , dow] = parts;

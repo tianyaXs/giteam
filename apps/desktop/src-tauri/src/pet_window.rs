@@ -7,6 +7,7 @@
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -97,8 +98,10 @@ fn on_main<T: Send + 'static>(
         let _ = tx.send(job());
     })
     .map_err(|err| format!("派发主线程失败：{err}"))?;
-    rx.recv()
-        .map_err(|err| format!("主线程任务无响应：{err}"))?
+    // 超时兜底：即使主线程事件循环异常延迟，等待方（现在都在线程池）也只会
+    // 短暂失败返回，不会无限占住线程池线程。
+    rx.recv_timeout(Duration::from_secs(5))
+        .map_err(|err| format!("主线程任务超时或无响应：{err}"))?
 }
 
 fn current_snapshot() -> PetSync {
@@ -311,31 +314,49 @@ fn apply_snapshot(app: &AppHandle, snapshot: PetSync) -> Result<(), String> {
     Ok(())
 }
 
+// ⚠️ 下面三个命令必须是 async：Tauri v2 在 macOS 上把同步命令的执行与
+// WKURLSchemeTask 响应回写都内联在主线程。pet_pointer 是宠物窗 40ms 一次的
+// 高频轮询，一旦主线程忙（例如卸载插件触发大量重渲染），didReceiveResponse
+// 在 WebKit 内死等被取消的 task，主线程永久卡死、整窗冻结。改 async +
+// spawn_blocking 后，命令在异步运行时执行、响应经 channel 回送，完全脱离
+// 主线程的事件循环。
+
+/// 同步宠物状态到独立宠物窗口。主窗口前端每次设置变更调用。
 #[tauri::command]
-pub(crate) fn pet_sync(app: AppHandle, snapshot: PetSync) -> Result<(), String> {
-    let app_main = app.clone();
-    on_main(&app, move || apply_snapshot(&app_main, snapshot))
+pub(crate) async fn pet_sync(app: AppHandle, snapshot: PetSync) -> Result<(), String> {
+    let app_outer = app.clone();
+    let app_inner = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        on_main(&app_outer, move || apply_snapshot(&app_inner, snapshot))
+    })
+    .await
+    .map_err(|err| format!("pet_sync 任务失败：{err}"))?
 }
 
 #[tauri::command]
-pub(crate) fn pet_ready(app: AppHandle) -> Result<PetSync, String> {
+pub(crate) async fn pet_ready(app: AppHandle) -> Result<PetSync, String> {
     PET_READY.store(true, Ordering::SeqCst);
     let snapshot = current_snapshot();
     let enabled = snapshot.enabled;
     let app_main = app.clone();
-    on_main(&app, move || {
-        if !enabled {
-            return Ok(());
-        }
-        if let Some(window) = living_window() {
-            show_pet(&window)?;
-        } else {
-            let window = ensure_pet_window(&app_main, current_snapshot().size)?;
-            show_pet(&window)?;
-        }
-        Ok(())
-    })?;
-    Ok(current_snapshot())
+    let app_inner = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        on_main(&app_main, move || {
+            if !enabled {
+                return Ok(());
+            }
+            if let Some(window) = living_window() {
+                show_pet(&window)?;
+            } else {
+                let window = ensure_pet_window(&app_inner, current_snapshot().size)?;
+                show_pet(&window)?;
+            }
+            Ok(())
+        })?;
+        Ok(current_snapshot())
+    })
+    .await
+    .map_err(|err| format!("pet_ready 任务失败：{err}"))?
 }
 
 #[derive(Clone, Serialize)]
@@ -347,33 +368,39 @@ pub struct PetPointer {
 
 /// 鼠标相对宠物窗口视口左上角的逻辑像素。窗口外的坐标也可以是负数。
 #[tauri::command]
-pub(crate) fn pet_pointer(app: AppHandle) -> Result<PetPointer, String> {
+pub(crate) async fn pet_pointer(app: AppHandle) -> Result<PetPointer, String> {
     let app_main = app.clone();
-    on_main(&app, move || {
-        let window = living_window().ok_or_else(|| "宠物窗口不在".to_string())?;
-        let cursor = app_main
-            .cursor_position()
-            .map_err(|err| format!("读取鼠标失败：{err}"))?;
-        let origin = window
-            .outer_position()
-            .map_err(|err| format!("读取窗口位置失败：{err}"))?;
-        let scale = window
-            .scale_factor()
-            .map_err(|err| format!("读取缩放失败：{err}"))?
-            .max(0.01);
-        Ok(PetPointer {
-            x: (cursor.x - f64::from(origin.x)) / scale,
-            y: (cursor.y - f64::from(origin.y)) / scale,
+    tauri::async_runtime::spawn_blocking(move || {
+        on_main(&app, move || {
+            let window = living_window().ok_or_else(|| "宠物窗口不在".to_string())?;
+            let cursor = app_main
+                .cursor_position()
+                .map_err(|err| format!("读取鼠标失败：{err}"))?;
+            let origin = window
+                .outer_position()
+                .map_err(|err| format!("读取窗口位置失败：{err}"))?;
+            let scale = window
+                .scale_factor()
+                .map_err(|err| format!("读取缩放失败：{err}"))?
+                .max(0.01);
+            Ok(PetPointer {
+                x: (cursor.x - f64::from(origin.x)) / scale,
+                y: (cursor.y - f64::from(origin.y)) / scale,
+            })
         })
     })
+    .await
+    .map_err(|err| format!("pet_pointer 任务失败：{err}"))?
+}
+
+// 点击宠物回主窗口 / 拖动结束存位置。同样改为 async，避免任何主线程内联
+// IPC 响应路径（同 pet_pointer 注释里的冻结机制）。
+#[tauri::command]
+pub(crate) async fn pet_open_client(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || crate::show_main_window(&app)).await;
 }
 
 #[tauri::command]
-pub(crate) fn pet_open_client(app: AppHandle) {
-    crate::show_main_window(&app);
-}
-
-#[tauri::command]
-pub(crate) fn pet_save_position(x: i32, y: i32) {
-    save_position(x, y);
+pub(crate) async fn pet_save_position(x: i32, y: i32) {
+    let _ = tauri::async_runtime::spawn_blocking(move || save_position(x, y)).await;
 }

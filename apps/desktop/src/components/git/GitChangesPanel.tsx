@@ -2,7 +2,6 @@ import type { CSSProperties, ReactNode } from "react";
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Decoration, Diff, Hunk, getCollapsedLinesCountBetween, markEdits, parseDiff, tokenize, type FileData, type HunkData } from "react-diff-view";
 import "react-diff-view/style/index.css";
-import { GroupedVirtuoso, type GroupedVirtuosoHandle, type ListRange } from "react-virtuoso";
 import {
   CheckIcon as StageAllIcon,
   ChevronDownIcon as ChevronDownGlyph,
@@ -57,7 +56,6 @@ const DocumentPreviewViewer = lazy(() => import("./DocumentPreviewViewer").then(
 
 const DIFF_STREAM_BATCH_SIZE = 10;
 const DIFF_STREAM_PRELOAD_SIZE = 10;
-const DIFF_STREAM_OVERSCAN_PX = 720;
 const DIFF_STREAM_SELECTOR = ".worktree-diff-stream";
 
 type WorktreeChangeStats = {
@@ -330,7 +328,12 @@ const DiffFileContent = memo(function DiffFileContent({ model }: { model: DiffFi
   );
 });
 
-export function GitChangesPanel({
+// memo 闭合（2026-12-14「wb-right 每笔 App commit 全额重渲 660ms」定罪后的修复）：
+// 数据 props 全部来自 state/useMemo（引用稳定），等值即整面板跳过重渲染；
+// 回调 props 一律不比较（App 每渲染重建闭包是常态，被捕获的 repo/git 状态
+// 均已反映在 entries/stagedTree/branchName 等数据 props 中，UI 与 handler
+// 同帧陈旧、同帧刷新，操作语义自洽）。lineStats 是调用点内联新建对象，浅比较。
+export const GitChangesPanel = memo(function GitChangesPanel({
   turnDiffFiles,
   turnDiffTitle,
   turnDiffInitialPath,
@@ -448,8 +451,9 @@ export function GitChangesPanel({
     () => entries.map((entry) => `${entry.path}:${entry.indexStatus}:${entry.worktreeStatus}`).join("|"),
     [entries]
   );
-  const virtuosoRef = useRef<GroupedVirtuosoHandle | null>(null);
+  const diffStreamRef = useRef<HTMLDivElement | null>(null);
   const diffPaneRef = useRef<HTMLDivElement | null>(null);
+  const fileAnchorRefs = useRef<Map<string, HTMLElement>>(new Map());
 
   const resetDiffShellScroll = () => {
     diffPaneRef.current
@@ -461,7 +465,8 @@ export function GitChangesPanel({
 
   useEffect(() => {
     onPatchWindowChange(Math.min(DIFF_STREAM_BATCH_SIZE + DIFF_STREAM_PRELOAD_SIZE, entries.length));
-    virtuosoRef.current?.scrollTo({ top: 0, left: 0, behavior: "auto" });
+    const stream = diffStreamRef.current;
+    if (stream) stream.scrollTop = 0;
     window.requestAnimationFrame(() => {
       resetDiffShellScroll();
     });
@@ -477,48 +482,41 @@ export function GitChangesPanel({
     return { entry, file, stats: getDiffFileStats(file), state: file ? "ready" : "empty" };
   }), [entries, patchByPath]);
 
-  const groupCounts = useMemo(
-    () => diffFileModels.map(() => 1),
-    [diffFileModels]
-  );
   const [diffScrollbarGutter, setDiffScrollbarGutter] = useState(0);
 
-  const groupItemStartIndexes = useMemo(() => {
-    let nextIndex = 0;
-    return groupCounts.map((count) => {
-      const start = nextIndex;
-      nextIndex += count;
-      return start;
-    });
-  }, [groupCounts]);
+  // 不用 react-virtuoso：其 root layout effect 每次 commit 无条件 publish props
+  // （含 propsReady false→true），会话切换时 App 重渲染风暴会叠出
+  // Maximum update depth exceeded（forceStoreRerender）。改为原生滚动 + 触底扩窗。
+  const expandPatchWindowFromScroll = useCallback(() => {
+    const stream = diffStreamRef.current;
+    if (!stream || entries.length === 0) return;
+    const remaining = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+    if (remaining > 1200) return;
+    const visibleApprox = Math.max(
+      DIFF_STREAM_BATCH_SIZE,
+      Math.ceil((stream.scrollTop + stream.clientHeight) / 280)
+    );
+    onPatchWindowChange(Math.min(visibleApprox + DIFF_STREAM_PRELOAD_SIZE, entries.length));
+  }, [entries.length, onPatchWindowChange]);
 
-  const findGroupIndexForItem = (itemIndex: number) => {
-    let low = 0;
-    let high = groupItemStartIndexes.length - 1;
-    while (low <= high) {
-      const mid = Math.floor((low + high) / 2);
-      const start = groupItemStartIndexes[mid];
-      const end = start + groupCounts[mid] - 1;
-      if (itemIndex < start) high = mid - 1;
-      else if (itemIndex > end) low = mid + 1;
-      else return mid;
-    }
-    return Math.max(0, Math.min(groupItemStartIndexes.length - 1, low));
-  };
-
-  const handleVirtualRangeChanged = (range: ListRange) => {
-    if (entries.length === 0) return;
-    const endGroupIndex = findGroupIndexForItem(range.endIndex);
-    onPatchWindowChange(Math.min(endGroupIndex + 1 + DIFF_STREAM_PRELOAD_SIZE, entries.length));
-  };
+  useEffect(() => {
+    const stream = diffStreamRef.current;
+    if (!stream) return;
+    const onScroll = () => expandPatchWindowFromScroll();
+    stream.addEventListener("scroll", onScroll, { passive: true });
+    expandPatchWindowFromScroll();
+    return () => stream.removeEventListener("scroll", onScroll);
+  }, [expandPatchWindowFromScroll, patchStreamKey]);
 
   useEffect(() => {
     const selectedIndex = entries.findIndex((entry) => entry.path === selectedFile);
     if (selectedIndex < 0) return;
     onPatchWindowChange(Math.min(selectedIndex + 1 + DIFF_STREAM_PRELOAD_SIZE, entries.length));
     window.requestAnimationFrame(() => {
-      virtuosoRef.current?.scrollToIndex({ groupIndex: selectedIndex, align: "start", behavior: "auto" });
-      virtuosoRef.current?.scrollTo({ left: 0, behavior: "auto" });
+      const anchor = fileAnchorRefs.current.get(selectedFile);
+      anchor?.scrollIntoView({ block: "start", behavior: "auto" });
+      const stream = diffStreamRef.current;
+      if (stream) stream.scrollLeft = 0;
       resetDiffShellScroll();
     });
   }, [entries, entries.length, onPatchWindowChange, selectedFile]);
@@ -736,16 +734,19 @@ export function GitChangesPanel({
     }
 
     return (
-      <GroupedVirtuoso
-        ref={virtuosoRef}
+      <div
+        ref={diffStreamRef}
         className="worktree-diff-stream h-full min-h-0 overflow-auto bg-background font-mono text-[11.6px] leading-[1.36] [scrollbar-gutter:stable]"
-        groupCounts={groupCounts}
-        increaseViewportBy={{ top: DIFF_STREAM_OVERSCAN_PX, bottom: DIFF_STREAM_OVERSCAN_PX }}
-        rangeChanged={handleVirtualRangeChanged}
-        groupContent={(groupIndex) => {
-          const model = diffFileModels[groupIndex];
-          if (!model) return null;
-          return (
+      >
+        {diffFileModels.map((model) => (
+          <section
+            key={model.entry.path}
+            ref={(node) => {
+              if (node) fileAnchorRefs.current.set(model.entry.path, node);
+              else fileAnchorRefs.current.delete(model.entry.path);
+            }}
+            className="min-w-0"
+          >
             <DiffFileHeader
               entry={model.entry}
               stats={model.stats}
@@ -758,14 +759,10 @@ export function GitChangesPanel({
               onDiscardFile={onDiscardFile}
               onCopyText={onCopyText}
             />
-          );
-        }}
-        itemContent={(index, groupIndex) => {
-          const model = diffFileModels[groupIndex];
-          if (!model) return null;
-          return <DiffFileContent model={model} />;
-        }}
-      />
+            <DiffFileContent model={model} />
+          </section>
+        ))}
+      </div>
     );
   };
 
@@ -973,4 +970,41 @@ export function GitChangesPanel({
       </Card>
     </div>
   );
-}
+}, (prev, next) => {
+  const lineStatsSame =
+    prev.lineStats?.added === next.lineStats?.added &&
+    prev.lineStats?.deleted === next.lineStats?.deleted;
+  return (
+    prev.branchName === next.branchName &&
+    prev.changesSidebarWidth === next.changesSidebarWidth &&
+    prev.isResizing === next.isResizing &&
+    prev.changeStats === next.changeStats &&
+    lineStatsSame &&
+    prev.entries === next.entries &&
+    prev.patchByPath === next.patchByPath &&
+    prev.stagedTree === next.stagedTree &&
+    prev.unstagedTree === next.unstagedTree &&
+    prev.expandedDirs === next.expandedDirs &&
+    prev.selectedFile === next.selectedFile &&
+    prev.selectedEntry === next.selectedEntry &&
+    prev.selectedContent === next.selectedContent &&
+    prev.turnDiffFiles === next.turnDiffFiles &&
+    prev.turnDiffTitle === next.turnDiffTitle &&
+    prev.turnDiffInitialPath === next.turnDiffInitialPath &&
+    prev.canRestoreOfficeVersion === next.canRestoreOfficeVersion &&
+    prev.attachmentPreviewPath === next.attachmentPreviewPath &&
+    prev.selectedLine === next.selectedLine &&
+    prev.viewMode === next.viewMode &&
+    prev.committing === next.committing &&
+    prev.pushing === next.pushing &&
+    prev.gitOperationLabel === next.gitOperationLabel &&
+    prev.commitMenuAvailable === next.commitMenuAvailable &&
+    prev.syncAhead === next.syncAhead &&
+    prev.syncBehind === next.syncBehind &&
+    prev.stagingFile === next.stagingFile &&
+    prev.unstagingFile === next.unstagingFile &&
+    prev.discardingFile === next.discardingFile &&
+    prev.discardingAll === next.discardingAll &&
+    prev.theme === next.theme
+  );
+});

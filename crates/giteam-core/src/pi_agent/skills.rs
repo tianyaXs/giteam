@@ -9,11 +9,14 @@
 //! - MCP manifest 同步（PR8）、第三方 `npx skills add` CLI 安装、`/skill:` 命令展开
 //!   不在本 PR 范围。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use pi::config::Config as PiConfig;
+
+/// Skill 启用态的 config.json key 前缀（与插件引用开关共用同一份文件）。
+pub const SKILL_CONFIG_PREFIX: &str = "skill:";
 use pi::resources::{format_skills_for_prompt, load_skills, LoadSkillsOptions};
 use serde::{Deserialize, Serialize};
 
@@ -33,15 +36,23 @@ pub struct AgentInstalledSkill {
     pub file_path: String,
     /// `"project"` | `"global"`（pi source `"user"`→`"global"`，其余→`"project"`）。
     pub scope: String,
+
     /// 透传 pi 的 source：`"project"` / `"user"` / `"path"`。
     pub source: String,
-    /// 是否对模型隐藏（frontmatter `disable-model-invocation: true`）。
+    /// 是否对模型隐藏（frontmatter `disable-model-invocation: true` 或已被用户禁用）。
     pub disable_model_invocation: bool,
+    /// 用户启用态（config.json `skill:<name>`，缺省 true；与上面的模型可见性联动）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// 固定 `["pi"]`，前端兼容字段。
     pub agents: Vec<String>,
     /// 所属 source group（可空）。
     #[serde(default)]
     pub source_group: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,7 +138,9 @@ fn load_skills_options(cwd: &Path) -> LoadSkillsOptions {
         agent_dir: PiConfig::global_dir(),
         // 与 agent_dir 解耦的用户级 skills 根；桌面沿用系统 home。
         home_dir: dirs_home(),
-        skill_paths: vec![],
+        // 已安装 Giteam 插件的 skills 目录一并进入扫描面，安装的插件技能
+        // 才能被 agent 发现与调用（否则只存在于市场卡片的展示计数里）。
+        skill_paths: super::plugins::installed_plugin_skill_dirs(),
         include_defaults: true,
     }
 }
@@ -136,6 +149,15 @@ fn dirs_home() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)
+}
+
+/// 读取 skill 启用态：`config.json` 中 `skill:<name>` 为 false 表示已禁用，
+/// 缺省视为启用。
+fn read_skill_enabled_map() -> BTreeMap<String, bool> {
+    let Some(home) = crate::pi_agent::plugins::home_dir() else {
+        return BTreeMap::new();
+    };
+    crate::pi_agent::plugins::read_giteam_config(&home)
 }
 
 /// pi `Skill.source` → 前端 scope。
@@ -151,7 +173,13 @@ fn pi_source_to_scope(source: &str) -> &'static str {
 /// 无可见 skill（全部被 `disable-model-invocation` 过滤或目录为空）时返回 `None`，
 /// 调用方据此保持 `SessionOptions.skills_prompt` 为 None、不污染 prompt。
 fn format_loaded_skills(options: LoadSkillsOptions) -> Option<String> {
-    let result = load_skills(options);
+    let mut result = load_skills(options);
+    let disabled = read_skill_enabled_map();
+    for skill in &mut result.skills {
+        if disabled.get(&format!("{SKILL_CONFIG_PREFIX}{}", skill.name)) == Some(&false) {
+            skill.disable_model_invocation = true;
+        }
+    }
     let prompt = format_skills_for_prompt(&result.skills);
     if prompt.trim().is_empty() {
         None
@@ -167,12 +195,22 @@ pub fn build_skills_prompt(repo_path: &Path) -> Option<String> {
 
 /// 列出 pi 目录下的全部已安装 skill（project + global）。
 fn collect_pi_skills(repo_path: &str) -> Vec<AgentInstalledSkill> {
-    let result = load_skills(load_skills_options(Path::new(repo_path)));
+    let mut result = load_skills(load_skills_options(Path::new(repo_path)));
+    let disabled = read_skill_enabled_map();
     let source_group_map = load_agent_skill_source_groups(repo_path);
     result
         .skills
-        .iter()
+        .iter_mut()
         .map(|skill| {
+            let config_key = format!("{SKILL_CONFIG_PREFIX}{}", skill.name);
+            if disabled.get(&config_key) == Some(&false) {
+                skill.disable_model_invocation = true;
+            }
+            // 开关状态只反映用户配置覆盖；frontmatter 自带的
+            // `disable-model-invocation` 是作者/上游写入的标记，
+            // 不能反向覆盖用户的启用选择，否则已启用的 skill 会
+            // 永远显示 OFF 且无法点开。
+            let user_enabled = disabled.get(&config_key) != Some(&false);
             let base_dir = skill.base_dir.display().to_string();
             AgentInstalledSkill {
                 name: skill.name.clone(),
@@ -182,6 +220,7 @@ fn collect_pi_skills(repo_path: &str) -> Vec<AgentInstalledSkill> {
                 scope: pi_source_to_scope(&skill.source).to_string(),
                 source: skill.source.clone(),
                 disable_model_invocation: skill.disable_model_invocation,
+                enabled: user_enabled,
                 agents: vec!["pi".to_string()],
                 source_group: source_group_map.get(&base_dir).cloned().unwrap_or_default(),
             }

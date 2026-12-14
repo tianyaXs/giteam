@@ -5,6 +5,8 @@ import {
   rescheduleOccurrence,
   tasksToCalendarEvents,
   dateForWeekDay,
+  formatOnceAtTime,
+  formatScheduleLabel,
 } from "../src/lib/automationCalendar.ts";
 
 function dailyTask(overrides = []) {
@@ -94,4 +96,23 @@ test("same-day hour change only moves that occurrence", () => {
   assert.equal(wedCard.hour, 15);
   assert.ok(wedCard.originDate);
   assert.ok(events.filter((e) => e.day !== wed).every((e) => e.hour === 10));
+});
+
+test("once_at time formats to friendly relative dates", () => {
+  const now = new Date(2026, 11, 10, 12, 0); // 2026-12-10 12:00 本地
+  assert.equal(formatOnceAtTime("2026-12-10T16:00", now), "今天 16:00");
+  assert.equal(formatOnceAtTime("2026-12-11T09:05", now), "明天 09:05");
+  assert.equal(formatOnceAtTime("2026-12-09T08:00", now), "昨天 08:00");
+  assert.equal(formatOnceAtTime("2026-12-12T16:00", now), "12月12日 16:00");
+  assert.equal(formatOnceAtTime("2027-01-05T08:30", now), "2027年1月5日 08:30");
+  // 非法输入原样返回，不抛错
+  assert.equal(formatOnceAtTime("not-a-date", now), "not-a-date");
+});
+
+test("schedule label for once_at reads 单次 with friendly time", () => {
+  const now = new Date(2026, 11, 10, 12, 0);
+  const task = { scheduleKind: "once_at", scheduleExpr: "2026-12-10T16:00" };
+  assert.equal(formatScheduleLabel(task, now), "单次 · 今天 16:00");
+  const intervalTask = { scheduleKind: "interval", scheduleExpr: "86400" };
+  assert.equal(formatScheduleLabel(intervalTask), "每 24 小时");
 });

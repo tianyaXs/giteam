@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -79,7 +79,9 @@ impl InteractionRisk {
             // 资产图谱三件套：只读 SQLite，无副作用。
             | "asset_context" | "asset_search" | "asset_precedents"
             // read_xlsx/read_docx/read_pptx：只读文档，无副作用（write_* 落 Write 走审批）。
-            | "read_xlsx" | "read_docx" | "read_pptx" => Self::Read,
+            | "read_xlsx" | "read_docx" | "read_pptx"
+            // system_check：提醒系统 agent 做本地检查（无副作用，消息由系统层发）。
+            | "system_check" => Self::Read,
             "bash" | "kill_shell" => Self::Execute,
             "web_fetch" | "web_search" | "browser_use" => Self::Network,
             "computer_use" => Self::System,
@@ -380,15 +382,120 @@ struct PendingInteraction {
 
 /// 服务级 pending 注册表。ID 为不可预测随机值（uuid v4），
 /// pending 绑定 session/run/tool call；map 原子移除保证首个回复胜出。
+///
+/// pending 只活在进程内（绑活 run 的 oneshot 通道），落盘的语义是
+/// 「中断记录」而非「可恢复审批」：进程退出时未裁决的 pending 写入
+/// `stale` 列表，重启后经 [`Self::configure_persist`] 读回，供看板
+/// 提示「上次退出有未处理审批、对应会话已中断」，不伪装成可回复卡片。
 #[derive(Default)]
 pub struct InteractionStore {
     pending: Mutex<HashMap<String, PendingInteraction>>,
+    /// 中断记录（上次进程退出时的未决审批）。
+    stale: Mutex<Vec<AgentInteraction>>,
+    /// 持久化文件路径；未配置（单测等）时不写盘。
+    persist_path: OnceLock<PathBuf>,
 }
+
+/// 落盘文件结构：stale = 重启前残留，live = 当前进程待裁决。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedInteractions {
+    schema_version: u32,
+    stale: Vec<AgentInteraction>,
+    live: Vec<AgentInteraction>,
+}
+
+const PERSIST_SCHEMA_VERSION: u32 = 1;
 
 impl InteractionStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 配置持久化路径并回收上次进程的中断记录。
+    ///
+    /// 启动时磁盘上既有文件中的全部条目（无论当时的 stale/live）都已无
+    /// 对应 run，一律转为 stale；随后立即以当前内存状态（live 通常为空）
+    /// 重写文件，保证磁盘语义 = 当前进程认知。
+    pub fn configure_persist(&self, path: PathBuf) {
+        if self.persist_path.set(path).is_err() {
+            return;
+        }
+        let recovered = self.read_persist_file();
+        if recovered.is_empty() {
+            return;
+        }
+        if let Ok(mut stale) = self.stale.lock() {
+            stale.extend(recovered);
+        }
+        self.persist_snapshot();
+    }
+
+    fn read_persist_file(&self) -> Vec<AgentInteraction> {
+        let Some(path) = self.persist_path.get() else {
+            return Vec::new();
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        match serde_json::from_str::<PersistedInteractions>(&raw) {
+            Ok(parsed) => {
+                let mut all = parsed.stale;
+                all.extend(parsed.live);
+                all
+            }
+            // 损坏文件不阻塞启动：丢弃即可，下次快照写入会覆盖。
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 全量重写持久化文件（pending/stale 条目都很少，全量写最简单且无对账）。
+    /// 临时文件 + 原子 rename，失败静默（记录缺失只影响看板提示）。
+    fn persist_snapshot(&self) {
+        let Some(path) = self.persist_path.get() else {
+            return;
+        };
+        let live = self.pending.lock().map_or_else(
+            |_| Vec::new(),
+            |pending| {
+                let mut items: Vec<AgentInteraction> =
+                    pending.values().map(|entry| entry.interaction.clone()).collect();
+                items.sort_by(|a, b| interaction_created_at(a).cmp(&interaction_created_at(b)));
+                items
+            },
+        );
+        let stale = self
+            .stale
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone());
+        let payload = PersistedInteractions {
+            schema_version: PERSIST_SCHEMA_VERSION,
+            stale,
+            live,
+        };
+        let Ok(json) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    /// 中断记录（重启前未决审批），供看板「上次会话中断」提示。
+    #[must_use]
+    pub fn list_stale(&self) -> Vec<AgentInteraction> {
+        self.stale
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    /// 清除全部中断记录（用户看过后手动清除）。
+    pub fn clear_stale(&self) {
+        if let Ok(mut stale) = self.stale.lock() {
+            stale.clear();
+        }
+        self.persist_snapshot();
     }
 
     /// 登记 pending，发布 requested 事件，阻塞等待回复/超时。
@@ -414,6 +521,7 @@ impl InteractionStore {
                 },
             );
         }
+        self.persist_snapshot();
         context.publish(AgentEvent::InteractionRequested { interaction });
 
         let watchdog = Arc::clone(self);
@@ -603,10 +711,22 @@ impl InteractionStore {
     }
 
     fn take_pending(&self, id: &str) -> Option<PendingInteraction> {
-        self.pending
+        let removed = self
+            .pending
             .lock()
             .ok()
-            .and_then(|mut pending| pending.remove(id))
+            .and_then(|mut pending| pending.remove(id));
+        if removed.is_some() {
+            self.persist_snapshot();
+        }
+        removed
+    }
+}
+
+fn interaction_created_at(interaction: &AgentInteraction) -> u64 {
+    match interaction {
+        AgentInteraction::Permission { created_at_ms, .. }
+        | AgentInteraction::Question { created_at_ms, .. } => *created_at_ms,
     }
 }
 
@@ -1036,5 +1156,67 @@ mod tests {
             });
         assert_eq!(envelope.schema_version, AGENT_EVENT_SCHEMA_VERSION);
         assert_eq!(envelope.run_id.as_deref(), Some("r1"));
+    }
+
+    /// 回归：磁盘残留 pending 重启后全部转为 stale（不可回复的中断记录），
+    /// 新进程裁决 pending 时 live 清空但 stale 保留。
+    #[test]
+    fn persist_recovers_stale_and_tracks_live() {
+        let dir = std::env::temp_dir().join(format!("giteam-interactions-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("interactions-pending.json");
+        let cleanup = || {
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        // 上一进程残留：一个 live 条目。
+        let leftover = PersistedInteractions {
+            schema_version: PERSIST_SCHEMA_VERSION,
+            stale: Vec::new(),
+            live: vec![permission("int-stale", "s-old", "r-old")],
+        };
+        std::fs::write(&path, serde_json::to_string(&leftover).expect("serialize"))
+            .expect("write leftover");
+
+        // 新进程启动：磁盘条目转 stale。
+        let store = InteractionStore::new();
+        store.configure_persist(path.clone());
+        let stale = store.list_stale();
+        assert_eq!(stale.len(), 1);
+        assert!(matches!(&stale[0], AgentInteraction::Permission { id, .. } if id == "int-stale"));
+
+        // 新 pending 出现：写盘保留 stale，live 记录当前条目。
+        let store = Arc::new(store);
+        let (context, _rx) = test_context("s1", "r1");
+        let store_for_request = Arc::clone(&store);
+        let context_for_request = context.clone();
+        let waiter = thread::spawn(move || {
+            futures::executor::block_on(store_for_request.request(
+                permission("int-live", "s1", "r1"),
+                &context_for_request,
+                Duration::from_secs(60),
+            ))
+        });
+        thread::sleep(Duration::from_millis(50));
+        let on_disk = std::fs::read_to_string(&path).expect("read persisted file");
+        let parsed: PersistedInteractions =
+            serde_json::from_str(&on_disk).expect("parse persisted file");
+        assert_eq!(parsed.live.len(), 1);
+        assert!(matches!(&parsed.live[0], AgentInteraction::Permission { id, .. } if id == "int-live"));
+        assert_eq!(parsed.stale.len(), 1);
+
+        // 裁决后 live 清空、stale 仍在；清除后 stale 也清空。
+        let _ = store.reply("int-live", AgentInteractionReply::Once);
+        let _ = waiter.join();
+        let parsed: PersistedInteractions =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        assert!(parsed.live.is_empty());
+        assert_eq!(parsed.stale.len(), 1);
+        store.clear_stale();
+        let parsed: PersistedInteractions =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        assert!(parsed.stale.is_empty());
+        assert!(store.list_stale().is_empty());
+        cleanup();
     }
 }

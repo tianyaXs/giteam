@@ -1,11 +1,14 @@
-import { motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import QRCode from "qrcode";
-import type { CSSProperties, ReactNode } from "react";
-import { Component, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, ReactNode, RefObject } from "react";
+import { Component, Fragment, lazy, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, Profiler } from "react";
+import { FileDiff, SquareTerminal } from "lucide-react";
+import { AgentSessionLoadGate } from "./lib/agent/sessionHydrationGate";
 import { flushSync } from "react-dom";
 import { REMOTE_REPO_MODULE_ENABLED } from "./lib/featureFlags";
 import {
   PINNED_RIGHT_PANE_TAB,
+  RIGHT_PANE_TAB_ORDER,
   ShellPanelToggle,
   type OptionalRightPaneTab,
   type RightPaneTab,
@@ -14,8 +17,11 @@ import { GitChangesPanel } from "./components/git/GitChangesPanel";
 import { GitTreeTopologyPanel } from "./components/git/GitTreeTopologyPanel";
 import {
   CloseIcon,
-  ArrowDownIcon
+  ArrowDownIcon,
+  PlusIcon
 } from "./components/icons";
+import { ShimmerText } from "./components/transitions/ShimmerText";
+import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from "./components/ui/resizable";
 import { AgentApiDialog } from "./components/agent/AgentApiDialog";
 import { AddProjectDialog } from "./components/AddProjectDialog";
 import { AgentAuthDialog } from "./components/agent/AgentAuthDialog";
@@ -59,13 +65,12 @@ import {
   SettingsDialog,
   PluginsSettingsSection,
   getSettingsText,
+  useLenisWheelInertia,
   type GeneralSettingsDraft,
-  type PluginsTabId,
 } from "./components/settings/SettingsDialog";
 import { IdleDroplets } from "./components/IdleDroplets";
-import { DesktopSidebar } from "./components/sidebar/DesktopSidebar";
+import { DesktopSidebar, type SidebarActions, type SidebarSessionMaps } from "./components/sidebar/DesktopSidebar";
 import { GiteamFluidNav, type GiteamNavId } from "./components/nav/GiteamFluidNav";
-import { LocalReposOverview } from "./components/nav/LocalReposOverview";
 import { RightSidebar, RightSidebarPanel } from "./components/sidebar/RightSidebar";
 import { RemoteRepoCatalog } from "./components/remote-repo/RemoteRepoCatalog";
 import { RemoteRepoCodeResourcePanel } from "./components/remote-repo/RemoteRepoCodeResourcePanel";
@@ -88,7 +93,11 @@ import {
 } from "./components/remote-repo/remoteRepoServiceSettings";
 import { RemoteRepoFormDialog, RemoteRepoRemoveDialog, type RemoteRepoFormValues } from "./components/remote-repo/RemoteRepoDialogs";
 import { RemoteRepoOverview } from "./components/remote-repo/RemoteRepoOverview";
-import { TerminalPanel } from "./components/terminal/TerminalPanel";
+// 懒加载（同 GitChangesPanel/MonacoDiffViewer 先例）：xterm 及其 addon 约 300KB+
+// minified,静态导入会把终端实现拖进首屏主包;首访终端 tab 时才拉取对应 chunk。
+const TerminalPanel = lazy(() =>
+  import("./components/terminal/TerminalPanel").then((module) => ({ default: module.TerminalPanel }))
+);
 import {
   AlertDialog,
   AlertDialogAction,
@@ -171,6 +180,8 @@ import {
   markRuntimeReady,
   setRuntimeSetupDismissed
 } from "./lib/desktopPreferences";
+import type { DesktopTheme } from "./lib/desktopPreferences";
+import type { AgentToolFileTarget } from "./components/agent/AgentExecutionPartView";
 import { explainCommit, explainCommitShort } from "./lib/entireAdapter";
 import { parseExplainCommit } from "./lib/explainParser";
 import {
@@ -178,8 +189,10 @@ import {
   loadGeneralSettings,
   playSettingsTone,
   saveGeneralSettings,
-  showSettingsNotification
+  showSettingsNotification,
+  type AppText
 } from "./lib/generalSettings";
+import { fetchSystemDataDir, runSystemInspect } from "./lib/homeMessages";
 import { useDesktopPet } from "./lib/useDesktopPet";
 import { isWindowsDesktop } from "./lib/desktopPlatform";
 import {
@@ -294,7 +307,9 @@ import {
   dedupeAgentDuplicateTextParts,
   hasVisibleTimelineGroups,
   isPauseFailureText,
+  readAgentTodosFromMessages,
   readAgentTodosFromPart,
+  parseAgentTodoItems,
   toDisplayJson
 } from "./lib/agentParts";
 import {
@@ -360,12 +375,15 @@ import {
 } from "./lib/agentSessions";
 import {
   type AgentSkillInfo,
+  type AgentInstalledSkillGroup,
 } from "./lib/agentSkillData";
+import { setAgentSkillEnabled } from "./lib/agentPluginData";
 import {
   createAgentClient,
   type AgentInteraction,
   type AgentInteractionReply,
   type AgentMessage,
+  type AgentMessagePage,
   type AgentModelInfo,
   type AgentPart,
   type AgentProviderInfo,
@@ -388,6 +406,17 @@ import {
   parseIndexedParentToolCallId
 } from "./lib/subagentRun";
 import { IS_TAURI, invoke, listen } from "./lib/platform";
+import { ONBOARDING_APPEND_SYSTEM_PROMPT, ONBOARDING_FIRST_QUESTION } from "./components/onboarding/prompt";
+import { isDefaultModelConfigured } from "./lib/onboardingGate";
+import type { OnboardingProfile } from "./lib/onboarding";
+import { useOnboardingFlow } from "./lib/onboardingFlow";
+import { OnboardingInterviewView } from "./components/onboarding/OnboardingInterviewView";
+import { OnboardingHomeSpace } from "./components/onboarding/OnboardingHomeSpace";
+import { OnboardingModelSetup } from "./components/onboarding/OnboardingModelSetup";
+import { EMPTY_PROFILE, onboardingGetProfile } from "./lib/onboarding";
+import { DashboardBoard } from "./components/homeCards/DashboardBoard";
+import type { HomeWorkspaceRepo } from "./components/homeCards/types";
+import type { DashboardSession } from "./lib/dashboard";
 import { runReviewForCommit } from "./lib/reviewOrchestrator";
 import {
   addRepository,
@@ -527,6 +556,9 @@ const EMPTY_GIT_IDENTITY: GitUserIdentity = {
   email: ""
 };
 
+/** 无 manifest 会话的共享空引用：`|| {}` 逐渲染新对象会把 AgentMessageStream 的 memo 击穿。 */
+const EMPTY_TURN_MANIFEST: Record<number, TurnManifestEntry> = {};
+
 const EMPTY_WORKTREE_FILE_CONTENT: GitWorktreeFileContent = {
   original: "",
   modified: "",
@@ -549,15 +581,500 @@ const SPLASH_MIN_DISPLAY_MS = 600;
 /** 启动屏兜底时长：启动链路挂起时强制放行，避免永久遮挡界面。 */
 const SPLASH_MAX_DISPLAY_MS = 8000;
 const AGENT_MODEL_VIS_KEY = "giteam.agent.model-visibility.v1";
+/** 「初次相识」收起偏好：收起过 → 冷启动直接落卡；内容纸展开时清零。 */
+const FIRST_MEET_COLLAPSED_KEY = "giteam.firstMeet.collapsed.v1";
+/** 首页认识档案行折叠偏好：关过一次就不再自动出现。 */
+const PROFILE_STRIP_COLLAPSED_KEY = "giteam.home.profileStripCollapsed.v1";
 const AGENT_MODEL_ENABLE_KEY = "giteam.agent.model-enabled.v1";
 const AGENT_MODEL_SELECTION_KEY = "giteam.agent.model-selection.v2";
 const AGENT_SESSION_PAGE_SIZE = 3;
 const AGENT_SIDEBAR_SESSION_POLL_MS = 45000;
 const AGENT_BOOTSTRAP_RETRY_DELAYS_MS = [400, 1200, 2500, 4500, 8000];
 const AGENT_INITIAL_MESSAGE_FETCH_LIMIT = 80;
-const AGENT_OLDER_MESSAGE_FETCH_LIMIT = 8;
+// 真分页(DSH 控基数):首载只取尾页,翻页按 before 游标推进。页大小取 50:
+// 每次翻页 Rust 侧都要整史重读(pi API 无分页),页太小会放大整读次数。
+const AGENT_OLDER_MESSAGE_FETCH_LIMIT = 50;
+const AGENT_INITIAL_MESSAGE_PAGE_LIMIT = 50;
+/** 同屏多会话面板上限：超过后消息流（Lenis+全量 DOM）与并行流式的开销不再值得。 */
+const AGENT_PANEL_MAX = 4;
+
+// ── 多面板列布局（两层结构：横排列数组 × 列内纵向面板栈，VS Code 编辑器组同款）──
+// 支持任意横竖组合：1×N / 2×2 / 1+3 / T 形等。dock 落点与指示框所见一致：
+// 拖到目标左/右半=插入它同排（新列），上/下半=插入它同列的正上/正下方（等宽）。
+
+type AgentPanelSlot = { col: number; row: number };
+/** dock 落点（dockview 同款规则）：四周边缘带=变换布局（left/right=目标列旁新列，
+ * top/bottom=目标列内目标面板上/下方等宽插入）；中央区=swap 交换两格；
+ * 拖到源面板自己=无指示、无操作。 */
+type AgentDockZone = "left" | "right" | "top" | "bottom" | "swap";
+
+/** 列优先扁平序（列0自上而下 → 列1…；与 focusedAgentPanelIndexRef 的 index 语义一致）。 */
+function flatAgentPanelColumns(columns: string[][]): string[] {
+  return columns.flat();
+}
+
+/** 列模型不变量：列内去重、删空列；草稿唯一性由调用方维护。 */
+function normalizeAgentPanelColumns(columns: string[][]): string[][] {
+  return columns.map((col) => Array.from(new Set(col))).filter((col) => col.length > 0);
+}
+
+/** 扁平 index（列优先）→ 槽位；越界返回 null。 */
+function agentPanelSlotAtFlatIndex(columns: string[][], flatIdx: number): AgentPanelSlot | null {
+  let acc = 0;
+  for (let c = 0; c < columns.length; c += 1) {
+    const len = columns[c].length;
+    if (flatIdx < acc + len) return { col: c, row: flatIdx - acc };
+    acc += len;
+  }
+  return null;
+}
+
+/** 拖拽停靠：源面板出列（空列删）后落到目标槽位的 zone。纯函数。
+ * left/right=目标列左/右插新列；top/bottom=目标列内、目标面板上/下插入（等宽）；
+ * swap=源/目标两格互换（行结构不变）。 */
+function dockAgentPanelColumns(
+  columns: string[][],
+  srcSid: string,
+  dstSlot: AgentPanelSlot,
+  zone: AgentDockZone
+): string[][] {
+  const src = srcSid.trim();
+  const dstCol = columns[dstSlot.col];
+  const dst = dstCol ? dstCol[dstSlot.row] : undefined;
+  if (dst === undefined) return normalizeAgentPanelColumns(columns);
+  if (zone === "swap") {
+    if (dst === src) return normalizeAgentPanelColumns(columns);
+    return normalizeAgentPanelColumns(
+      columns.map((col) =>
+        col.map((sid) => (sid === src ? dst : sid === dst ? src : sid))
+      )
+    );
+  }
+  // 源出列（空列删）；目标以 sid 重新定位（列号可能因删空列偏移）。
+  const withoutSrc: string[][] = [];
+  for (const col of columns) {
+    const nextCol = col.filter((sid) => sid !== src);
+    if (nextCol.length > 0) withoutSrc.push(nextCol);
+  }
+  const dstColIdx = withoutSrc.findIndex((col) => col.includes(dst));
+  if (dstColIdx < 0) {
+    withoutSrc.push([src]);
+    return normalizeAgentPanelColumns(withoutSrc);
+  }
+  const dstRowIdx = withoutSrc[dstColIdx].indexOf(dst);
+  const next = [...withoutSrc];
+  if (zone === "left" || zone === "right") {
+    next.splice(zone === "left" ? dstColIdx : dstColIdx + 1, 0, [src]);
+  } else {
+    const colCopy = [...next[dstColIdx]];
+    colCopy.splice(zone === "top" ? dstRowIdx : dstRowIdx + 1, 0, src);
+    next[dstColIdx] = colCopy;
+  }
+  return normalizeAgentPanelColumns(next);
+}
+
+/** 拖拽开始时一次快照全部面板 rect（dnd-kit 同款 shape 注册：拖动中零 DOM 读、零强制 layout）。 */
+function snapshotAgentPanelRects(): Array<{ slot: AgentPanelSlot; rect: DOMRect }> {
+  const out: Array<{ slot: AgentPanelSlot; rect: DOMRect }> = [];
+  const nodes = document.querySelectorAll<HTMLElement>("[data-agent-panel-slot]");
+  for (const node of nodes) {
+    const row = Number(node.dataset.agentPanelRow);
+    const col = Number(node.dataset.agentPanelCol);
+    if (!Number.isFinite(row) || !Number.isFinite(col)) continue;
+    out.push({ slot: { row, col }, rect: node.getBoundingClientRect() });
+  }
+  return out;
+}
+
+/** 落点探测（纯数学，输入为拖拽开始时的 rect 快照）。dockview
+ * calculateQuadrantAsPercentage 同款规则：四周 25% 边缘带=dock 四向，
+ * 中央区=swap 交换；命中源面板自己=返回 null（无指示、松手无操作）。 */
+function agentPanelHitFromRects(
+  rects: Array<{ slot: AgentPanelSlot; rect: DOMRect }>,
+  x: number,
+  y: number,
+  srcSlot: AgentPanelSlot | null
+): { slot: AgentPanelSlot; zone: AgentDockZone } | null {
+  for (const { slot, rect } of rects) {
+    if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;
+    if (srcSlot && slot.col === srcSlot.col && slot.row === srcSlot.row) return null;
+    const xp = ((x - rect.left) / rect.width) * 100;
+    const yp = ((y - rect.top) / rect.height) * 100;
+    if (xp < 25) return { slot, zone: "left" };
+    if (xp > 75) return { slot, zone: "right" };
+    if (yp < 25) return { slot, zone: "top" };
+    if (yp > 75) return { slot, zone: "bottom" };
+    return { slot, zone: "swap" };
+  }
+  return null;
+}
+
+/** 窄/矮目标边缘带判定退化的宽度下界（dockview SMALL_WIDTH/HEIGHT_BOUNDARY 同款）：
+ * 半区框在 <100px 的目标上窄到不可辨，改画贴边 4px 细条。 */
+const AGENT_PANEL_HINT_SMALL_EDGE = 100;
+
+/** 落点指示框直写（fixed 定位跟随快照 rect；hit=null 时隐藏）。 */
+function positionAgentPanelDropHint(
+  hint: HTMLDivElement | null,
+  hit: { slot: AgentPanelSlot; zone: AgentDockZone } | null,
+  rects: Array<{ slot: AgentPanelSlot; rect: DOMRect }>
+) {
+  if (!hint) return;
+  const entry = hit
+    ? rects.find((r) => r.slot.row === hit.slot.row && r.slot.col === hit.slot.col)
+    : null;
+  if (!hit || !entry) {
+    hint.style.opacity = "0";
+    return;
+  }
+  const { rect } = entry;
+  const pad = 4;
+  let left = rect.left + pad;
+  let top = rect.top + pad;
+  let width = rect.width - pad * 2;
+  let height = rect.height - pad * 2;
+  if (hit.zone === "left" || hit.zone === "right") {
+    if (rect.width < AGENT_PANEL_HINT_SMALL_EDGE) {
+      width = 4;
+      if (hit.zone === "right") left = rect.right - 4;
+    } else {
+      width = rect.width / 2 - pad - 2;
+      if (hit.zone === "right") left = rect.left + rect.width / 2 + 2;
+    }
+  } else if (hit.zone === "top" || hit.zone === "bottom") {
+    if (rect.height < AGENT_PANEL_HINT_SMALL_EDGE) {
+      height = 4;
+      if (hit.zone === "bottom") top = rect.bottom - 4;
+    } else {
+      height = rect.height / 2 - pad - 2;
+      if (hit.zone === "bottom") top = rect.top + rect.height / 2 + 2;
+    }
+  }
+  hint.style.left = `${left}px`;
+  hint.style.top = `${top}px`;
+  hint.style.width = `${width}px`;
+  hint.style.height = `${height}px`;
+  hint.style.opacity = "1";
+}
+
+/** 拖拽幽灵（dockview PointerGhost 同款）：克隆面板头跟随指针，让「拖的是什么」可感知。
+ * fixed + translate3d 逐帧直写（GPU 合成零 layout），pointer-events:none 不拦截落点命中。 */
+function startAgentPanelDragGhost(source: HTMLElement, clientX: number, clientY: number): HTMLDivElement {
+  const ghost = source.cloneNode(true) as HTMLDivElement;
+  ghost.setAttribute("aria-hidden", "true");
+  ghost.style.position = "fixed";
+  ghost.style.left = "0px";
+  ghost.style.top = "0px";
+  ghost.style.width = `${source.getBoundingClientRect().width}px`;
+  ghost.style.pointerEvents = "none";
+  ghost.style.opacity = "0.9";
+  ghost.style.zIndex = "3001";
+  ghost.style.willChange = "transform";
+  ghost.style.background = "var(--popover)";
+  ghost.style.border = "1px solid var(--border)";
+  ghost.style.borderRadius = "10px";
+  ghost.style.boxShadow = "var(--gt-shadow-3, 0 8px 24px rgba(0,0,0,0.25))";
+  ghost.style.transform = `translate3d(${clientX + 14}px, ${clientY + 14}px, 0)`;
+  document.body.appendChild(ghost);
+  return ghost;
+}
+
+/** 拖拽终止清理（pointerup / pointercancel / Escape 三路共用，DRY）：
+ * 移除幽灵与 Escape 监听、按需恢复全局样式、隐藏指示框。 */
+function abortAgentPanelDrag(
+  drag: {
+    started: boolean;
+    ghost: HTMLDivElement | null;
+    escapeHandler: ((event: KeyboardEvent) => void) | null;
+  } | null,
+  hint: HTMLElement | null
+) {
+  if (drag?.escapeHandler) window.removeEventListener("keydown", drag.escapeHandler);
+  drag?.ghost?.remove();
+  if (drag?.started) setPanelDragGlobalStyles(false);
+  if (hint) hint.style.opacity = "0";
+}
+
+/** 拖拽期全局样式（dnd-kit DRAG_STYLES 同款）：禁选文本 + 抓手光标。
+ * pointer capture 只重定向事件目标，不阻止浏览器默认的文本选择——
+ * 不禁选的话拖拽把手会顺带划出大片选区（用户实测「总是会选中文本」）。 */
+function setPanelDragGlobalStyles(on: boolean) {
+  const root = document.documentElement;
+  const body = document.body;
+  if (on) {
+    root.style.userSelect = "none";
+    root.style.webkitUserSelect = "none";
+    root.dataset.panelDragging = "true";
+    body.style.cursor = "grabbing";
+  } else {
+    root.style.userSelect = "";
+    root.style.webkitUserSelect = "";
+    delete root.dataset.panelDragging;
+    body.style.cursor = "";
+  }
+}
+
+// ── 多面板派生辅助（纯函数，聚焦面板 memo 与每面板视图共用） ────────────────
+
+type AgentRenderVisibilityMaps = {
+  streamingId: string;
+  running: boolean;
+  serverMessageIdByLocalId: Record<string, string>;
+  livePartsByServerMessageId: Record<string, AgentDetailedPart[]>;
+  detailsByMessageId: Record<string, AgentDetailedMessage | null>;
+  detailsLoadingByMessageId: Record<string, boolean>;
+};
+
+/** 消息可见性过滤（原 agentRenderedMessages 逻辑；多面板逐会话复用）。 */
+function filterAgentRenderedMessages(
+  visible: AgentChatMessage[],
+  maps: AgentRenderVisibilityMaps
+): AgentChatMessage[] {
+  return visible.filter((msg) => {
+    if (msg.role !== "assistant") return true;
+    if (msg.error?.trim() || /^Run failed\s*\n/i.test(msg.content || "")) return true;
+    if ((msg.content || "").trim()) return true;
+    const mappedServerMid = (maps.serverMessageIdByLocalId[msg.id] || "").trim();
+    const liveParts =
+      (mappedServerMid && (maps.livePartsByServerMessageId[mappedServerMid] || []))
+      || maps.livePartsByServerMessageId[msg.id]
+      || [];
+    if (liveParts.length > 0) return true;
+    const detail = maps.detailsByMessageId[msg.id] || (mappedServerMid ? maps.detailsByMessageId[mappedServerMid] : undefined);
+    const loading = maps.detailsLoadingByMessageId[msg.id] || (mappedServerMid ? maps.detailsLoadingByMessageId[mappedServerMid] : false);
+    if (detail === undefined || loading) return true;
+    // 保留：当前正在流式输出的消息，或已经有内容的非流式消息
+    if (msg.id === maps.streamingId && maps.running) return true;
+    // 新增：如果消息有 detail.parts 内容，也保留（避免流式结束后短暂消失）
+    if (detail && Array.isArray(detail.parts) && detail.parts.length > 0) return true;
+    return false;
+  });
+}
+
+/** keyed 缓存：messages 数组与四个 map 引用全等时直接复用上次结果（同引用）。
+ *  view 构造每轮对所有面板调用，未变面板必须拿到同引用，否则下游 stream 的整条
+ *  派生链（行组装/回合合并）会因 deps 失效每轮全量重算——多面板切会话卡的主源。
+ *  键=visible 数组引用，不同会话天然区分；map 对象是 App state，更新即换引用，不会脏。 */
+const agentRenderedMessagesCache = new WeakMap<
+  AgentChatMessage[],
+  { maps: AgentRenderVisibilityMaps; result: AgentChatMessage[] }
+>();
+function filterAgentRenderedMessagesCached(
+  visible: AgentChatMessage[],
+  maps: AgentRenderVisibilityMaps
+): AgentChatMessage[] {
+  const hit = agentRenderedMessagesCache.get(visible);
+  if (
+    hit
+    && hit.maps.serverMessageIdByLocalId === maps.serverMessageIdByLocalId
+    && hit.maps.livePartsByServerMessageId === maps.livePartsByServerMessageId
+    && hit.maps.detailsByMessageId === maps.detailsByMessageId
+    && hit.maps.detailsLoadingByMessageId === maps.detailsLoadingByMessageId
+    && hit.maps.streamingId === maps.streamingId
+    && hit.maps.running === maps.running
+  ) {
+    return hit.result;
+  }
+  const result = filterAgentRenderedMessages(visible, maps);
+  agentRenderedMessagesCache.set(visible, { maps, result });
+  return result;
+}
+
+/** 最近一次 assistant usage 与分类占用（逐会话扫描，多面板复用）。 */
+function scanAgentSessionUsage(session: AgentChatSession | null): {
+  usage: AgentChatMessage["usage"] | null;
+  breakdown: AgentChatMessage["contextBreakdown"] | null;
+} {
+  if (!session) return { usage: null, breakdown: null };
+  const messages = session.messages;
+  let usage: AgentChatMessage["usage"] | null = null;
+  let breakdown: AgentChatMessage["contextBreakdown"] | null = null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (!usage && messages[i].usage) usage = messages[i].usage;
+    if (!breakdown && messages[i].contextBreakdown) breakdown = messages[i].contextBreakdown;
+    if (usage && breakdown) break;
+  }
+  return { usage, breakdown };
+}
+
+/** view 派生字段的兜底空引用：`?? []` 逐轮新数组会让 view 快照比对永不命中。 */
+const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_QUESTIONS: QuestionRequest[] = [];
+const EMPTY_AGENT_ATTACHMENTS: AgentAttachment[] = [];
+
+/** keyed 引用缓存：deps 全等（引用比较）时复用上次结果。view 构造每轮对所有面板调用，
+ * 未变面板必须拿到同引用，否则 view 快照比对失败 → 非聚焦面板被迫全量重渲染。 */
+const agentViewDerivedCache = new Map<string, { deps: unknown[]; out: unknown }>();
+function deriveViewField<T>(key: string, deps: unknown[], compute: () => T): T {
+  const hit = agentViewDerivedCache.get(key) as { deps: unknown[]; out: T } | undefined;
+  if (hit && hit.deps.length === deps.length && hit.deps.every((d, i) => d === deps[i])) {
+    return hit.out;
+  }
+  const out = compute();
+  agentViewDerivedCache.set(key, { deps, out });
+  // 会话关闭后的残留条目每键只是一个小数组，超限整体清空即可。
+  if (agentViewDerivedCache.size > 128) agentViewDerivedCache.clear();
+  return out;
+}
+
+/** view 快照逐字段浅比较（字段同构固定）。 */
+function isSamePanelViewShallow(a: AgentSessionPanelView, b: AgentSessionPanelView): boolean {
+  for (const key of Object.keys(b) as (keyof AgentSessionPanelView)[]) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+/** slash 建议按查询串过滤（聚焦面板 memo 与每面板视图共用）。 */
+function filterAgentSlashSuggestions(
+  query: string,
+  builtin: AgentSlashCommand[],
+  custom: AgentSlashCommand[]
+): AgentSlashCommand[] {
+  const all = [...builtin, ...custom];
+  const seen = new Set<string>();
+  return all
+    .filter((cmd) => {
+      const key = cmd.trigger.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return !query || key.includes(query) || cmd.title.toLowerCase().includes(query);
+    });
+}
+
+/** 同屏会话面板的渲染视图（agentPanelViews 逐面板产出）。 */
+type AgentSessionPanelView = {
+  sid: string;
+  session: AgentChatSession | null;
+  isFocused: boolean;
+  isDraft: boolean;
+  busy: boolean;
+  loading: boolean;
+  empty: boolean;
+  messages: AgentChatMessage[];
+  renderedMessages: AgentChatMessage[];
+  streamingAssistantId: string;
+  model: string;
+  thinkingLevel: AgentThinkingLevel;
+  thinkingOptions: AgentThinkingLevel[];
+  agentName: string;
+  permissions: PermissionInteraction[];
+  activeQuestions: QuestionRequest[];
+  staleQuestions: QuestionRequest[];
+  usage: AgentChatMessage["usage"] | undefined;
+  breakdown: AgentChatMessage["contextBreakdown"] | undefined;
+  contextWindow: number | null;
+  workspaceRoot: string;
+  workspaceFileCandidates: string[];
+  workspaceDirectoryCandidates: string[];
+  repoName: string;
+  draftText: string;
+  attachments: AgentAttachment[];
+  showJumpLatest: boolean;
+  stickSignal: number;
+};
+
+/** 审批卡按会话归属过滤（子 agent 卡按 parentSessionId 归到父会话；多面板逐会话复用）。 */
+function filterAgentPermissionInteractions(
+  sid: string,
+  interactions: AgentInteraction[]
+): PermissionInteraction[] {
+  return interactions.filter((item): item is PermissionInteraction => {
+    if (item.kind !== "permission") return false;
+    const withParent = item as PermissionInteraction & { parentSessionId?: string };
+    if (withParent.parentSessionId) return !sid || withParent.parentSessionId === sid;
+    return !sid || item.sessionId === sid;
+  });
+}
+
+/** PR6：从 agentInteractions 的 question kind 派生提问卡片数据（多面板逐会话复用）。 */
+function deriveAgentQuestionRequests(
+  sid: string,
+  interactions: AgentInteraction[],
+  dismissedIds: string[]
+): QuestionRequest[] {
+  const dismissed = new Set(dismissedIds);
+  return interactions
+    .filter((item) => item.kind === "question" && (!sid || item.sessionId === sid))
+    .filter((item) => !dismissed.has(item.id))
+    .map((item): QuestionRequest => {
+      if (item.kind !== "question") return null as unknown as QuestionRequest;
+      return {
+        id: item.id,
+        sessionID: item.sessionId,
+        questions: item.questions.map((q) => ({
+          question: q.question,
+          header: q.header,
+          options: (q.options || []).map((opt) => ({ label: opt.label, description: opt.description })),
+          multiple: q.multiple === true,
+          custom: q.custom !== false,
+        })),
+        tool: { messageID: "", callID: item.toolCallId },
+      };
+    })
+    .filter(Boolean) as QuestionRequest[];
+}
+
+/** 历史消息里仍待回答的 question 工具卡（无实时 interaction 时的兜底；多面板逐会话复用）。 */
+function deriveAgentStaleQuestionRequests(
+  sid: string,
+  visible: AgentChatMessage[],
+  serverMessageIdByLocalId: Record<string, string>,
+  detailsByMessageId: Record<string, AgentDetailedMessage | null>,
+  livePartsByServerMessageId: Record<string, AgentDetailedPart[]>,
+  dismissedIds: string[]
+): QuestionRequest[] {
+  const requests: QuestionRequest[] = [];
+  const seenIds = new Set<string>();
+  const dismissed = new Set(dismissedIds);
+  for (let i = visible.length - 1; i >= 0; i -= 1) {
+    const msg = visible[i];
+    if (msg.role !== "assistant") continue;
+    const serverMid = (serverMessageIdByLocalId[msg.id] || "").trim();
+    const detail = detailsByMessageId[msg.id] || null;
+    const fetchedParts = Array.isArray(detail?.parts) ? (detail.parts as AgentDetailedPart[]) : [];
+    const liveParts = serverMid ? (livePartsByServerMessageId[serverMid] || []) : [];
+    const detailParts = liveParts.length > 0 ? liveParts : fetchedParts;
+    for (let j = detailParts.length - 1; j >= 0; j -= 1) {
+      const part = detailParts[j] as any;
+      // PR6：question 是 pi 原生工具，part 形状为 {type:"toolCall", toolName:"question", status, input:{questions}}。
+      if (String(part?.type || "").trim() !== "toolCall") continue;
+      if (String(part?.toolName || "").trim() !== "question") continue;
+      const status = String(part?.status || "").trim().toLowerCase();
+      // question 等待回答时 part 处于 running（未收到 completed）。
+      if (status !== "running" && status !== "pending" && status !== "deciding") continue;
+      const questions = part?.input?.questions;
+      if (!Array.isArray(questions) || questions.length === 0) continue;
+      const id = `stale-question-${msg.id}-${String(part?.id || j)}`;
+      if (seenIds.has(id) || dismissed.has(id)) continue;
+      seenIds.add(id);
+      requests.push({
+        id,
+        sessionID: sid,
+        questions: questions.map((q: any) => ({
+          question: String(q?.question || "").trim(),
+          header: String(q?.header || "").trim() || undefined,
+          options: Array.isArray(q?.options)
+            ? q.options
+              .map((opt: any) => ({
+                label: String(opt?.label || "").trim(),
+                description: String(opt?.description || "").trim() || undefined,
+              }))
+              .filter((opt: any) => opt.label)
+            : [],
+          multiple: q?.multiple === true,
+          custom: q?.custom !== false,
+        })),
+      });
+    }
+  }
+  return requests;
+}
 // 与 macOS traffic light 视觉中心对齐：x=16 起算三色宽约 54（落在 84px activity 内），折叠钮紧跟侧栏标题区。
 const TITLEBAR_LEFT_TOGGLE_X = 108;
+// 顶部条（单面板标题带 / 多面板最左面板头）给 fixed 开关按钮预留的标题起点（editor 内 px）：
+// 按钮区占窗口 x108~172（=editor 内 24~88），起点 112 留出 24px 呼吸，标题不再被按钮压住开头。
+const AGENT_HEADER_TOGGLE_RESERVED = 112;
 const DRAG_REGION_INTERACTIVE_SELECTOR = [
   "a",
   "button",
@@ -904,13 +1421,60 @@ function buildTaskTimelineFromChildMessages(messages: AgentMessage[]): AgentDeta
  * 冷启动：用 catalog 子会话回填 task 的 childSessionId / timeline。
  * abort 时父 JSONL 往往没有 details.childSessionId，导致 UI 把卡滤空。
  */
+/** 单个子会话拉取的超时：pi 会话锁下子 agent 仍在运行时 getMessages 可能长时间挂起，
+ *  超时降级为「该子卡无 timeline」，绝不让回填无限挂起。不取消底层 IPC（client 层无
+ *  取消通道），只是不再等它。 */
+const CHILD_TIMELINE_TIMEOUT_MS = 20000;
+/** 主历史拉取超时:pi 会话锁/大序列化会让 invoke 长时间不返回,无界 await = inflight
+ *  槽被永久占用 + 「加载会话中」死等(子会话拉取早有 20s 超时同款防线)。 */
+const AGENT_MESSAGES_TIMEOUT_MS = 45_000;
+const AGENT_MESSAGES_RETRY_DELAYS_MS = [8_000, 20_000];
+
+function withTimeout<T>(promise: Promise<T>, ms: number, tag: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(`${tag} timeout ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        window.clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+/** in-flight 回填去重：同一父会话的回填全局只跑一份——快速切走再切回时复用进行中的
+ *  回填，不重复起实例（重复拉全部子会话 = 重复 IPC + promise 堆积）。完成/超时即摘除：
+ *  下次进入重新回填（子会话 timeline 可能已更新），挂死的请求也不会永久占位。 */
+const agentTaskHydrationInflight = new Map<string, Promise<Record<string, AgentDetailedMessage>>>();
+
+function hydrateTaskPartsShared(
+  parentSessionId: string,
+  detailsById: Record<string, AgentDetailedMessage>
+): Promise<Record<string, AgentDetailedMessage>> {
+  const hit = agentTaskHydrationInflight.get(parentSessionId);
+  if (hit) return hit;
+  const task = hydrateTaskPartsFromChildSessions(parentSessionId, detailsById).finally(() => {
+    agentTaskHydrationInflight.delete(parentSessionId);
+  });
+  agentTaskHydrationInflight.set(parentSessionId, task);
+  return task;
+}
+
 async function hydrateTaskPartsFromChildSessions(
   parentSessionId: string,
   detailsById: Record<string, AgentDetailedMessage>
 ): Promise<Record<string, AgentDetailedMessage>> {
   let children: AgentSessionSummary[] = [];
   try {
-    children = await agentClient.listChildSessions(parentSessionId);
+    children = await withTimeout(
+      agentClient.listChildSessions(parentSessionId),
+      CHILD_TIMELINE_TIMEOUT_MS,
+      "listChildSessions"
+    );
   } catch {
     return detailsById;
   }
@@ -933,7 +1497,11 @@ async function hydrateTaskPartsFromChildSessions(
     const cached = timelineCache.get(childSessionId);
     if (cached) return cached;
     try {
-      const messages = await agentClient.getMessages(childSessionId);
+      const messages = await withTimeout(
+        agentClient.getMessages(childSessionId),
+        CHILD_TIMELINE_TIMEOUT_MS,
+        "childMessages"
+      );
       const timeline = buildTaskTimelineFromChildMessages(messages);
       timelineCache.set(childSessionId, timeline);
       return timeline;
@@ -942,6 +1510,29 @@ async function hydrateTaskPartsFromChildSessions(
       return [];
     }
   };
+
+  // 两遍式：第一遍同步收集需要的子会话 id，并发拉取（串行在多子会话下时长线性放大，
+  // 一个探索任务可 spawn 多个子 agent）；第二遍组装只读缓存，无 IO。切换会话不阻塞
+  // 本函数——调用方已把它移出消息落地链，这里只影响 timeline 补齐的快慢。
+  const neededChildIds = new Set<string>();
+  for (const detail of Object.values(detailsById)) {
+    const parts = Array.isArray(detail.parts) ? detail.parts : [];
+    for (const part of parts) {
+      if (String((part as { toolName?: string }).toolName || "").trim() !== "task") continue;
+      const toolCallId = String(
+        (part as { toolCallId?: string }).toolCallId || (part as { id?: string }).id || ""
+      ).trim();
+      const child = toolCallId ? byToolCallId.get(toolCallId) : undefined;
+      if (!child) continue;
+      const existingChild = String((part as { childSessionId?: string }).childSessionId || "").trim();
+      const existingTimeline = Array.isArray((part as { timeline?: AgentDetailedPart[] }).timeline)
+        ? (part as { timeline: AgentDetailedPart[] }).timeline
+        : [];
+      const childSessionId = existingChild || String(child.sessionId || "").trim();
+      if (childSessionId && existingTimeline.length === 0) neededChildIds.add(childSessionId);
+    }
+  }
+  await Promise.all(Array.from(neededChildIds, (childSessionId) => loadTimeline(childSessionId)));
 
   const next: Record<string, AgentDetailedMessage> = { ...detailsById };
   for (const [messageId, detail] of Object.entries(detailsById)) {
@@ -968,7 +1559,7 @@ async function hydrateTaskPartsFromChildSessions(
       const childSessionId = existingChild || String(child.sessionId || "").trim();
       let timeline = existingTimeline;
       if (childSessionId && timeline.length === 0) {
-        timeline = await loadTimeline(childSessionId);
+        timeline = timelineCache.get(childSessionId) || [];
       }
       const enriched = enrichTaskToolPart({
         ...part,
@@ -1087,14 +1678,206 @@ function FloatingContextMenu({
   );
 }
 
+/** 消息流全局动作：App 侧 ref 中转的稳定 stub 集（面板无关，身份恒定）。 */
+type AgentPaneStreamActions = {
+  onOpenTurnDiff: (files: TurnModifiedFile[], turnIndex?: number, initialPath?: string) => void;
+  onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
+  onOpenToolFile: (target: AgentToolFileTarget) => void;
+  onOpenBrowserUrl: (url: string) => void;
+  onPreviewImageGroup: (images: Array<{ uri: string; filename?: string }>, index: number) => void;
+  onCopyAttachmentUri: (uri: string) => void;
+};
+
+/** 面板级易变依赖集：每渲染换新引用，AgentPane 内 latest-ref 持有，不进 memo 边界。 */
+type AgentPaneLive = {
+  isFocused: boolean;
+  agentThreadRefBySessionRef: RefObject<Record<string, HTMLDivElement | null>>;
+  agentThreadRef: RefObject<HTMLDivElement | null>;
+  loadOlderAgentHistory: (sid: string) => void;
+  handleAgentAtBottomChange: (atBottom: boolean, sid: string) => void;
+  updateAgentViewportTodos: () => void;
+  clearLocateRequest: () => void;
+  jumpAgentToLatest: (sid: string) => void;
+  setFocusedAgentSession: (sid: string) => void;
+};
+
+type AgentPaneProps = {
+  view: AgentSessionPanelView;
+  compact: boolean;
+  theme: DesktopTheme;
+  appText: AppText;
+  navigatorStyle: "rail" | "sailing";
+  navigatorSide: "left" | "right";
+  navigatorScope: "sent" | "all";
+  rightDrawerOpen: boolean;
+  showSessionProgressBar: boolean;
+  agentSideRailTodos: AgentTodoItem[];
+  agentSideRailTodoProgress: { total: number; done: number; active: AgentTodoItem | null };
+  turnManifest: Record<number, TurnManifestEntry>;
+  serverMessageIdByLocalId: Record<string, string>;
+  detailsByMessageId: Record<string, AgentDetailedMessage | null>;
+  livePartsByServerMessageId: Record<string, AgentDetailedPart[]>;
+  detailsLoadingByMessageId: Record<string, boolean>;
+  detailsErrorByMessageId: Record<string, string>;
+  showReasoningSummaries: boolean;
+  shellToolPartsExpanded: boolean;
+  editToolPartsExpanded: boolean;
+  locateScrollMessageId: string;
+  locateNonce: number;
+  highlightKeyword: string;
+  composer: ReactNode;
+  streamActions: AgentPaneStreamActions;
+  openers: {
+    onOpenWorkspacePath: (path: string, line?: number) => void;
+    onOpenWorkspaceDirectory: (path: string) => void;
+    onOpenLocalDirectory: (absolutePath: string) => void;
+    onOpenAttachment: (uri: string, filename?: string, mime?: string) => void;
+  };
+  live: AgentPaneLive;
+};
+
+/**
+ * 单会话面板。本组件**不 memo**（composer 每渲染新建、AgentChatFrame 无 memo）——
+ * memo 边界是内部的 AgentMessageStream：它的全部 props 中除 5 个 per-pane 回调
+ * （下方 latest-ref 稳定）外引用全部稳定（view 快照/EMPTY manifest/state maps/
+ * streamActions stub/Stable openers），App 因无关 state 全量渲染时消息流子树整体 bail out。
+ */
+function AgentPane(props: AgentPaneProps) {
+  const {
+    view, compact, theme, appText, navigatorStyle, navigatorSide, navigatorScope,
+    rightDrawerOpen, showSessionProgressBar, agentSideRailTodos, agentSideRailTodoProgress,
+    turnManifest, serverMessageIdByLocalId, detailsByMessageId, livePartsByServerMessageId,
+    detailsLoadingByMessageId, detailsErrorByMessageId,
+    showReasoningSummaries, shellToolPartsExpanded, editToolPartsExpanded,
+    locateScrollMessageId, locateNonce, highlightKeyword, composer, streamActions, openers, live,
+  } = props;
+  const liveRef = useRef<AgentPaneLive>(live);
+  liveRef.current = live;
+  const sid = view.sid;
+  // 滚动/定位回调一次性创建，行为读 liveRef（永远最新闭包）——AgentMessageStream 的
+  // memo 浅比较不再被内联箭头击穿。
+  const stable = useMemo(() => ({
+    scrollerRef: (node: HTMLElement | Window | null) => {
+      const hit = node instanceof HTMLDivElement ? node : null;
+      const pane = liveRef.current;
+      pane.agentThreadRefBySessionRef.current[sid || ":draft"] = hit;
+      if (pane.isFocused) pane.agentThreadRef.current = hit;
+    },
+    onStartReached: () => liveRef.current.loadOlderAgentHistory(sid),
+    onAtBottomChange: (atBottom: boolean) => liveRef.current.handleAgentAtBottomChange(atBottom, sid),
+    onRangeChanged: () => {
+      if (liveRef.current.isFocused) requestAnimationFrame(liveRef.current.updateAgentViewportTodos);
+    },
+    onPendingScrollDone: () => {
+      if (liveRef.current.isFocused) liveRef.current.clearLocateRequest();
+    },
+  }), [sid]);
+  return (
+    <div
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background"
+      onWheelCapture={() => {
+        // 滚轮即聚焦：多面板下滚哪个面板，Lenis 惯性就迁移到哪个面板（聚焦切换
+        // 走 source:"panel"，不抢输入框焦点；同面板重复滚轮由内部早退拦下）。
+        if (compact && !view.isFocused) liveRef.current.setFocusedAgentSession(sid);
+      }}
+    >
+      <div className={view.empty ? "flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden" : "flex min-h-0 flex-1 flex-col overflow-hidden"}>
+        <AgentChatFrame
+          empty={view.empty}
+          theme={theme}
+          compact={compact}
+          navigatorStyle={navigatorStyle}
+          navigatorSide={navigatorSide}
+          jumpLatest={
+            !view.empty && view.showJumpLatest ? (
+              <Button
+                className="size-9 rounded-full border border-border/60 bg-card shadow-md"
+                onClick={() => liveRef.current.jumpAgentToLatest(sid)}
+                aria-label="拉到最新"
+                title="拉到最新"
+                variant="ghost"
+                size="icon"
+              >
+                <ArrowDownIcon />
+              </Button>
+            ) : null
+          }
+          stream={(
+            <AgentMessageStream
+              sessionLoading={view.loading}
+              activeSessionId={sid}
+              scrollerRef={stable.scrollerRef}
+              onStartReached={stable.onStartReached}
+              onAtBottomChange={stable.onAtBottomChange}
+              onRangeChanged={stable.onRangeChanged}
+              pendingScrollMessageId={view.isFocused ? locateScrollMessageId : ""}
+              locateNonce={view.isFocused ? locateNonce : 0}
+              onPendingScrollDone={stable.onPendingScrollDone}
+              highlightKeyword={view.isFocused ? highlightKeyword : ""}
+              text={appText}
+              compact={compact}
+              smoothScroll={view.isFocused || !compact}
+              navigatorHidden={rightDrawerOpen || compact}
+              navigatorSide={navigatorSide}
+              navigatorScope={navigatorScope}
+              navigatorStyle={navigatorStyle}
+              stickResetSignal={view.stickSignal}
+              messages={view.messages}
+              renderedMessages={view.renderedMessages}
+              activeStreamingAssistantId={view.streamingAssistantId}
+              turnManifest={turnManifest}
+              onOpenTurnDiff={streamActions.onOpenTurnDiff}
+              activeSessionBusy={view.busy}
+              serverMessageIdByLocalId={serverMessageIdByLocalId}
+              detailsByMessageId={detailsByMessageId}
+              livePartsByServerMessageId={livePartsByServerMessageId}
+              detailsLoadingByMessageId={detailsLoadingByMessageId}
+              detailsErrorByMessageId={detailsErrorByMessageId}
+              showReasoningSummaries={showReasoningSummaries}
+              shellToolPartsExpanded={shellToolPartsExpanded}
+              editToolPartsExpanded={editToolPartsExpanded}
+              workspaceRoot={view.workspaceRoot}
+              workspaceFileCandidates={view.workspaceFileCandidates}
+              workspaceDirectoryCandidates={view.workspaceDirectoryCandidates}
+              onOpenTaskSession={streamActions.onOpenTaskSession}
+              onOpenWorkspacePath={openers.onOpenWorkspacePath}
+              onOpenWorkspaceDirectory={openers.onOpenWorkspaceDirectory}
+              onOpenLocalDirectory={openers.onOpenLocalDirectory}
+              onOpenToolFile={streamActions.onOpenToolFile}
+              onOpenBrowserUrl={streamActions.onOpenBrowserUrl}
+              onPreviewImageGroup={streamActions.onPreviewImageGroup}
+              onCopyAttachmentUri={streamActions.onCopyAttachmentUri}
+              onOpenAttachment={openers.onOpenAttachment}
+            />
+          )}
+          sideRail={!compact && view.isFocused && showSessionProgressBar && agentSideRailTodos.length > 0 ? (state: { collapsed: boolean }) => (
+            <AgentTodoProgressCard
+              todos={agentSideRailTodos}
+              progress={agentSideRailTodoProgress}
+              activeSessionBusy={view.busy}
+              collapsed={state.collapsed}
+            />
+          ) : null}
+          sideRailHidden={rightDrawerOpen}
+          composer={composer}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function App() {
+  // 函数体自计时探针：render body（全部 hook 链 + useMemo 重算 + JSX 构造）的
+  // 直接成本。与 Profiler actualDuration 对比即可拆分「App 本体」vs「子树渲染」
+  // ——body ≈ commit 时长 → 治本只能拆组件；body ≪ commit → 贵的子树可精准治。
+  const renderBodyT0 = performance.now();
   useTauriDragRegions();
   const [theme, toggleTheme] = useDesktopTheme();
   const [pinnedRepoIds, togglePinnedRepo] = usePinnedRepoIds();
   const { uiZoom, codeFontSize, setUiZoom, setCodeFontSize } = useAppearanceFontSize();
   const [agentPreviewImage, setAgentPreviewImage] = useState<{ images: Array<{ uri: string; filename?: string }>; index: number } | null>(null);
   const [settingsInitialSection, setSettingsInitialSection] = useState<"general" | "appearance" | "modules" | "plugins" | "mobile" | "models" | "skillsmp">("general");
-  const [pluginsInitialTab, setPluginsInitialTab] = useState<PluginsTabId>("runtime");
+  const [pluginsInitialTab, setPluginsInitialTab] = useState<string>("runtime");
   const [settingsMobileVisible, setSettingsMobileVisible] = useState(false);
   const [generalSettings, setGeneralSettings] = useState<GeneralSettingsDraft>(() => (
     loadGeneralSettings(GENERAL_SETTINGS_KEY, AGENT_AUTO_ACCEPT_PERMISSIONS_KEY)
@@ -1145,6 +1928,10 @@ export function App() {
 
   const [repos, setRepos] = useState<RepositoryEntry[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<RepositoryEntry | null>(null);
+  // selectedRepo 镜像：导入完成监测等事件闭包需要读最新选中工作区，不依赖渲染快照。
+  const selectedRepoRef = useRef<RepositoryEntry | null>(null);
+  useEffect(() => { selectedRepoRef.current = selectedRepo; }, [selectedRepo]);
+
   const [remoteRepos, setRemoteRepos] = useState<RemoteRepo[]>([]);
   const [remoteRepoBranches, setRemoteRepoBranches] = useState<Record<string, RemoteRepoBranch[]>>({});
   const [remoteRepoBranchErrors, setRemoteRepoBranchErrors] = useState<Record<string, string>>({});
@@ -1226,39 +2013,168 @@ export function App() {
   const [actions, setActions] = useState<ReviewAction[]>([]);
 
   const [detailTab, setDetailTab] = useState<DetailTab>("diff");
-  const [rightPaneTab, setRightPaneTab] = useState<RightPaneTab>(PINNED_RIGHT_PANE_TAB);
+  // 初始无激活页签：右栏第一次展开才落到锚定页签（terminal）。审查/变更不再默认
+  // 展开，git 数据随之只在用户真正打开 git 类页签后加载（gitPaneArmed 门）。
+  const [rightPaneTab, setRightPaneTab] = useState<RightPaneTab | "">("");
+  // 右面板重内容 tab（浏览器/改动/终端/worktree）懒保活：首次打开后常驻挂载，
+  // 切 tab 仅隐藏——浏览器 webview 会话、Monaco diff、xterm 实例不再随切换销毁重建。
+  const [visitedRightTabs, setVisitedRightTabs] = useState<Set<string>>(new Set());
+  // git 面板武装门：打开过任一 git 类页签（变更/审查/工作树）后才允许加载 git
+  // 数据（overview/watcher/自动刷新/重绑）。右栏展开与跨项目切会话默认零 git 负载。
+  const gitPaneArmed =
+    visitedRightTabs.has("changes") || visitedRightTabs.has("review") || visitedRightTabs.has("worktree");
+  const gitPaneArmedRef = useRef(gitPaneArmed);
+  useEffect(() => {
+    gitPaneArmedRef.current = gitPaneArmed;
+  }, [gitPaneArmed]);
+
+  // 武装后首次需要绑定：没有 gitPaneRepo 就锚到当前选中仓库（取代 boot 期无条件首填）。
+  useEffect(() => {
+    if (!gitPaneArmed) return;
+    if (gitPaneRepo) return;
+    if (!selectedRepo) return;
+    setGitPaneRepo((current) => (current?.id === selectedRepo.id ? current : selectedRepo));
+  }, [gitPaneArmed, gitPaneRepo, selectedRepo]);
+
+  useEffect(() => {
+    setVisitedRightTabs((prev) => (prev.has(rightPaneTab) ? prev : new Set(prev).add(rightPaneTab)));
+  }, [rightPaneTab]);
   const [mainMode, setMainMode] = useState<"home" | "agent" | "automation" | "memory" | "plugins" | "stats" | "settings">("home");
+  // 重内容浮层（记忆/插件/统计）懒保活：首次进入后常驻挂载，切走仅隐藏——
+  // 避免每次点开都重扫数据 + 重建 Sigma/recharts 场景（与 home/agent 保活同思路）。
+  const [visitedMainModes, setVisitedMainModes] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    setVisitedMainModes((prev) => (prev.has(mainMode) ? prev : new Set(prev).add(mainMode)));
+  }, [mainMode]);
+  // 视图切换时关闭 radix 浮层（下拉菜单等）：它们 portal 到 body，不受失活层
+  // pointer-events-none 约束，留着会在新视图里响应点击（首页点击误触任务页菜单的根因）。
+  // 合成 Esc 走 radix dismissable-layer 的标准关闭通道，一次只关栈顶一层。
+  const prevMainModeForDismiss = useRef(mainMode);
+  useEffect(() => {
+    if (prevMainModeForDismiss.current !== mainMode) {
+      prevMainModeForDismiss.current = mainMode;
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    }
+  }, [mainMode]);
   const [navView, setNavView] = useState<GiteamNavId | null>(null);
-  /** 首页→对话：侧栏一次展开，避免与内容显隐叠出二次闪动。 */
-  const [sidebarInstant, setSidebarInstant] = useState(false);
-  const mainModeRef = useRef(mainMode);
+  /** 模式切换通道：侧栏随整体单元淡入淡出；手动开关走纯覆盖/掀开扫动（不淡出）。 */
+  const [sidebarInstant, setSidebarInstant] = useState(true);
+  // 与 mainMode 配对：模式切换的那一次渲染里同步比对出 instant，保证 transition
+  // 与新目标同一帧到达 motion（motion 子组件 layout effect 先于父级）。
+  const [prevMainModeForInstant, setPrevMainModeForInstant] = useState(mainMode);
+  if (prevMainModeForInstant !== mainMode) {
+    setPrevMainModeForInstant(mainMode);
+    setSidebarInstant(true);
+  }
+  useEffect(() => {
+    if (!sidebarInstant) return;
+    // 400ms：须覆盖 160ms 延迟落位时刻，保证落位瞬间的几何过渡走 duration:0 通道
+    const timer = window.setTimeout(() => setSidebarInstant(false), 400);
+    return () => window.clearTimeout(timer);
+  }, [sidebarInstant]);
+  // ── 首次使用「认识你」流程 ──
+  // 状态仓集中管理 phase/sessionId/homePath；ref 同帧镜像供事件闭包读取。
+  const onboardingFlow = useOnboardingFlow();
+  const onboardingPhase = onboardingFlow.state.phase;
+  const onboardingSessionId = onboardingFlow.state.sessionId;
+  const onboardingHomePath = onboardingFlow.state.homePath;
+  /** 认识会话 id 镜像：闭包（列表过滤/打开路由）读 ref，避免 state 时序坑。 */
+  const onboardingSessionIdRef = useRef("");
+  useEffect(() => {
+    onboardingSessionIdRef.current = onboardingSessionId.trim();
+  }, [onboardingSessionId]);
+  /** bootstrap 重复触发（多仓库/切仓库）时的创建互斥锁；恢复分支各自管理自己的锁。 */
+  const onboardingStartInFlightRef = useRef(false);
+  const onboardingFinishingRef = useRef(false);
+  // 模型判定数据源镜像：bootstrap gate 所在的闭包可能在 setState 生效前执行，
+  // 直接读 state 数组会读到空快照误伤已配置用户；判定统一走 ref。
+  const agentCatalogProvidersRef = useRef<AgentProviderInfo[]>([]);
+  // 访谈视图的失败提示（provider 拒绝等）；对话视图的错误横幅在首页大字模式下不可见。
+  const [onboardingRunError, setOnboardingRunError] = useState("");
+  const onboardingRunErrorRef = useRef("");
+  const setOnboardingError = (text: string) => {
+    onboardingRunErrorRef.current = text;
+    setOnboardingRunError(text);
+  };
+  /** 最近一次发出的回答（重试入口用）。 */
+  const onboardingLastPromptRef = useRef("");
+  /** 「初次相识」纸张卡的用户画像（agent 写入 profile.json 的快照，done 后拉取）。 */
+  const [onboardingProfile, setOnboardingProfile] = useState<OnboardingProfile | null>(null);
+  /** 完成卡动作反馈：导入完成切入工作区后的一次性提示，随内容纸收起而消失。 */
+  const [onboardingNotice, setOnboardingNotice] = useState("");
+  /** 展开内容纸前的 active 会话：收起时恢复，避免「看一眼认识记录」打断当前工作会话。 */
+  const firstMeetReturnSessionRef = useRef("");
+  /** 认识内容纸的展开态：done 落地时保持展开（承接刚收束的对话），收起后首页落「初次相识」纸张卡。 */
+  // 内容纸默认展开；收起过（localStorage）→ 冷启动直接落卡。
+  const [firstMeetOpen, setFirstMeetOpen] = useState(() => {
+    try { return window.localStorage.getItem(FIRST_MEET_COLLAPSED_KEY) !== "1"; } catch { return true; }
+  });
+  /** 首页认识档案行折叠偏好：关过一次就不再打扰，想看随时从会话历史进。 */
+  const [profileStripCollapsed, setProfileStripCollapsed] = useState(() => {
+    try { return window.localStorage.getItem(PROFILE_STRIP_COLLAPSED_KEY) === "1"; } catch { return false; }
+  });
+  // done 首次落地标记：只在第一次进入 done 时处理偏好，后续翻回不再触发。
+  const onboardingDoneSeenRef = useRef(false);
+
   /** 总导航下：仅「对话」页保留会话侧栏与右栏工具壳。 */
+  // done 后拉一次 profile.json：纸张卡显示用户画像摘要；失败静默（卡片回退骨架文案）。
+  useEffect(() => {
+    if (onboardingPhase !== "done") return;
+    let cancelled = false;
+    void onboardingGetProfile().then((profile) => {
+      if (!cancelled) setOnboardingProfile(profile);
+    });
+    // done 首次落地：内容纸展开态由初始化偏好决定，无需在 effect 里二次覆盖。
+    onboardingDoneSeenRef.current = true;
+    return () => { cancelled = true; };
+  }, [onboardingPhase]);
   const conversationChrome = mainMode === "agent";
   const showSettings = mainMode === "settings";
   const panelPlacement: PanelPlacement =
     conversationChrome && rightDrawerOpen ? "right" : "hidden";
 
-  useLayoutEffect(() => {
-    const prev = mainModeRef.current;
-    mainModeRef.current = mainMode;
-    if (prev === mainMode) return;
-    // 导航切换统一让侧栏一次到位：宽度 spring 会带动聊天内容逐帧重排，
-    // 感知为切页卡顿；手动折叠/展开不经过这里，仍保留弹性动画。
-    setSidebarInstant(true);
-    const timer = window.setTimeout(() => setSidebarInstant(false), 120);
-    return () => window.clearTimeout(timer);
-  }, [mainMode]);
+  // 侧栏几何落位与页面切换解耦：模式切换时旧页面先淡出（160ms），几何在「空白瞬间」
+  // 瞬时落位（编辑区只剩画布，落位不可见），新页面再整体浮入——模式切换不存在
+  // 侧栏展开/收起动作，与其他模块的整页悬浮完全一致；手动开关不走延迟，立即落位扫动。
+  const sidebarIntentCollapsed = !conversationChrome || !leftDrawerOpen;
+  const [sidebarLayoutCollapsed, setSidebarLayoutCollapsed] = useState(sidebarIntentCollapsed);
+  const prevModeForLayoutRef = useRef(mainMode);
+  useEffect(() => {
+    const modeChanged = prevModeForLayoutRef.current !== mainMode;
+    prevModeForLayoutRef.current = mainMode;
+    if (sidebarIntentCollapsed === sidebarLayoutCollapsed) return;
+    if (modeChanged) {
+      const timer = window.setTimeout(() => setSidebarLayoutCollapsed(sidebarIntentCollapsed), 160);
+      return () => window.clearTimeout(timer);
+    }
+    setSidebarLayoutCollapsed(sidebarIntentCollapsed);
+  }, [mainMode, sidebarIntentCollapsed, sidebarLayoutCollapsed]);
+  // 几何未落位期间新旧页面都隐藏；落位后新页面整体入场
+  const sidebarLayoutSettled = sidebarIntentCollapsed === sidebarLayoutCollapsed;
+
+  // 标题让位只在侧栏收起时生效：展开态 fixed 开关按钮落在侧栏区域内（窗口 x108~172），
+  // 不压 editor，左上标题保持原起点；收起后按钮才压在 editor 左缘上，标题才需要让位。
+  const headerToggleReserved = conversationChrome && sidebarLayoutCollapsed;
+
+  // 侧栏现为抽屉模型：收/展只动画「占据空间」，面板本体不动不淡出，
+  // 被内容区渐进覆盖/掀开。模式切换与手动开关走同一套扫动动画，无需特殊通道。
   const [browserPaneUrl, setBrowserPaneUrl] = useState("");
   const [childSessionPane, setChildSessionPane] = useState<{ sessionId: string; title: string } | null>(null);
   /** 事件回调闭包读实时设置，避免为了该开关重订阅事件流。 */
   const autoOpenChildSessionPaneRef = useRef(true);
   const [rightOptionalTabs, setRightOptionalTabs] = useState<OptionalRightPaneTab[]>([]);
   const rightOpenTabs = useMemo(
-    (): RightPaneTab[] => [
-      PINNED_RIGHT_PANE_TAB,
-      ...rightOptionalTabs.filter((tab) => tab !== "assetGraph" && tab !== "skills"),
-      ...(childSessionPane ? ["childSession" as RightPaneTab] : [])
-    ],
+    (): RightPaneTab[] => {
+      const optional = rightOptionalTabs
+        .filter((tab) => tab !== "assetGraph" && tab !== "skills")
+        // 页签条按规范顺序排列，不随打开先后漂移（审查固定在终端上方）。
+        .sort((a, b) => RIGHT_PANE_TAB_ORDER.indexOf(a) - RIGHT_PANE_TAB_ORDER.indexOf(b));
+      return [
+        PINNED_RIGHT_PANE_TAB,
+        ...optional,
+        ...(childSessionPane ? ["childSession" as RightPaneTab] : [])
+      ];
+    },
     [rightOptionalTabs, childSessionPane]
   );
   const { rightModuleVisibility, setRightModuleVisibility, toggleRightModuleVisibility } = useRightModuleVisibility(rightPaneTab, setRightPaneTab);
@@ -1532,6 +2448,37 @@ export function App() {
   const [agentAutoFollowLatest, setAgentAutoFollowLatest] = useState(true);
   const [agentShowJumpLatest, setAgentShowJumpLatest] = useState(false);
   const [agentStickResetSignal, setAgentStickResetSignal] = useState(0);
+  // ── 同屏多会话面板 ─────────────────────────────────────────────────────────
+  // agentPanelColumns：打开的会话面板，两层列布局（横排列数组 × 列内纵向面板栈，
+  // VS Code 编辑器组同款），支持 1×N / 2×2 / 1+3 等排布。"" 表示「新会话」草稿面板（全局最多一个）。
+  // 不变式：activeAgentSessionId 恒等于「聚焦面板」的会话（聚焦面板 = 包含 active 的那个）；
+  // focusedAgentPanelIndexRef 是列优先扁平 index；侧栏/新建/恢复等一切 active 变更入口
+  // 统一回写面板。滚动/跳最新/钉底信号保留原单例（聚焦面板语义，onboarding 面也复用），
+  // 另维护按会话键控的镜像供非聚焦面板各自消费。
+  const [agentPanelColumns, setAgentPanelColumns] = useState<string[][]>([[""]]);
+  // 拖拽停靠反馈：单例指示框 DOM 直写（pragmatic-drag-and-drop 同款哲学——拖动是高频事件，
+  // 里面零 React 渲染、零 layout 读；rect 在拖拽开始时快照，move 只做纯数学）。
+  const agentPanelDropHintRef = useRef<HTMLDivElement | null>(null);
+  const agentPanelDragRef = useRef<{
+    sid: string;
+    started: boolean;
+    startX: number;
+    startY: number;
+    rects: Array<{ slot: AgentPanelSlot; rect: DOMRect }>;
+    srcSlot: AgentPanelSlot | null;
+    lastHit: { slot: AgentPanelSlot; zone: AgentDockZone } | null;
+    ghost: HTMLDivElement | null;
+    escapeHandler: ((event: KeyboardEvent) => void) | null;
+  } | null>(null);
+  const agentPanelDragSuppressClickRef = useRef(false);
+  const focusedAgentPanelIndexRef = useRef(0);
+  // 每面板草稿/附件/滚动意图（键 = 会话 id；草稿面板键 = ""）。
+  const [agentPromptInputBySession, setAgentPromptInputBySession] = useState<Record<string, string>>({});
+  const [agentImageAttachmentsBySession, setAgentImageAttachmentsBySession] = useState<Record<string, AgentAttachment[]>>({});
+  const [agentAutoFollowLatestBySession, setAgentAutoFollowLatestBySession] = useState<Record<string, boolean>>({});
+  const [agentShowJumpLatestBySession, setAgentShowJumpLatestBySession] = useState<Record<string, boolean>>({});
+  const [agentStickResetSignalBySession, setAgentStickResetSignalBySession] = useState<Record<string, number>>({});
+  const agentPromptSubmitLockBySessionRef = useRef<Record<string, boolean>>({});
   const [agentSessionFetchLimit, setAgentSessionFetchLimit] = useState(AGENT_SESSION_PAGE_SIZE);
   const [draftAgentSession, setDraftAgentSession] = useState(false);
   const [agentRunBusyBySession, setAgentRunBusyBySession] = useState<Record<string, boolean>>({});
@@ -1540,9 +2487,20 @@ export function App() {
   const [agentSessions, setAgentSessions] = useState<AgentChatSession[]>([]);
   const [sidebarAgentSessionsByRepo, setSidebarAgentSessionsByRepo] = useState<Record<string, AgentChatSession[]>>({});
   /**
+   * 侧栏「系统」分组：不属于任何已注册项目的根会话（系统检查 / 首页策展等
+   * 系统 agent 会话，repo 在 giteam 数据目录）+ 认识会话（onboarding 初始会话）。
+   * 平铺展示，与项目分组并列；不参与工作区绑定。
+   */
+  const [sidebarSystemSessions, setSidebarSystemSessions] = useState<AgentChatSession[]>([]);
+  const sidebarSystemSessionsRequestSeqRef = useRef(0);
+  /** 系统数据目录（~/.giteam）：系统会话 = repoPath 在此目录之下。空 = 未就绪不判定。 */
+  const systemDataDirRef = useRef("");
+  /**
    * 子会话轻量阅读页签（右栏 childSession tab）。
    * 打开时主会话状态（列表/选中/流式）完全不动；同一时间只显示一个子会话。
    */
+  /** 子会话思考流式进行中：reasoning.delta 已入 buffer 且未 flush；驱动面板段卡思考动效。 */
+  const [agentChildSessionReasoningStreaming, setAgentChildSessionReasoningStreaming] = useState(false);
   const [agentChildSessionPanel, setAgentChildSessionPanel] = useState<{
     sessionId: string;
     title: string;
@@ -1555,6 +2513,13 @@ export function App() {
     loading: boolean;
     error: string;
   } | null>(null);
+  // 已提交面板状态的同步镜像（agentSessionsRef 同款）：stream flush 定时器据此在
+  // 事件期消费 buffer 并触发 reasoning 置位——updater 必须纯函数，副作用写在
+  // updater 里会被并发渲染重试放大成 render-phase setState（Maximum update depth）。
+  const agentChildSessionPanelRef = useRef<NonNullable<typeof agentChildSessionPanel> | null>(null);
+  useEffect(() => {
+    agentChildSessionPanelRef.current = agentChildSessionPanel;
+  }, [agentChildSessionPanel]);
   const [sidebarAgentSessionFetchLimitByRepo, setSidebarAgentSessionFetchLimitByRepo] = useState<Record<string, number>>({});
   const [sidebarAgentSessionLoadingByRepo, setSidebarAgentSessionLoadingByRepo] = useState<Record<string, boolean>>({});
   const [sidebarAgentSessionPagingByRepo, setSidebarAgentSessionPagingByRepo] = useState<Record<string, boolean>>({});
@@ -1568,12 +2533,13 @@ export function App() {
     sessionId: string;
     reason: AgentSelectionReason;
     at: number;
+    /** "panel" = 点击面板切换聚焦：不抢输入框焦点（读/选中文本不被打断）。 */
+    source?: "panel";
   };
   const [activeAgentSessionId, setActiveAgentSessionId] = useState("");
   // 后台数据通道（refresh/被动同步/对齐 effect）无权改写 active；当它发现 active 对应会话不在列表时，
   // 仅置此标记提示用户，绝不替用户切换。仅 selectAgentSession 会清除此标记。
   const [agentActiveSessionStale, setAgentActiveSessionStale] = useState(false);
-  const [agentHydratingSessionId, setAgentHydratingSessionId] = useState("");
   const [workspaceAgentBindings, setWorkspaceAgentBindings] = useState<Record<string, WorkspaceAgentBinding>>(() => readWorkspaceAgentBindings());
   const [branchParentMap, setBranchParentMap] = useState<Record<string, string>>(() => readBranchParentMap());
   const [worktreeParentMap, setWorktreeParentMap] = useState<Record<string, string>>(() => readWorktreeParentMap());
@@ -1591,10 +2557,17 @@ export function App() {
   const remoteAgentServerAssistantIdBySessionRef = useRef<Record<string, string>>({});
   /** 远程 run：已 message.completed 的 assistant id，禁止再被下一条 message.started 改写。 */
   const remoteFrozenAssistantIdsBySessionRef = useRef<Record<string, Set<string>>>({});
+  /** 远程流式 updatedAt 心跳节流：流式 delta 每批落地都写 updatedAt 会无条件换行
+   * 对象引用（agentSessions 数组随之换）→ App 全量 commit（Profiler 实测 660ms/次，
+   * 2026-12-14「列表卡几秒无法点击」直接机制）。updatedAt 只驱动侧栏排序/时间显示，
+   * 1s 心跳足够；内容变化本身仍逐 delta 落地（渲染价值保留）。 */
+  const remoteLiveUpdatedAtHeartbeatAtRef = useRef<Record<string, number>>({});
   const [agentDetailsLoadingByMessageId, setAgentDetailsLoadingByMessageId] = useState<Record<string, boolean>>({});
   const [agentDetailsErrorByMessageId, setAgentDetailsErrorByMessageId] = useState<Record<string, string>>({});
   const [agentDetailsByMessageId, setAgentDetailsByMessageId] = useState<Record<string, AgentDetailedMessage | null>>({});
   const [agentViewportTodos, setAgentViewportTodos] = useState<AgentTodoItem[]>([]);
+  // onboarding 收尾判定用 todo 镜像（finalize 闭包里读 ref，避免读到旧 state）。
+  const onboardingTodosRef = useRef<AgentTodoItem[]>([]);
   const [agentQuestionLoading, setAgentQuestionLoading] = useState(false);
   const [agentDismissedQuestionsBySession, setAgentDismissedQuestionsBySession] = useState<Record<string, string[]>>({});
   // PR6：审批/提问交互的单一真相源（事件驱动 + listInteractions 兜底）。
@@ -1632,18 +2605,25 @@ export function App() {
   const worktreePatchStreamKeyRef = useRef("");
   const worktreePatchByPathRef = useRef<Record<string, string>>({});
   const sidebarAgentSessionsByRepoRef = useRef<Record<string, AgentChatSession[]>>({});
+  const reposRef = useRef<RepositoryEntry[]>([]);
   const sidebarAgentSessionFetchLimitByRepoRef = useRef<Record<string, number>>({});
   const sidebarAgentSessionLoadedByRepoRef = useRef<Record<string, boolean>>({});
   const archivedAgentSessionIdsByRepoRef = useRef<Record<string, Set<string>>>({});
   const agentRightPaneRef = useRef<HTMLDivElement | null>(null);
   const topologyViewportRef = useRef<HTMLDivElement | null>(null);
   const topologyDragStateRef = useRef<null | { x: number; y: number; left: number; top: number }>(null);
-  const agentLoadingOlderRef = useRef(false);
+  /** 加载更早历史：在途会话集合（多面板各自加载互不阻塞）。 */
+  const agentLoadingOlderRef = useRef<Set<string>>(new Set());
   const agentSessionsRepoIdRef = useRef("");
   const agentMessageCache = useAgentMessageCache();
   const agentPassiveSyncSeqRef = useRef(0);
   const pendingSidebarSessionSelectionRef = useRef<{ repoId: string; sessionId: string } | null>(null);
-  const agentHydratingSessionIdRef = useRef("");
+  // 会话消息 fetch 锁(纯命令式):同会话单飞 + 重入去重 + 完成防抖,一处判定。
+  // UI「加载中」由数据派生(未 loaded/切换意图),不经过 gate——UI 门/看门狗/
+  // state 镜像层层防御已按「做减法」裁决删除(2026-12-14)。
+  const agentLoadGateRef = useRef<AgentSessionLoadGate | null>(null);
+  if (!agentLoadGateRef.current) agentLoadGateRef.current = new AgentSessionLoadGate();
+  const agentLoadGate = agentLoadGateRef.current;
   /** office 可回退版本数（后端实际栈深，按钮显隐以此为准）。 */
   const [officeRestoreCount, setOfficeRestoreCount] = useState(0);
   /** 回合级 git 变更文件（bash 间接写入也覆盖），按会话暂存，完成时展示在消息末尾。 */
@@ -1666,6 +2646,23 @@ export function App() {
   // agentSessions 列表镜像，供 refresh 锚定排序与 bootstrap 首选读取，避免闭包读到旧列表。
   const agentSessionsRef = useRef<AgentChatSession[]>([]);
   const activeAgentSessionIdRef = useRef("");
+  /** 多面板镜像：事件回调/快捷键里同步读面板布局，不等 state 提交。 */
+  const agentPanelColumnsRef = useRef<string[][]>([[""]]);
+  /** 会话消息 load 并发与重入去重已收敛进 agentLoadGate（beginFetch 幂等），原
+   * in-flight Set 废弃——三层去重（并发/重入/force）必须在同一处判定，分散即漏洞。 */
+  /** 窗口标识：多窗口下各 WebView 独立 JS runtime 却共享 ui-debug.log，无 tag 时
+   * 日志无法区分「哪个窗口的 load 落地打空」（2026-12-14 排查「落地无效」用）。 */
+  const agentWindowTagRef = useRef("");
+  if (!agentWindowTagRef.current) agentWindowTagRef.current = Math.random().toString(36).slice(2, 8);
+  /** 面板会话所属仓库路径解析：sidebarAgentSessionsByRepo 以仓库路径为键。 */
+  function resolveSessionRepoPath(sid: string): string {
+    const trimmed = sid.trim();
+    if (!trimmed) return "";
+    for (const [repoPathKey, sessions] of Object.entries(sidebarAgentSessionsByRepoRef.current)) {
+      if (sessions.some((s) => s.id === trimmed)) return repoPathKey;
+    }
+    return "";
+  }
   /** 子会话 id 守门表：subagent.started 登记后，远程事件乐观建壳路径直接跳过这些 id。 */
   const subagentSessionIdsRef = useRef<Set<string>>(new Set());
   // 子会话纸张抽屉实时流缓冲：与主会话流式批处理同一节拍（24ms 合帧）后一次性写入面板。
@@ -1805,17 +2802,44 @@ export function App() {
       }
       const sendNow = peekSendNowIntent(sid);
       if (sendNow) {
-        void runAgentPrompt({ promptOverride: sendNow, fromQueue: true, fromSendNow: true });
+        // 多面板：冲刷必须锚定队列归属会话——它可能不是当前聚焦面板。
+        void runAgentPrompt({ promptOverride: sendNow, fromQueue: true, fromSendNow: true, sessionOverride: sid });
         return;
       }
       const next = peekQueuedFollowUps(sid)[0];
       if (!next) return;
-      void runAgentPrompt({ promptOverride: next.content, fromQueue: true });
+      void runAgentPrompt({ promptOverride: next.content, fromQueue: true, sessionOverride: sid });
     }, delayMs);
   }
 
-  function setAgentDraftText(text: string, options?: { focus?: boolean }) {
+  /** 多面板：草稿/附件按会话键控镜像的 ref（发送路径在回调里同步读，不等 state 提交）。 */
+  const agentPromptInputBySessionRef = useRef<Record<string, string>>({});
+  const agentImageAttachmentsBySessionRef = useRef<Record<string, AgentAttachment[]>>({});
+  /** 最后输入草稿的面板会话（单例镜像归属；slash 建议只在该面板显示）。 */
+  const slashOwnerSessionRef = useRef("");
+  useEffect(() => {
+    agentPromptInputBySessionRef.current = agentPromptInputBySession;
+  }, [agentPromptInputBySession]);
+  useEffect(() => {
+    agentImageAttachmentsBySessionRef.current = agentImageAttachmentsBySession;
+  }, [agentImageAttachmentsBySession]);
+
+  /** 钉底信号按会话键控递增；聚焦面板同时递增旧单例（onboarding 面与旧消费点不动）。 */
+  function bumpAgentStickResetSignal(sid: string) {
+    const key = sid.trim();
+    setAgentStickResetSignalBySession((prev) => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
+    if (!key || key === activeAgentSessionIdRef.current.trim()) {
+      setAgentStickResetSignal((value) => value + 1);
+    }
+  }
+
+  function setAgentDraftText(text: string, options?: { focus?: boolean; sessionId?: string }) {
     captureAgentPromptHistoryDraft(text);
+    const sid = (options?.sessionId ?? activeAgentSessionIdRef.current).trim();
+    // 键控镜像恒写（每面板草稿真相）；单例镜像跟随「最后输入的面板」——slash 建议、
+    // 快捷键等全局消费点只认它，由 slashOwnerRef 标注归属面板。
+    setAgentPromptInputBySession((prev) => (prev[sid] === text ? prev : { ...prev, [sid]: text }));
+    slashOwnerSessionRef.current = sid;
     setAgentPromptInput(text);
     const isSlash = /^\/\S*$/.test(text);
     setAgentSlashOpen(isSlash);
@@ -1831,11 +2855,20 @@ export function App() {
     });
   }
 
-  function appendAgentAttachments(next: AgentAttachment[]) {
+  function appendAgentAttachments(next: AgentAttachment[], sessionIdArg?: string) {
     if (next.length === 0) return;
-    setAgentImageAttachments((prev) => mergeUniqueAttachments(prev, next));
+    const sid = (sessionIdArg ?? activeAgentSessionIdRef.current).trim();
+    const isFocused = sid === activeAgentSessionIdRef.current.trim();
+    // 多面板：附件落发起面板的键控槽位；聚焦面板再同步单例镜像（旧消费点不变）。
+    setAgentImageAttachmentsBySession((prev) => {
+      const merged = mergeUniqueAttachments(prev[sid] || [], next);
+      return { ...prev, [sid]: merged };
+    });
+    if (isFocused) {
+      setAgentImageAttachments((prev) => mergeUniqueAttachments(prev, next));
+    }
     // 粘贴/拖入附件后布局可能切换，异步读盘也会让焦点丢失；等 React 提交后再抢回输入态。
-    focusAgentComposer();
+    if (isFocused) focusAgentComposer();
   }
 
   async function readTransferAttachments(transfer: DataTransfer | null | undefined): Promise<AgentAttachment[]> {
@@ -1870,14 +2903,15 @@ export function App() {
     return attachments;
   }
 
-  async function openAgentAttachmentPicker() {
+  async function openAgentAttachmentPicker(sessionIdArg?: string) {
+    const sid = (sessionIdArg ?? activeAgentSessionIdRef.current).trim();
     setAgentAttachmentMenuOpen(false);
     if (IS_TAURI) {
       const attachments = await pickDesktopAttachments();
-      appendAgentAttachments(attachments);
+      appendAgentAttachments(attachments, sid);
       return;
     }
-    agentImageInputRef.current?.click();
+    getAgentImageInputRef(sid).current?.click();
   }
   const previousErrorRef = useRef("");
 
@@ -1919,15 +2953,7 @@ export function App() {
 
   const agentSlashSuggestions = useMemo(() => {
     if (!agentSlashOpen) return [];
-    const all = [...builtinAgentSlashCommands, ...agentSlashCommands];
-    const seen = new Set<string>();
-    return all
-      .filter((cmd) => {
-        const key = cmd.trigger.toLowerCase();
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return !agentSlashQuery || key.includes(agentSlashQuery) || cmd.title.toLowerCase().includes(agentSlashQuery);
-      });
+    return filterAgentSlashSuggestions(agentSlashQuery, builtinAgentSlashCommands, agentSlashCommands);
   }, [builtinAgentSlashCommands, agentSlashCommands, agentSlashOpen, agentSlashQuery]);
 
   useEffect(() => {
@@ -2099,6 +3125,7 @@ export function App() {
       return;
     }
     const skillCommands: AgentSlashCommand[] = agentSkills
+      .filter((skill) => skill.enabled !== false)
       .map((skill): AgentSlashCommand | null => {
         const name = String(skill.name || "").trim().replace(/^\//, "");
         if (!name) return null;
@@ -2162,8 +3189,9 @@ export function App() {
     [worktreePatchStreamEntries]
   );
   const standaloneRightFileTab = useMemo(() => {
-    if (turnDiffPanel && rightPaneTab === "changes") return { label: turnDiffPanel.label, ext: "DIFF" };
-    if (rightPaneTab !== "changes" || selectedWorktreeViewMode === "auto" || !selectedWorktreeFile) return null;
+    const changesLike = rightPaneTab === "changes" || rightPaneTab === "review";
+    if (turnDiffPanel && changesLike) return { label: turnDiffPanel.label, ext: "DIFF" };
+    if (!changesLike || selectedWorktreeViewMode === "auto" || !selectedWorktreeFile) return null;
     const parts = selectedWorktreeFile.split("/").filter(Boolean);
     const label = parts[parts.length - 1] || selectedWorktreeFile;
     const ext = label.includes(".") ? (label.split(".").pop() || "").toUpperCase() : "FILE";
@@ -2199,6 +3227,10 @@ export function App() {
   useEffect(() => {
     sidebarAgentSessionsByRepoRef.current = sidebarAgentSessionsByRepo;
   }, [sidebarAgentSessionsByRepo]);
+
+  useEffect(() => {
+    reposRef.current = repos;
+  }, [repos]);
 
   useEffect(() => {
     sidebarAgentSessionFetchLimitByRepoRef.current = sidebarAgentSessionFetchLimitByRepo;
@@ -2316,44 +3348,33 @@ export function App() {
     if (!activeAgentSessionId) return null;
     return agentSessions.find((s) => s.id === activeAgentSessionId) ?? null;
   }, [agentSessions, activeAgentSessionId]);
+  // 系统分组会话不切 repo（repo 由后端会话记录决定）：composer 空态标题若沿用
+  // selectedRepo 名，会显示上一个项目的名字（如在 Giteam 分组新建却显示「test」）。
+  const activeSessionIsSystem = useMemo(
+    () => Boolean(activeAgentSessionId) && sidebarSystemSessions.some((s) => s.id === activeAgentSessionId),
+    [activeAgentSessionId, sidebarSystemSessions]
+  );
+  const composerRepoName = activeSessionIsSystem ? "Giteam" : selectedRepo?.name || "Giteam";
   const pendingSidebarSessionSelection = pendingSidebarSessionSelectionRef.current;
   const pendingSidebarSessionId = pendingSidebarSessionSelection?.sessionId || "";
-  const hydratingActiveAgentSession = Boolean(
-    activeAgentSessionId
-    && agentHydratingSessionId
-    && activeAgentSessionId === agentHydratingSessionId
-  );
+  // 加载态纯数据派生:fetch 锁不带 UI 语义,点击/恢复的「加载中」由切换意图
+  // (pendingSidebarSessionSelection)与会话未 loaded 直接得出;run-active 早开门
+  // 置 loaded:true 后自动不转圈,无需任何额外标记层。
+  const hydratingActiveAgentSession = false;
   const pendingSidebarSessionSwitch = Boolean(
     pendingSidebarSessionSelection?.repoId === (selectedRepo?.id || "")
     && pendingSidebarSessionId
     && (
-      pendingSidebarSessionId === agentHydratingSessionId
-      || hydratingActiveAgentSession
-      ||
       pendingSidebarSessionId !== activeAgentSessionId
       || !activeAgentSession
       || !activeAgentSession.loaded
     )
   );
   // 最近一次 assistant 单次 usage + 分类占用（非会话累计）。
-  const sessionContextUsage = useMemo(() => {
-    if (!activeAgentSession) return null;
-    const messages = activeAgentSession.messages;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const usage = messages[i].usage;
-      if (usage) return usage;
-    }
-    return null;
-  }, [activeAgentSession]);
-  const sessionContextBreakdown = useMemo(() => {
-    if (!activeAgentSession) return null;
-    const messages = activeAgentSession.messages;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const breakdown = messages[i].contextBreakdown;
-      if (breakdown) return breakdown;
-    }
-    return null;
-  }, [activeAgentSession]);
+  // 单次扫描产出两个视图：拆成两个 useMemo 会把全量消息扫描跑两遍。
+  const sessionUsageInfo = useMemo(() => scanAgentSessionUsage(activeAgentSession), [activeAgentSession]);
+  const sessionContextUsage = sessionUsageInfo.usage;
+  const sessionContextBreakdown = sessionUsageInfo.breakdown;
   const activeAgentModel = useMemo(() => {
     return resolveActiveAgentModel({
       activeSessionId: activeAgentSessionId,
@@ -2401,10 +3422,12 @@ export function App() {
   });
   const agentShowEmptyState = !hydratingActiveAgentSession && !pendingSidebarSessionSwitch && !agentSessionLoading && agentMessages.length === 0;
   // 切会话后空态/消息态会 remount 输入框；等 loading 结束再补一次焦点，避免落在已卸载节点上。
+  // 点击面板切换聚焦（source="panel"）刻意不抢输入框焦点。
   useEffect(() => {
     const intent = agentSelectionIntentRef.current;
     if (!intent) return;
     if (Date.now() - intent.at > 2500) return;
+    if (intent.source === "panel") return;
     if (intent.sessionId && intent.sessionId !== activeAgentSessionId) return;
     if (agentSessionLoading || hydratingActiveAgentSession || pendingSidebarSessionSwitch) return;
     focusAgentComposer();
@@ -2416,6 +3439,11 @@ export function App() {
     agentShowEmptyState,
   ]);
   const activeAgentSessionBusy = Boolean(activeAgentSessionId && agentRunBusyBySession[activeAgentSessionId]);
+  // 首页执行中卡：全部在跑的会话 id（并发跑的每个会话都要流光，不限于前台活动会话）。
+  const busySessionIds = useMemo(
+    () => Object.keys(agentRunBusyBySession).filter((id) => agentRunBusyBySession[id]),
+    [agentRunBusyBySession],
+  );
   const activeAgentStreamingAssistantId = activeAgentSessionId ? (agentStreamingAssistantIdBySession[activeAgentSessionId] || "") : "";
   const visibleAgentDefinitions = useMemo(() => {
     const q = agentAgentSearch.trim().toLowerCase();
@@ -2455,17 +3483,12 @@ export function App() {
     () => thinkingLevelsForModel(agentModelInfoByRef[activeAgentModel] || null),
     [agentModelInfoByRef, activeAgentModel]
   );
-  const agentActivePermissions = useMemo<PermissionInteraction[]>(() => {
-    const sid = activeAgentSessionId.trim();
+  const agentActivePermissions = useMemo<PermissionInteraction[]>(
     // 审批卡片直接消费 pi 原生 permission 交互（tool/risk/input），不再套用旧模型。
     // 子 agent 镜像事件带 parentSessionId：按父会话归属放行（子会话卡在父窗口裁决）。
-    return agentInteractions.filter((item): item is PermissionInteraction => {
-      if (item.kind !== "permission") return false;
-      const withParent = item as PermissionInteraction & { parentSessionId?: string };
-      if (withParent.parentSessionId) return !sid || withParent.parentSessionId === sid;
-      return !sid || item.sessionId === sid;
-    });
-  }, [agentInteractions, activeAgentSessionId]);
+    () => filterAgentPermissionInteractions(activeAgentSessionId.trim(), agentInteractions),
+    [agentInteractions, activeAgentSessionId]
+  );
 
   useEffect(() => {
     const wasBusy = previousSessionBusyRef.current;
@@ -2497,7 +3520,7 @@ export function App() {
       error={agentSkillsError}
       groups={groupedAgentSkills}
       removingKey={agentSkillRemovingKey}
-      onRemoveSkillGroup={removeAgentSkillGroup}
+      onRemoveSkillGroup={(group) => void removeAgentSkillGroup(group as AgentInstalledSkillGroup)}
     />
   );
 
@@ -2514,9 +3537,16 @@ export function App() {
 
   // UI 偏好是全局的，但 backend permission preset 挂在每个 session 的 hub 上；
   // 恢复/切换会话会新建 hub（默认 default），必须把偏好重新推到当前 session。
+  // TTL 缓存：每次聚焦切换都打一次 IPC 写（full_access 还附带 listInteractions），
+  // 快速切面板时成秒级写风暴；10s 内同会话同 preset 跳过，切回间隔超过窗口仍重推
+  // （hub 重建场景覆盖）。
+  const agentPresetPushAtRef = useRef<Record<string, { preset: AgentPermissionPreset; at: number }>>({});
   useEffect(() => {
     const sid = activeAgentSessionId.trim();
     if (!repoPath.trim() || !sid) return;
+    const last = agentPresetPushAtRef.current[sid];
+    if (last && last.preset === agentPermissionPreset && Date.now() - last.at < 10_000) return;
+    agentPresetPushAtRef.current[sid] = { preset: agentPermissionPreset, at: Date.now() };
     void ensureSessionPermissionPreset(sid, agentPermissionPreset);
   }, [repoPath, activeAgentSessionId, agentPermissionPreset]);
 
@@ -2716,6 +3746,8 @@ export function App() {
     if (!id || !session.id.trim()) return;
     // 子任务会话绝不能进侧栏（完成瞬间 list 竞态的最后一道防线）。
     if (!isPrimaryAgentSessionSummary(session)) return;
+    // 认识会话属侧栏「系统」分组，不能经事件路径回流进项目列表。
+    if (onboardingSessionIdRef.current && session.id === onboardingSessionIdRef.current) return;
     setSidebarAgentSessionsByRepo((prev) => {
       const limit = Math.max(AGENT_SESSION_PAGE_SIZE, getRepoSessionFetchLimit(id));
       const existing = prev[id] || [];
@@ -2808,7 +3840,7 @@ export function App() {
     setExpandedProjectIds((prev) => (prev.includes(repo.id) ? prev : [...prev, repo.id]));
     agentSessionsRepoIdRef.current = repo.id;
     if (selectedRepo?.id !== repo.id) setSelectedRepo(repo);
-    if ((rightPaneTabRef.current === "changes" || rightPaneTabRef.current === "worktree") && gitPaneRepo?.id !== repo.id) setGitPaneRepo(repo);
+    if ((rightPaneTabRef.current === "changes" || rightPaneTabRef.current === "worktree") && !rightOptionalTabs.includes("review") && gitPaneRepo?.id !== repo.id) setGitPaneRepo(repo);
     setAgentSessionFetchLimit(getRepoSessionFetchLimit(repo.id));
     clearPendingSidebarSessionSelection();
     clearAgentSessionHydration();
@@ -2892,26 +3924,6 @@ export function App() {
     });
   }, [agentConnectedProviders, agentProviderNames]);
 
-  /** 新增下拉：未连接的可选供应商（OpenAI Completions 模板始终保留） */
-  const agentSettingsAddProviderCandidates = useMemo(() => {
-    const connected = new Set(agentConnectedProviders.filter(Boolean));
-    return buildAgentProviderPickerCandidates({
-      search: "",
-      presetProviderIds: PROVIDER_PRESETS.map((p) => p.id).filter(Boolean),
-      providers: agentProviders,
-      connectedProviders: agentConnectedProviders,
-      providerNames: agentProviderNames,
-      configProviderMap: agentGlobalConfigProviderMap,
-      disabledProviders: agentDisabledProviders
-    }).filter((id) => id === OPENAI_COMPATIBLE_PROVIDER_ID || !connected.has(id));
-  }, [
-    agentProviders,
-    agentProviderNames,
-    agentConnectedProviders,
-    agentGlobalConfigProviderMap,
-    agentDisabledProviders
-  ]);
-
   function getAgentModelDisplay(modelRef: string) {
     return getAgentModelDisplayInfo({
       modelRef,
@@ -2953,10 +3965,14 @@ export function App() {
     });
   }
 
-  function appendAgentDebugLog(text: string) {
+  function appendAgentDebugLog(text: string, fileOnly = false) {
     const stamp = new Date().toLocaleTimeString();
     // 同步落盘到 ~/.giteam/ui-debug.log，便于离线排查会话事件链路。
     void invoke("append_ui_debug_log", { line: `[${stamp}] ${text}` }).catch(() => {});
+    // fileOnly：探针专用通道。大 commit 的探针行若也进 state，会形成
+    // 「commit→记日志→setState→再 commit」自反馈环（2026-12-14 实测：
+    // 纯 dbg 变化的 665ms commit 循环），探针必须只落盘不进 React。
+    if (fileOnly) return;
     setAgentDebugLogs((prev) => {
       const next = [...prev, `[${stamp}] ${text}`];
       if (next.length > 400) return next.slice(next.length - 400);
@@ -2975,7 +3991,7 @@ export function App() {
     return next;
   }
 
-  async function applyAgentModel(model: string) {
+  async function applyAgentModel(model: string, options?: { sessionId?: string }) {
     if (!ensureRepoSelected()) return;
     const normalized = normalizeModelRef(model);
     if (!normalized) {
@@ -2985,7 +4001,8 @@ export function App() {
     setAgentConfigBusy(true);
     try {
       const parsed = parseModelRef(normalized);
-      const sid = activeAgentSessionId.trim();
+      // 多面板：模型切换落到指定面板的会话（缺省 = 聚焦面板）。
+      const sid = (options?.sessionId ?? activeAgentSessionId).trim();
       // 无会话：只更新草稿预选（新建会话时写入服务端）。
       // 有会话：唯一真相是 setModel 返回的 summary → 写回 AgentChatSession。
       if (!sid) {
@@ -3075,10 +4092,25 @@ export function App() {
     // Plan/Build 模式已由 task(plan) 子 agent 替代。
   }
 
-  async function applyAgentThinkingLevel(level: AgentThinkingLevel) {
-    const modelInfo = agentModelInfoByRef[activeAgentModel] || null;
+  async function applyAgentThinkingLevel(level: AgentThinkingLevel, options?: { sessionId?: string; modelRef?: string }) {
+    // 多面板：档位落到指定面板（缺省 = 聚焦面板）；模型按面板会话解析。
+    const sid = (options?.sessionId ?? activeAgentSessionId).trim();
+    const targetSession = sid ? agentSessions.find((s) => s.id === sid) || null : null;
+    const modelRef = options?.modelRef
+      || resolveActiveAgentModel({
+        activeSessionId: sid,
+        sessionModelRef: modelRefFromChatSession(targetSession),
+        draftModel: agentDraftModel,
+        configuredModel: agentConfig?.configuredModel || "",
+        savedModels: agentSavedModels,
+        connectedProviders: agentConnectedProviders,
+        modelsByProvider: agentModelsByProvider,
+        providerNames: agentProviderNames,
+        enabledModels: agentEnabledModels
+      })
+      || activeAgentModel;
+    const modelInfo = agentModelInfoByRef[modelRef] || null;
     const next = clampThinkingLevelToModel(level, modelInfo);
-    const sid = activeAgentSessionId.trim();
     if (sid) {
       setAgentSessionThinkingLevel((prev) => ({ ...prev, [sid]: next }));
     } else {
@@ -3141,7 +4173,18 @@ export function App() {
             item.sessionId !== sid &&
             (!item.parentSessionId || item.parentSessionId !== sid)
         );
-        return [...rest, ...mine];
+        const next = [...rest, ...mine];
+        // 兜底对账空转防线：IPC 反序列化每次都换新引用，逐项内容比对，
+        // 全等时返回 prev，2.5s 兜底轮询不再空转触发全量重渲染。
+        if (
+          next.length === prev.length &&
+          next.every(
+            (item, i) => item === prev[i] || JSON.stringify(item) === JSON.stringify(prev[i])
+          )
+        ) {
+          return prev;
+        }
+        return next;
       });
     } catch (e) {
       appendAgentDebugLog(`interaction.list.error ${String(e)}`);
@@ -3230,7 +4273,7 @@ export function App() {
 
   function openSettingsPage(section: typeof settingsInitialSection = "general") {
     if (section === "skillsmp" || section === "plugins") {
-      openPluginsPage(section === "skillsmp" ? "skills" : "runtime");
+      openPluginsPage();
       return;
     }
     if (mainMode === "settings") {
@@ -3242,9 +4285,8 @@ export function App() {
     setRightDrawerOpen(false);
   }
 
-  function openPluginsPage(tab: PluginsTabId = "runtime") {
+  function openPluginsPage(_tab = "runtime") {
     if (mainMode === "settings") leaveSettingsPage();
-    setPluginsInitialTab(tab);
     setNavView("plugins");
     setMainMode("plugins");
     setRightDrawerOpen(false);
@@ -3283,7 +4325,7 @@ export function App() {
         void invoke("hide_all_browser").catch(() => {});
       }
     } else if (id === "plugins") {
-      openPluginsPage(pluginsInitialTab);
+      openPluginsPage();
     } else if (id === "stats") {
       setMainMode("stats");
       setRightDrawerOpen(false);
@@ -3321,7 +4363,26 @@ export function App() {
   }
 
   function openSessionFromHome(repo: RepositoryEntry, session: ChatSessionSummary) {
+    // 首页入口打点：与侧栏点击区分（同为 openSidebarAgentSession，但首页多一次
+    // Home 大子树卸载+Agent 视图挂载）。
+    appendAgentDebugLog(`home.openSession ${session.id.slice(0, 8)} repo=${repo.id}`);
     openSidebarAgentSession(repo, session);
+  }
+
+  /** 看板最近会话卡入口：按 repoPath 宽松匹配（canonicalize 差异不阻断）找到仓库后走统一打开链路。 */
+  function openDashboardSession(repoPath: string, session: DashboardSession) {
+    const lowered = repoPath.toLowerCase();
+    const repo = repos.find((entry) => entry.path.toLowerCase() === lowered);
+    if (!repo) return;
+    openSidebarAgentSession(repo, {
+      id: session.sessionId,
+      title: session.title || "未命名会话",
+      createdAt: session.updatedAtMs,
+      updatedAt: session.updatedAtMs,
+      provider: session.provider,
+      model: session.model,
+      sessionKind: session.sessionKind,
+    });
   }
 
   function ensureHomeRepoSessions(repo: RepositoryEntry) {
@@ -3340,6 +4401,11 @@ export function App() {
     options?: { draft?: boolean }
   ) {
     const sid = id.trim();
+    // 振荡定罪日志:active 在会话间反复横跳(每秒 preset/加载风暴)时,此行区分
+    // 用户点击 vs 某个 effect 自动拨动(reason+前后 sid 直接给出调用方指纹)。
+    appendAgentDebugLog(
+      `session.select ${sid || "-"} reason=${reason} prev=${activeAgentSessionIdRef.current || "-"}`
+    );
     // seq 即时从 ref 读取（不依赖闭包），防止多入口并发写入导致序号回退。
     agentSelectionIntentRef.current = {
       seq: (agentSelectionIntentRef.current?.seq ?? 0) + 1,
@@ -3364,6 +4430,170 @@ export function App() {
     }
     // 切换会话后默认进入输入态，方便直接打字。
     focusAgentComposer();
+  }
+
+  // ── 多面板：聚焦/开关/停靠面板 API ─────────────────────────────────────────
+  /** 行优先扁平面板列表（事件回调里同步读，不等 state 提交）。 */
+  function panelSessionsRefSynced(): string[] {
+    return flatAgentPanelColumns(agentPanelColumnsRef.current);
+  }
+
+  /** 点击面板只切聚焦，不抢输入框焦点（读/滚动/选中文本不被打断）。 */
+  function setFocusedAgentSession(sid: string) {
+    const trimmed = sid.trim();
+    const panels = panelSessionsRefSynced();
+    const idx = panels.indexOf(trimmed);
+    if (idx < 0) return;
+    if (activeAgentSessionIdRef.current.trim() === trimmed) return;
+    focusedAgentPanelIndexRef.current = idx;
+    agentSelectionIntentRef.current = {
+      seq: (agentSelectionIntentRef.current?.seq ?? 0) + 1,
+      sessionId: trimmed,
+      reason: "click",
+      at: Date.now(),
+      source: "panel",
+    };
+    setAgentActiveSessionStale(false);
+    activeAgentSessionIdRef.current = trimmed;
+    setActiveAgentSessionId(trimmed);
+    const isDraft = !trimmed;
+    if (draftAgentSessionRef.current !== isDraft) {
+      draftAgentSessionRef.current = isDraft;
+      setDraftAgentSession(isDraft);
+    }
+  }
+
+  /** 提交行布局 + 聚焦跟随（保持「activeAgentSessionId ≡ 聚焦面板会话」不变式）。 */
+  function commitAgentPanelColumns(next: string[][], focusFlatIdx: number) {
+    agentPanelColumnsRef.current = next;
+    const flat = flatAgentPanelColumns(next);
+    focusedAgentPanelIndexRef.current = Math.min(Math.max(focusFlatIdx, 0), flat.length - 1);
+    setAgentPanelColumns(next);
+  }
+
+  /** 追加一个面板 sid：在聚焦面板所在列的右侧开新列（VS Code「新建组」同款，
+   * 侧栏连续点开会话=横排一列列铺开；同列纵向堆叠交给 dock 拖拽的 top/bottom）。 */
+  function appendAgentPanelSid(sid: string): boolean {
+    const columns = agentPanelColumnsRef.current;
+    const flat = flatAgentPanelColumns(columns);
+    if (flat.length >= AGENT_PANEL_MAX) {
+      setMessage(`最多同时打开 ${AGENT_PANEL_MAX} 个会话面板`);
+      return false;
+    }
+    const slot = agentPanelSlotAtFlatIndex(columns, focusedAgentPanelIndexRef.current)
+      ?? { col: columns.length - 1, row: 0 };
+    const next = [...columns];
+    next.splice(slot.col + 1, 0, [sid]);
+    const flatAfter = flatAgentPanelColumns(next);
+    commitAgentPanelColumns(next, flatAfter.indexOf(sid));
+    return true;
+  }
+
+  /** 把当前聚焦面板切成另一会话（侧栏点击走 selectAgentSession 后由对账 effect 落到这里）。 */
+  function openAgentSessionInNewPanel(sid: string): boolean {
+    const trimmed = sid.trim();
+    if (!trimmed) return false;
+    const panels = panelSessionsRefSynced();
+    if (panels.includes(trimmed)) {
+      setFocusedAgentSession(trimmed);
+      return true;
+    }
+    // 唯一面板还是「新会话」草稿时视为待填充：替换而非追加——点开第一个会话
+    // 不应凭空多出一栏空白草稿；想保留草稿栏再开会话，先点「+」即可。
+    if (panels.length === 1 && !panels[0].trim()) {
+      commitAgentPanelColumns([[trimmed]], 0);
+      return true;
+    }
+    return appendAgentPanelSid(trimmed);
+  }
+
+  /** 新开一个「新会话」草稿面板；已有草稿面板则聚焦它（草稿面板全局最多一个）。 */
+  function openAgentDraftPanel(): boolean {
+    const panels = panelSessionsRefSynced();
+    if (panels.includes("")) {
+      setFocusedAgentSession("");
+      return true;
+    }
+    if (!appendAgentPanelSid("")) return false;
+    selectAgentSession("", "draft-clear", { draft: true });
+    return true;
+  }
+
+  /** 侧栏会话行单击：多窗口开启时已开面板→聚焦/未开→新开面板（达上限回退替换聚焦）；
+   *  关闭（默认）= 旧单窗口模式，只走 openSidebarAgentSession（selectAgentSession →
+   *  对账 effect 把会话换进当前面板），行为与历史一致。
+   * 之所以并进单击而非双击：双击必先触发 click，对账 effect 已把会话换进聚焦面板，
+   * 双击到达时 openAgentSessionInNewPanel 只会命中「已打开」分支——双击交互天然失效。 */
+  function openSessionFromSidebar(repo: RepositoryEntry, session: ChatSessionSummary) {
+    if (generalSettings.multiWindowEnabled) {
+      openAgentSessionInNewPanel(session.id);
+    }
+    openSidebarAgentSession(repo, session);
+  }
+
+  /** 按会话 id 摘面板（会话被归档/删除时的显式入口；面板数组内容不反推删除）。 */
+  function removeAgentPanelSid(sid: string) {
+    const trimmed = sid.trim();
+    if (!trimmed) return;
+    const index = panelSessionsRefSynced().indexOf(trimmed);
+    if (index >= 0) closeAgentPanel(index);
+  }
+
+  /** 拖拽停靠：源面板落到目标槽位的 zone（边缘带=左右新列/上下等宽插入，中央=交换两格）。
+   * 聚焦跟随被拖面板落到的新位置；rrp 只管尺寸，排布全由列数组表达。 */
+  function dockAgentPanel(srcSid: string, slot: AgentPanelSlot, zone: AgentDockZone) {
+    const src = srcSid.trim();
+    const rows = agentPanelColumnsRef.current;
+    const flat = flatAgentPanelColumns(rows);
+    const srcFlatIdx = flat.indexOf(src);
+    if (srcFlatIdx < 0) return;
+    const srcSlot = agentPanelSlotAtFlatIndex(rows, srcFlatIdx);
+    if (!srcSlot) return;
+    // 拖回自己面板上：无意义，直接忽略。
+    if (srcSlot.row === slot.row && srcSlot.col === slot.col) return;
+    const next = dockAgentPanelColumns(agentPanelColumnsRef.current, src, slot, zone);
+    const nextFlat = flatAgentPanelColumns(next);
+    const newIdx = nextFlat.indexOf(src);
+    commitAgentPanelColumns(next, newIdx >= 0 ? newIdx : focusedAgentPanelIndexRef.current);
+    setFocusedAgentSession(src);
+  }
+
+  function closeAgentPanel(index: number) {
+    const columns = agentPanelColumnsRef.current;
+    const flat = flatAgentPanelColumns(columns);
+    if (index < 0 || index >= flat.length || flat.length <= 1) return;
+    const closedSid = flat[index];
+    const slot = agentPanelSlotAtFlatIndex(columns, index);
+    if (!slot) return;
+    const next = columns
+      .map((col, c) => (c === slot.col ? col.filter((_, r) => r !== slot.row) : col))
+      .filter((col) => col.length > 0);
+    if (next.length === 0) next.push([""]);
+    // 聚焦修正：删的是聚焦面板→落相邻（列优先）；删的是其前面板→扁平 index 前移一位。
+    let focusIdx = focusedAgentPanelIndexRef.current;
+    if (focusIdx === index) focusIdx = Math.min(index, next.flat().length - 1);
+    else if (focusIdx > index) focusIdx -= 1;
+    commitAgentPanelColumns(next, focusIdx);
+    const closedTrimmed = closedSid.trim();
+    if (closedTrimmed) {
+      // 面板关掉即弃草稿：输入框文本/附件是面板级工作台状态，不跨面板漂移。
+      setAgentPromptInputBySession((prev) => {
+        if (!(closedTrimmed in prev)) return prev;
+        const { [closedTrimmed]: _drop, ...rest } = prev;
+        return rest;
+      });
+      setAgentImageAttachmentsBySession((prev) => {
+        if (!(closedTrimmed in prev)) return prev;
+        const { [closedTrimmed]: _drop, ...rest } = prev;
+        return rest;
+      });
+    }
+    const focusSid = flatAgentPanelColumns(next)[focusedAgentPanelIndexRef.current] || "";
+    if (focusSid !== activeAgentSessionIdRef.current.trim()) {
+      // 落到草稿面板时必须带 draft 态：否则 active="" 而 draftAgentSession=false，
+      // 草稿 UI（标题/空态/composer 语义）不出现。
+      selectAgentSession(focusSid, "neighbor", focusSid ? undefined : { draft: true });
+    }
   }
 
   function ensureActiveAgentSession(): string {
@@ -3462,36 +4692,41 @@ export function App() {
         hasMore: false
       };
       if (sameWorkspace) {
-        setAgentSessions((prev) => {
-          const existing = prev.find((session) => session.id === sid);
-          if (existing) {
-            // 终态/首包对账时服务端 JSONL 可能落后于本地流式状态（abort 回滚 /
-            // write-behind 未落盘）：以本地时间线为骨架归并——服务端缺失的
-            // assistant 原位保留（正文同 id 取更长方），否则 run.failed 对账会把
-            // 已输出内容清空、或把保留行挪到暂停后新发消息之后造成时序错乱
-            // （2026-11-10 / 2026-11-12 实证）。
-            // DSH 语义：冷启动才整表归并；会话中途保持 live 为事实源，只尾部对账，
-            // history 的 user 行永不并排进时间线（2026-11-24 暂停双 user 根修）。
-            const nextMessages = coldStart
-              ? mergeHistoryWithLiveTimeline(
-                  page.items,
-                  existing.messages,
-                  {
-                    serverIdByLocalId: agentServerMessageIdByLocalIdRef.current,
-                    // 与 loadAgentSessionMessages 同判据：reasoning-only / retry / failure
-                    // 保留行不算空白，不能被对账过滤掉（含 retry-pending 映射键）。
-                    hasLiveParts: messageHasVisibleLiveParts
-                  }
-                )
-              : reconcileLiveTimelineFromHistory(existing.messages, page.items, {
+        // updater 必须纯函数：并发渲染被打断重试时 updater 反复执行，里面调
+        // setState（appendAgentDebugLog）= render-phase setState × 重试次数 →
+        // Maximum update depth exceeded（实证）。归并与日志都移到调度前，
+        // 以 agentSessionsRef 同步镜像取本地时间线（coldStart 本就取自它，
+        // 与 prev 合并反而存在不一致窗口）；不存在时乐观插入保持幂等守卫。
+        const existing = agentSessionsRef.current.find((session) => session.id === sid);
+        if (existing) {
+          // 终态/首包对账时服务端 JSONL 可能落后于本地流式状态（abort 回滚 /
+          // write-behind 未落盘）：以本地时间线为骨架归并——服务端缺失的
+          // assistant 原位保留（正文同 id 取更长方），否则 run.failed 对账会把
+          // 已输出内容清空、或把保留行挪到暂停后新发消息之后造成时序错乱
+          // （2026-11-10 / 2026-11-12 实证）。
+          // DSH 语义：冷启动才整表归并；会话中途保持 live 为事实源，只尾部对账，
+          // history 的 user 行永不并排进时间线（2026-11-24 暂停双 user 根修）。
+          const nextMessages = coldStart
+            ? mergeHistoryWithLiveTimeline(
+                page.items,
+                existing.messages,
+                {
                   serverIdByLocalId: agentServerMessageIdByLocalIdRef.current,
+                  // 与 loadAgentSessionMessages 同判据：reasoning-only / retry / failure
+                  // 保留行不算空白，不能被对账过滤掉（含 retry-pending 映射键）。
                   hasLiveParts: messageHasVisibleLiveParts
-                }).messages;
-            appendAgentDebugLog(
-              `session.remote.snapshot sid=${sid} reason=${opts?.reason || "event"} ` +
-              `server=${page.items.length} local=${existing.messages.length} merged=${nextMessages.length}`
-            );
-            return prev.map((session) =>
+                }
+              )
+            : reconcileLiveTimelineFromHistory(existing.messages, page.items, {
+                serverIdByLocalId: agentServerMessageIdByLocalIdRef.current,
+                hasLiveParts: messageHasVisibleLiveParts
+              }).messages;
+          appendAgentDebugLog(
+            `session.remote.snapshot sid=${sid} reason=${opts?.reason || "event"} ` +
+            `server=${page.items.length} local=${existing.messages.length} merged=${nextMessages.length}`
+          );
+          setAgentSessions((prev) =>
+            prev.map((session) =>
               session.id === sid
                 ? {
                     ...session,
@@ -3503,10 +4738,11 @@ export function App() {
                     updatedAt: Date.now()
                   }
                 : session
-            );
-          }
-          return [nextSession, ...prev];
-        });
+            )
+          );
+        } else {
+          setAgentSessions((prev) => (prev.some((session) => session.id === sid) ? prev : [nextSession, ...prev]));
+        }
       }
       if (targetRepo?.id) {
         const cached = agentSessionsRef.current.find((session) => session.id === sid);
@@ -3659,10 +4895,13 @@ export function App() {
       const messageId = mid.trim();
       if (!messageId) return;
       remoteAgentServerAssistantIdBySessionRef.current[sid] = messageId;
-      setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sid]: messageId }));
+      // 值守卫：reasoning.delta 每条都走这里，mid 未变时换引用=纯 churn（App 全量
+      // commit 660ms/次的构成之一，Profiler 实测）。
+      setAgentStreamingAssistantIdBySession((prev) => (prev[sid] === messageId ? prev : { ...prev, [sid]: messageId }));
       patchRemoteSession(undefined, (session) => {
         if (session.messages.some((item) => item.id === messageId)) {
-          return { ...session, loaded: true, updatedAt: Date.now() };
+          // 气泡已在：loaded 终态不变就保持原引用（updatedAt 心跳由 delta 分支节流）。
+          return session.loaded ? session : { ...session, loaded: true };
         }
         const last = session.messages[session.messages.length - 1];
         const frozen = remoteFrozenAssistantIdsBySessionRef.current[sid];
@@ -3725,7 +4964,7 @@ export function App() {
       if (status === "running" || status === "busy") {
         setAgentRunBusyBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: true }));
       } else if (status === "aborted" || status === "failed") {
-        setAgentRunBusyBySession((prev) => ({ ...prev, [sid]: false }));
+        setAgentRunBusyBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
         setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sid]: "" }));
         delete remoteAgentServerAssistantIdBySessionRef.current[sid];
         remoteFrozenAssistantIdsBySessionRef.current[sid]?.clear();
@@ -3734,7 +4973,7 @@ export function App() {
       // idle：忽略 busy 翻转（否则会在 run.completed 之后把 busy 再点着，或中途抖掉停止态）。
     }
     if (type === "run.completed" || type === "run.failed") {
-      setAgentRunBusyBySession((prev) => ({ ...prev, [sid]: false }));
+      setAgentRunBusyBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
       setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sid]: "" }));
       delete remoteAgentServerAssistantIdBySessionRef.current[sid];
       remoteFrozenAssistantIdsBySessionRef.current[sid]?.clear();
@@ -3917,19 +5156,31 @@ export function App() {
       const delta = String(event.delta || "");
       if (!snapshot && !delta) return;
       remoteAgentServerAssistantIdBySessionRef.current[sid] = mid;
-      setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sid]: mid }));
+      // 值守卫：mid 未变时保持引用（每 delta 换对象=纯 churn，见心跳表注释）。
+      setAgentStreamingAssistantIdBySession((prev) => (prev[sid] === mid ? prev : { ...prev, [sid]: mid }));
+      // updatedAt 心跳节流（1s）：行引用只在心跳到期时换；内容变化经 messages
+      // 落地驱动渲染，不依赖 updatedAt。
+      const heartbeatNow = Date.now();
+      const heartbeatDue = heartbeatNow - (remoteLiveUpdatedAtHeartbeatAtRef.current[sid] || 0) > 1000;
+      if (heartbeatDue) remoteLiveUpdatedAtHeartbeatAtRef.current[sid] = heartbeatNow;
       patchRemoteSession(undefined, (session) => {
         let found = false;
+        let contentChanged = false;
         const messages = session.messages.map((item) => {
           if (item.id !== mid) return item;
           found = true;
           const content = snapshot || `${item.content || ""}${delta}`;
-          return content === item.content ? item : { ...item, content };
+          if (content === item.content) return item;
+          contentChanged = true;
+          return { ...item, content };
         });
         if (!found) {
+          contentChanged = true;
           messages.push({ id: mid, role: "assistant", content: snapshot || delta });
         }
-        return { ...session, messages, loaded: true, updatedAt: Date.now() };
+        // 内容没变（重复投递/心跳外）且未到期：整行保持原引用，commit 零 diff。
+        if (!contentChanged && !heartbeatDue && session.loaded) return session;
+        return { ...session, messages, loaded: true, updatedAt: heartbeatDue ? heartbeatNow : session.updatedAt };
       });
       const textPartId = `text:${Number(event.index) || 0}`;
       if (snapshot) setAgentLivePartField(mid, textPartId, "text", snapshot);
@@ -3951,22 +5202,15 @@ export function App() {
   }
 
   function beginAgentSessionHydration(sessionId: string) {
-    const id = sessionId.trim();
-    if (!id) return;
-    agentHydratingSessionIdRef.current = id;
-    setAgentHydratingSessionId(id);
+    // 加载态已纯数据派生(UI 门删除):调用点无需开门,fetch 锁由 load 入口自治。
   }
 
   function endAgentSessionHydration(sessionId: string) {
-    const id = sessionId.trim();
-    if (!id || agentHydratingSessionIdRef.current !== id) return;
-    agentHydratingSessionIdRef.current = "";
-    setAgentHydratingSessionId("");
+    // 同上;fetch 锁的释放统一在 loadAgentSessionMessages 的 finally(endFetch)。
   }
 
   function clearAgentSessionHydration() {
-    agentHydratingSessionIdRef.current = "";
-    setAgentHydratingSessionId("");
+    // 同上。
   }
 
   function clearPendingSidebarSessionSelection() {
@@ -3977,7 +5221,12 @@ export function App() {
     setNavView("home");
     setMainMode("agent");
     pendingSidebarSessionSelectionRef.current = { repoId: repo.id, sessionId: session.id };
-    const cachedSession = agentSessions.find((item) => item.id === session.id) ?? null;
+    // 必须读 agentSessionsRef（同步镜像）而不是渲染闭包的 agentSessions：闭包是
+    // 最后一次渲染的快照，落地晚于点击时（快照仍 loaded=false）会把已 loaded 的
+    // 会话误判成待水合 → begin 后所有 load 路径被 loaded 守卫挡住 → 无人 end →
+    // 单例 ref 永卡 → 永久「加载会话中」；切走再回时快照已新鲜 → end 清门 →
+    // 表现为「切走再切回秒出」（2026-12-14 实锤根因）。
+    const cachedSession = agentSessionsRef.current.find((item) => item.id === session.id) ?? null;
     // 远程 run 过程中会话可能已有 live 消息：直接展示，避免 hydration 卡在 getMessages 锁上转圈。
     const hasLiveMessages = Boolean(cachedSession?.messages?.length);
     const shouldHydrate =
@@ -3985,16 +5234,23 @@ export function App() {
     if (shouldHydrate) beginAgentSessionHydration(session.id);
     else endAgentSessionHydration(session.id);
     setAgentSessions((prev) => {
-      const hit = prev.findIndex((s) => s.id === session.id);
-      if (hit >= 0) {
+      const hit = prev.find((s) => s.id === session.id);
+      if (hit) {
+        // 值守卫（开源对照定罪的「多余动作」：切已打开会话不应换任何引用——
+        // TanStack 结构共享/DSH 快照契约同款「unchanged keep references」）：
+        // 元数据与 loaded 语义都无变化时整表返回 prev，下游 memo 链零工作。
+        // title 侧栏 summary 不回写（本地标题即真相，避免列表刷新降级覆盖）。
+        const loadedNext = hasLiveMessages ? true : hit.loaded;
+        if (hit.createdAt === session.createdAt && hit.updatedAt === session.updatedAt && loadedNext === hit.loaded) {
+          return prev;
+        }
         return prev.map((s) =>
           s.id === session.id
             ? {
               ...s,
-              title: s.title,
               createdAt: session.createdAt,
               updatedAt: session.updatedAt,
-              loaded: hasLiveMessages ? true : s.loaded
+              loaded: loadedNext
             }
             : s
         );
@@ -4011,23 +5267,184 @@ export function App() {
     setNewSessionTargetRepoId(repo.id);
     agentSessionsRepoIdRef.current = repo.id;
     if (selectedRepo?.id !== repo.id) setSelectedRepo(repo);
-    if ((rightPaneTabRef.current === "changes" || rightPaneTabRef.current === "worktree") && gitPaneRepo?.id !== repo.id) setGitPaneRepo(repo);
+    if ((rightPaneTabRef.current === "changes" || rightPaneTabRef.current === "worktree") && !rightOptionalTabs.includes("review") && gitPaneRepo?.id !== repo.id) setGitPaneRepo(repo);
     setDraftAgentSession(false);
     selectAgentSession(session.id, "click");
     bindAgentSessionToWorkspace(session.id, repo.path, repo.name);
-    void agentClient.getSession(session.id).then((summary) => {
-      const provider = String(summary.provider || "").trim();
-      const model = String(summary.model || "").trim();
-      if (!provider || !model) return;
-      updateAgentSessionById(summary.sessionId, (row) => ({ ...row, provider, model }));
-      if (activeAgentSessionIdRef.current === summary.sessionId) {
-        setAgentModelProvider(provider);
-        setAgentSelectedModel(model);
-      }
-    }).catch((error) => {
-      appendAgentDebugLog(`session.getModel.error ${session.id} ${String(error)}`);
-    });
+    // provider/model 由列表对账（refreshAgentSessions 服务端真相覆盖）维护；行上
+    // 已有就不再随点击重复拉（DSH/React Query 同款：切换动作不触发 IPC）。冷会话
+    // （行上缺）才拉一次补齐。
+    if (!cachedSession?.provider || !cachedSession?.model) {
+      void agentClient.getSession(session.id).then((summary) => {
+        const provider = String(summary.provider || "").trim();
+        const model = String(summary.model || "").trim();
+        if (!provider || !model) return;
+        updateAgentSessionById(summary.sessionId, (row) => ({ ...row, provider, model }));
+        if (activeAgentSessionIdRef.current === summary.sessionId) {
+          setAgentModelProvider(provider);
+          setAgentSelectedModel(model);
+        }
+      }).catch((error) => {
+        appendAgentDebugLog(`session.getModel.error ${session.id} ${String(error)}`);
+      });
+    }
     void loadAgentSessionMessages(session.id, repo.path).catch((e) => setError(String(e)));
+  }
+
+  /** 侧栏「系统」分组拉取：系统 agent 会话（repo 在数据目录之下）+ 认识会话。 */
+  async function refreshSidebarSystemSessions() {
+    // 数据目录未就绪先取：判定依赖它，绝不按「不匹配项目」反推（会把
+    // 已删项目残留会话、目录形式差异的会话全部误吞进来）。
+    if (!systemDataDirRef.current) {
+      try {
+        const dir = await fetchSystemDataDir();
+        if (dir?.trim()) systemDataDirRef.current = normalizeWorkspacePath(dir);
+      } catch {
+        return;
+      }
+      if (!systemDataDirRef.current) return;
+    }
+    const seq = sidebarSystemSessionsRequestSeqRef.current + 1;
+    sidebarSystemSessionsRequestSeqRef.current = seq;
+    try {
+      const listed = await agentClient.listSessions();
+      if (sidebarSystemSessionsRequestSeqRef.current !== seq) return;
+      // 系统会话 = 根会话（无 parent，任务子会话绝不入组）且 repoPath 在系统
+      // 数据目录之下（认识一下 / 手动新建的系统会话 repo 都是 ~/.giteam）。
+      // 巡检会话（kind="system"）在后端 list_sessions 已隐藏，不会到这里。
+      const dataDir = systemDataDirRef.current;
+      const onboardingId = onboardingSessionIdRef.current;
+      const systemRows = listed.filter((row) => {
+        if (onboardingId && row.sessionId === onboardingId) return true;
+        if (String(row.parentSessionId || "").trim() || String((row as { parentId?: string }).parentId || "").trim()) return false;
+        const repoPath = normalizeWorkspacePath(row.repoPath || "");
+        return Boolean(repoPath) && repoPath.startsWith(dataDir);
+      });
+      const mapped = systemRows
+        .map((row) => {
+          const summary = agentSummaryToChatSummary(row);
+          if (onboardingId && summary.id === onboardingId) summary.title = "认识一下";
+          // 空会话（刚建还没发首条消息）显示「新会话」，不用 id 前缀兜底；
+          // 首条消息后后端派生标题，60s 轮询自动换上。
+          if (!summary.title.trim() || /^Session /.test(summary.title)) summary.title = "新会话";
+          return summary;
+        })
+        .sort(compareAgentSessionActivity)
+        .map(agentSessionFromSummary);
+      setSidebarSystemSessions((prev) => {
+        // 60s 轮询空转防线：侧栏行只消费 id/title/updatedAt 等展示字段，
+        // 指纹全等返回 prev 引用，.map() 的新数组不再把整树渲染当心跳跑。
+        const fingerprint = (row: AgentChatSession) =>
+          `${row.id}\u0000${row.title}\u0000${row.updatedAt}\u0000${row.provider || ""}\u0000${row.model || ""}\u0000${row.parentId || ""}\u0000${row.sessionKind || ""}`;
+        if (
+          prev.length === mapped.length &&
+          prev.every((row, i) => fingerprint(row) === fingerprint(mapped[i]))
+        ) {
+          return prev;
+        }
+        return mapped;
+      });
+    } catch {
+      // 静默：系统分组拉取失败不打扰用户（下次轮询重试）。
+    }
+  }
+
+  /** 打开侧栏「系统」分组会话。认识会话仍走 Giteam 家目录 repo；其余不动工作区。 */
+  function openSystemAgentSession(session: AgentChatSession) {
+    const onboardingId = onboardingSessionIdRef.current;
+    const homeRepo = onboardingId && session.id === onboardingId
+      ? repos.find((repo) => normalizeWorkspacePath(repo.path) === normalizeWorkspacePath(onboardingHomePath))
+      : undefined;
+    if (homeRepo) {
+      openSidebarAgentSession(homeRepo, session);
+      return;
+    }
+    setNavView("home");
+    setMainMode("agent");
+    // 同 openSidebarAgentSession：必须读 agentSessionsRef 同步镜像，渲染闭包快照
+    // 陈旧（落地晚于点击）会把已 loaded 会话误判成待水合，begin 后无人 end 永卡门。
+    const cachedSession = agentSessionsRef.current.find((item) => item.id === session.id) ?? null;
+    // 系统会话不切 repo、不写工作区绑定、不动新会话目标：发送只带 sessionId，
+    // repo 由后端会话记录决定（系统会话的 repo 在 giteam 数据目录）。
+    const hasLiveMessages = Boolean(cachedSession?.messages?.length);
+    if (!hasLiveMessages && !cachedSession?.loaded) beginAgentSessionHydration(session.id);
+    else endAgentSessionHydration(session.id);
+    setAgentSessions((prev) => {
+      const hit = prev.findIndex((item) => item.id === session.id);
+      if (hit >= 0) {
+        return prev.map((item) =>
+          item.id === session.id
+            ? { ...item, title: session.title.trim() || item.title, updatedAt: session.updatedAt }
+            : item
+        );
+      }
+      return [{ ...session, loaded: false }, ...prev];
+    });
+    selectAgentSession(session.id, "click");
+    void loadAgentSessionMessages(session.id, repoPath || "~").catch((e) => setError(String(e)));
+  }
+
+  // 系统分组刷新：挂载即拉（判定只依赖系统数据目录，与项目表无关），认识会话
+  // id 变化重拉，60s 兜底轮询（系统检查/策展产出新会话后自动出现）。
+  useEffect(() => {
+    void refreshSidebarSystemSessions();
+    const timer = window.setInterval(() => void refreshSidebarSystemSessions(), 60_000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onboardingSessionId]);
+
+  /** 归档 Giteam 分组会话：移出列表 + 后端删除；active 被归档时切邻居或回草稿。 */
+  async function archiveSystemAgentSession(sessionId: string) {
+    const id = sessionId.trim();
+    if (!id) return;
+    appendAgentDebugLog(`system.session.archive requested ${id}`);
+    const snapshot = sidebarSystemSessions;
+    const next = snapshot.filter((session) => session.id !== id);
+    setSidebarSystemSessions(next);
+    setAgentSessions((prev) => prev.filter((session) => session.id !== id));
+    removeAgentPanelSid(id);
+    if (activeAgentSessionId === id) {
+      const fallback = next[0] ?? null;
+      if (fallback) {
+        openSystemAgentSession(fallback);
+      } else {
+        clearAgentSessionHydration();
+        selectAgentSession("", "delete-empty", { draft: true });
+      }
+    }
+    try {
+      await agentClient.deleteSession(id);
+      setMessage("会话已归档");
+    } catch (error) {
+      setError(String(error));
+    }
+    void refreshSidebarSystemSessions();
+  }
+
+  /** 在 Giteam 数据目录新建会话（侧栏「Giteam」分组的新建入口）。 */
+  async function createSystemAgentSession() {
+    const dataDir = systemDataDirRef.current;
+    if (!dataDir) return;
+    // 模型跟随 UI 当前选中项（与项目会话一致）；缺省留给后端默认解析。
+    const modelRef = parseModelRef(normalizeModelRef(activeAgentModel || agentDraftModel || ""));
+    const modelInfo = agentModelInfoByRef[(activeAgentModel || agentDraftModel || "").trim()] || null;
+    try {
+      const createdAgent = await agentClient.createSession({
+        repoPath: dataDir,
+        // 会话记录与项目隔离：统一放数据目录的 sessions 子目录。
+        sessionDir: `${dataDir}/sessions`,
+        provider: modelRef?.provider,
+        model: modelRef?.model,
+        thinking: toPiThinkingLevel(activeAgentThinkingLevel, modelInfo)
+      });
+      const created = agentSessionFromSummary(agentSummaryToChatSummary(createdAgent));
+      created.title = "新会话";
+      setAgentSessions((prev) => (prev.some((item) => item.id === created.id) ? prev : [created, ...prev]));
+      void refreshSidebarSystemSessions();
+      openSystemAgentSession(created);
+    } catch (error) {
+      setError(String(error));
+    }
   }
 
   // ⌘F / Ctrl+F 全局打开搜索面板。Tauri webview 无原生 find 占用，安全拦截默认行为。
@@ -4116,7 +5533,10 @@ export function App() {
 
     let task!: Promise<AgentMessagePageCacheEntry>;
     task = (async () => {
-      const agentMessages = await agentClient.getMessages(id);
+      // 真分页:Rust 侧 slice 后再 IPC(此前是全量拉取假装翻页,大史会话每次"翻页"
+      // 都重复付出全量序列化 + JS 解析)。
+      const page = await fetchSessionMessagePageWithRetry(id, safeBefore, safeLimit);
+      const agentMessages = page.messages;
       const toolResults = agentToolResultsByCallId(agentMessages);
       const detailsById: Record<string, AgentDetailedMessage> = {};
       const mapped: AgentChatMessage[] = [];
@@ -4131,8 +5551,8 @@ export function App() {
         limit: safeLimit,
         items: mapped,
         detailsById,
-        nextCursor: undefined,
-        hasMore: false,
+        nextCursor: page.nextCursor,
+        hasMore: page.hasMore,
         fetchedAt: Date.now()
       };
       // 仅当本 task 仍是当前 inflight 时写入缓存，避免被 force/invalidate 顶替后的旧请求回写脏数据。
@@ -4171,7 +5591,9 @@ export function App() {
     try {
       const listed = (await agentClient.listSessions())
         .filter((session) => normalizeWorkspacePath(session.repoPath) === normalizeWorkspacePath(repoPathArg))
-        .filter(isPrimaryAgentSessionSummary);
+        .filter(isPrimaryAgentSessionSummary)
+        // 认识会话归侧栏「系统」分组展示，不从任何项目列表里出。
+        .filter((session) => session.sessionId !== onboardingSessionIdRef.current);
       const rows = listed
         .map(agentSummaryToChatSummary)
         // 先按活跃度排序再截断：后端分页顺序不该决定谁进第一页。
@@ -4230,6 +5652,23 @@ export function App() {
     }
   }
 
+  /** 编辑器工作集语义：多面板开着的会话行必须常驻 agentSessions。列表刷新/切仓库的
+   * mapped 只覆盖当前仓库，直接整表替换会把面板里其他仓库的会话洗掉——面板随即变
+   * 空壳（渲染/水合全查不到），再点又被误判已删除。此处把面板会话并回工作集。 */
+  function withOpenPanelWorkset(mapped: AgentChatSession[]): AgentChatSession[] {
+    const panels = panelSessionsRefSynced();
+    if (panels.length <= 1) return mapped;
+    const inMapped = new Set(mapped.map((s) => s.id));
+    const extras: AgentChatSession[] = [];
+    for (const panelSid of panels) {
+      const sid = panelSid.trim();
+      if (!sid || inMapped.has(sid)) continue;
+      const row = agentSessionsRef.current.find((s) => s.id === sid);
+      if (row && !extras.some((s) => s.id === sid)) extras.push(row);
+    }
+    return extras.length > 0 ? [...extras, ...mapped] : mapped;
+  }
+
   async function refreshAgentSessions(
     limitArg?: number
   ): Promise<{ mapped: AgentChatSession[]; empty: boolean }> {
@@ -4259,13 +5698,18 @@ export function App() {
         const pendingSession = sidebarHit || cachedHit;
         if (pendingSession) {
           const rescued = [{ ...agentSessionFromSummary(pendingSession), loaded: false }];
-          setAgentSessions(rescued);
+          setAgentSessions(withOpenPanelWorkset(rescued));
           pendingSidebarSessionSelectionRef.current = null;
           return { mapped: rescued, empty: false };
         }
       }
-      setAgentSessions([]);
-      return { mapped: [], empty: true };
+      // 空列表=当前 repo 暂无会话，不是「其他 repo 的会话已删除」：工作集并回
+      // 全部行（同下方 restored 语义），否则切空 repo 会把上一 repo 已加载的
+      // 会话整批洗掉（跨 repo 横跳同病）。草稿态由 bootstrap 末轮显式判定，
+      // 不依赖「行不在列表」。updater 纯函数读 prev（防调度时快照回滚同步落地）；
+      // 返回值用镜像近似（updater 渲染期惰性执行，eager 求值可能被跳过）。
+      setAgentSessions((prev) => withOpenPanelWorkset([...prev]));
+      return { mapped: [...agentSessionsRef.current], empty: true };
     }
     appendAgentDebugLog(`session.list loaded ${visibleRows.length}`);
     // 列表锚定：保留已有会话的相对顺序仅合并元数据；新会话按活动时间降序头部追加。
@@ -4276,14 +5720,32 @@ export function App() {
       .filter((s) => incomingById.has(s.id))
       .map((s) => {
         const freshRow = incomingById.get(s.id)!;
+        const title = s.title.trim() || freshRow.title;
+        const createdAt = freshRow.createdAt;
+        // updatedAt 单调化：catalog 值可能比本地事件刚盖的新值旧（跨 repo
+        // bootstrap 的 catalog 滞后），倒写会白白换行引用触发全量重渲染。
+        const updatedAt = Math.max(freshRow.updatedAt || 0, s.updatedAt || 0) || freshRow.updatedAt;
+        const provider = freshRow.provider || s.provider;
+        const model = freshRow.model || s.model;
+        // 等值守卫（DSH unchanged-keep-references 语义）：合并内容没变就保持
+        // 行引用——每 30s/1.5s 的列表刷新从「整表换对象」降为多数轮次零替换，
+        // 下游行级 memo 全部命中。
+        if (
+          title === s.title &&
+          createdAt === s.createdAt &&
+          updatedAt === s.updatedAt &&
+          provider === s.provider &&
+          model === s.model
+        ) {
+          return s;
+        }
         return {
           ...s,
-          title: s.title.trim() || freshRow.title,
-          createdAt: freshRow.createdAt,
-          updatedAt: freshRow.updatedAt,
-          // 服务端 catalog 是模型真相：列表刷新时覆盖本地会话上的 provider/model。
-          ...(freshRow.provider ? { provider: freshRow.provider } : {}),
-          ...(freshRow.model ? { model: freshRow.model } : {}),
+          title,
+          createdAt,
+          updatedAt,
+          ...(provider !== s.provider ? { provider } : {}),
+          ...(model !== s.model ? { model } : {}),
         };
       });
     const freshRows = sortAgentSessionSummaries(visibleRows.filter((s) => !prevList.some((p) => p.id === s.id))).map((s, i) => agentSessionFromSummary(s, i + 1));
@@ -4314,22 +5776,44 @@ export function App() {
       }
     }
     agentSessionsRepoIdRef.current = repoIdAtRequest;
-    // 缓存来源统一用 agentSessionsRef.current（同步镜像），避免闭包读到旧列表。
-    const cacheById = new Map(prevList.map((s) => [s.id, s] as const));
-    const mapped = mappedBase.map((session) => {
-      const cached = cacheById.get(session.id);
-      return cached
-        ? {
-          ...cached,
-          title: cached.title.trim() || session.title,
-          createdAt: session.createdAt,
-          updatedAt: session.updatedAt,
-          ...(session.provider ? { provider: session.provider } : {}),
-          ...(session.model ? { model: session.model } : {}),
-        }
-        : session;
+    // restored 哨兵日志：用镜像 ref 近似读数（updater 内禁 setState——render-phase
+    // setState × 并发重试 = Maximum update depth，2026-12-11 实证）。读数可能比
+    // 提交时刻略旧，哨兵语义足够。
+    const droppedRowsForLog = prevList.filter((s) => !mappedBase.some((m) => m.id === s.id));
+    if (droppedRowsForLog.length > 0) {
+      appendAgentDebugLog(
+        `session.list restored tag=${agentWindowTagRef.current} repoAtRequest=${repoIdAtRequest} kept=${droppedRowsForLog.length} ids=${droppedRowsForLog.map((s) => s.id.slice(0, 8)).join(",")}`
+      );
+    }
+    // 提交必须走 updater 形式（2026-12-14 探针 16:20:48 实锤）：值形式携带的是调度
+    // 时构造的数组快照——落地改同步后，若 refresh 在 fetch 落地之后提交，快照里的
+    // 行对象还是镜像 ref 读到的旧引用（镜像 useEffect 在 commit 后才更新），后提交
+    // 的整表覆盖会把同步落地（loaded/messages）回滚 → 永久「加载会话中」复活。
+    // updater 形式基于提交时最新 prev 做行合并/并回，与落地写天然串行化。
+    setAgentSessions((prev) => {
+      const cacheNow = new Map(prev.map((s) => [s.id, s] as const));
+      const mapped = mappedBase.map((session) => {
+        const cached = cacheNow.get(session.id);
+        return cached
+          ? {
+            ...cached,
+            title: cached.title.trim() || session.title,
+            createdAt: session.createdAt,
+            updatedAt: session.updatedAt,
+            ...(session.provider ? { provider: session.provider } : {}),
+            ...(session.model ? { model: session.model } : {}),
+          }
+          : session;
+      });
+      // 工作集语义（同日探针实锤「大多数会话卡加载中」第一根因）：列表刷新只增改、
+      // 不删。本轮 list 只代表 repoIdAtRequest 的视图（limit 截断、其他 repo 不在
+      // 查询范围），prev 里被挤掉的行并非已删除——整表替换会洗掉它们的工作集状态
+      // （loaded/messages）：跨 repo 横跳时上一 repo 的已加载会话整批消失 → 切回
+      // 全部重新水合。显式删除走 archive/remove 的专属 setState，不经过这里；侧栏
+      // 列表读独立的 sidebarAgentSessionsByRepo 表，不受并回影响。
+      const droppedRows = prev.filter((s) => !mapped.some((m) => m.id === s.id));
+      return withOpenPanelWorkset(droppedRows.length > 0 ? [...mapped, ...droppedRows] : mapped);
     });
-    setAgentSessions(mapped);
     // pending 命中后消费一次（active 已由 selectAgentSession 在点击入口同步设好，无需这里再写）。
     if (pendingSidebarSessionSelectionRef.current?.repoId === repoIdAtRequest) {
       pendingSidebarSessionSelectionRef.current = null;
@@ -4338,14 +5822,17 @@ export function App() {
 
     // 数据通道对账：只观察意图 token 对应会话是否仍在列表，绝不改写 active。
     // 不在列表时置 stale 提示用户手动切换，是「点会话一、几秒后跳会话二」的最终防线。
+    // mapped 本体已挪进提交 updater（行合并基于提交时 prev）；此处按 mappedBase 的
+    // id 集合近似判定（列表成员资格与行对象合并无关）。
+    const mappedIds = new Set(mappedBase.map((s) => s.id));
     const intent = agentSelectionIntentRef.current;
-    if (intent?.sessionId && !mapped.some((s) => s.id === intent.sessionId)) {
+    if (intent?.sessionId && !mappedIds.has(intent.sessionId)) {
       appendAgentDebugLog(`session.reconcile.stale seq=${intent.seq} id=${intent.sessionId} reason=${intent.reason}`);
       setAgentActiveSessionStale(true);
     } else if (agentActiveSessionStale) {
       setAgentActiveSessionStale(false);
     }
-    return { mapped, empty: false };
+    return { mapped: mappedBase as AgentChatSession[], empty: false };
   }
 
   async function loadMoreAgentSessions() {
@@ -4354,19 +5841,102 @@ export function App() {
     await refreshAgentSessions(nextLimit);
   }
 
-  async function loadAgentSessionMessages(sessionId: string, repoPathArg = repoPath) {
+  /** 主历史拉取:带超时与有限退避重试。超时耗尽后 throw 走调用方 catch 落地 loaded
+   *  终态(保留现有消息),UI 立即可用,不再无限等一个挂死的 invoke。 */
+  async function fetchSessionMessagesWithRetry(sessionId: string): Promise<AgentMessage[]> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await withTimeout(
+          agentClient.getMessages(sessionId),
+          AGENT_MESSAGES_TIMEOUT_MS,
+          "agent_get_session_messages"
+        );
+      } catch (error) {
+        const delay = AGENT_MESSAGES_RETRY_DELAYS_MS[attempt];
+        const timedOut = /timeout/i.test(String((error as Error)?.message || error));
+        if (!timedOut || delay === undefined) throw error;
+        appendAgentDebugLog(`session.messages load ${sessionId} timeout, retry in ${delay}ms (attempt ${attempt + 1})`);
+        await new Promise((resolve) => window.setTimeout(resolve, delay));
+      }
+    }
+  }
+
+  /** 分页拉取(真分页首载/翻页共用):同一套超时+退避。 */
+  async function fetchSessionMessagePageWithRetry(
+    sessionId: string,
+    before: string,
+    limit: number
+  ): Promise<AgentMessagePage> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await withTimeout(
+          agentClient.getSessionMessagePage(sessionId, before, limit),
+          AGENT_MESSAGES_TIMEOUT_MS,
+          "agent_get_session_message_page"
+        );
+      } catch (error) {
+        const delay = AGENT_MESSAGES_RETRY_DELAYS_MS[attempt];
+        const timedOut = /timeout/i.test(String((error as Error)?.message || error));
+        if (!timedOut || delay === undefined) throw error;
+        appendAgentDebugLog(`session.messages page ${sessionId} timeout, retry in ${delay}ms (attempt ${attempt + 1})`);
+        await new Promise((resolve) => window.setTimeout(resolve, delay));
+      }
+    }
+  }
+
+  async function loadAgentSessionMessages(sessionId: string, repoPathArg = repoPath, opts?: { force?: boolean; via?: string }) {
     if (!repoPathArg.trim() && !ensureRepoSelected()) return;
     const id = sessionId.trim();
     if (!id) return;
-    appendAgentDebugLog(`session.messages load ${id}`);
+    // 全链路计时:点击→gate 判定→fetch(IPC+pi 锁)→落地,单条汇总日志定罪卡在哪一环。
+    const loadT0 = performance.now();
+    let fetchMs = -1;
+    let msgCount = -1;
+    // fetch 锁入口（与 UI 门独立）：并发去重（同会话 fetch 中）+ 重入去重（已 ready 且
+    // 有内容，非 force）。调用点 begin 开的 UI 门不挡 fetch；直接调 load（面板水合）的
+    // 路径由 beginFetch 置门。force 对账（passiveSync）不动 UI 门，不闪加载态。
+    // 日志实证（15:24:42-43）同一会话 1-2s 内被完整落地 2-3 次（落地风暴打满主线程）
+    // ——重入去重是落地风暴的根治。
+    const loadedSession = agentSessionsRef.current.find((session) => session.id === id);
+    const admitted = agentLoadGate.beginFetch(id, {
+      force: opts?.force === true,
+      loaded: loadedSession?.loaded === true,
+      hasMessages: (loadedSession?.messages?.length || 0) > 0
+    });
+    if (!admitted) {
+      appendAgentDebugLog(
+        `session.messages load ${id} skipped (${agentLoadGate.isFetching(id) ? "fetch-inflight" : "loaded"})`
+      );
+      return;
+    }
     // 已有 live 远程消息时先结束转圈，后台再对账；避免 prompt 持锁导致长时间空白。
+    // 值守卫必须加：updateAgentSessionById 的 prev.map 无条件生成新数组，已 loaded
+    // 的会话再走这里=纯引用 churn，喂给一切以 agentSessions 为 dep 的 effect。
     const existingBeforeLoad = agentSessionsRef.current.find((session) => session.id === id);
-    if (existingBeforeLoad?.messages?.length) {
+    if (existingBeforeLoad?.messages?.length && !existingBeforeLoad.loaded) {
+      // loaded 翻转必须同步落地（2026-12-14 探针实证）：落地走 transition 在
+      // bootstrap+轮询的重态环境可被反复打断推迟（1.2s+ 不提交），而 UI「加载中」
+      // 派生与后续点击的快照判定全依赖它——「永久加载会话中」级正确性风险，
+      // 不值得换让位收益。让位收益交给 applyDetails（真低优，缺失回退 content）。
       updateAgentSessionById(id, (session) => ({ ...session, loaded: true }));
       endAgentSessionHydration(id);
     }
+    // 冷会话 + 已知运行中:pi 会话锁会让 getMessages 阻塞到 run 结束(「点进去一直加载」
+    // 主因;子会话 getMessages 在子 agent 运行中同病,记忆有案)。事件流此刻已是消息
+    // 事实来源(live 落地自带 loaded:true),先开门,历史拉取留在本函数链上后台进行:
+    // 锁释放后照常走落地链与 live 并集对账;若一直不返回,loaded 门已挡住重复重试,UI 可用。
+    if (!existingBeforeLoad?.messages?.length && String(agentRunIdBySessionRef.current[id] || "").trim()) {
+      endAgentSessionHydration(id);
+      updateAgentSessionById(id, (session) => ({ ...session, loaded: true }));
+      appendAgentDebugLog(`session.messages load ${id} gate-open early (run active, history fetch continues)`);
+    }
     try {
-      const agentMessages = await agentClient.getMessages(id);
+      // 真分页首载(DSH 控基数):只取尾页,更早历史按 before 游标上翻加载
+      // (滚动到顶自动触发)。大史会话的 IPC 载荷与前端落地成本由此封顶。
+      const fetchStartedAt = performance.now();
+      const agentPage = await fetchSessionMessagePageWithRetry(id, "", AGENT_INITIAL_MESSAGE_PAGE_LIMIT);
+      fetchMs = Math.round(performance.now() - fetchStartedAt);
+      const agentMessages = agentPage.messages;
       // 历史是完成态的唯一事实来源：同步构建详情 parts（reasoning/工具卡片），
       // 否则渲染回退 content，过程时间线在完成后消失（且占位文案泄漏进正文）。
       const toolResults = agentToolResultsByCallId(agentMessages);
@@ -4374,11 +5944,20 @@ export function App() {
       for (const message of agentMessages) {
         detailsById[message.id] = agentMessageToDetailedMessage(message, toolResults);
       }
-      // 冷启动回填：abort 的 task 往往没有 childSessionId，靠 catalog 子会话补上并恢复 timeline。
-      const hydratedDetailsById = await hydrateTaskPartsFromChildSessions(id, detailsById);
+      // 子会话 timeline 回填不再阻塞消息落地：hydrateTaskPartsFromChildSessions 会对每个
+      // task 卡串行 getMessages(childSessionId)，pi 会话锁下任一子 agent 仍在运行/锁未释放
+      // 就挂死整条 await 链——而 loaded:true 在其后才落地，父会话「加载中」永远不结束
+      // （实证：切到「用子agent去探索」一直转圈）。先落原始 details 与消息（loading 立即
+      // 结束，task 卡先显示基础状态），后台回填完成后用同一套合并规则补 timeline
+      // （live 并集优先，不会盖掉事件流部件）。
+      const applyDetails = (source: Record<string, AgentDetailedMessage>) => {
+      // 详情落地走 transition（同下方消息落地）：大会话 O(N) 详情构建 + 全量 details
+      // map 拷贝在 urgent 优先级会把加载窗口期的列表交互饿死；details 缺失时行渲染
+      // 本就回退 content，低优先补齐无感知。
+      startTransition(() => {
       setAgentDetailsByMessageId((prev) => {
         const next = { ...prev };
-        for (const [messageId, detail] of Object.entries(hydratedDetailsById)) {
+        for (const [messageId, detail] of Object.entries(source)) {
           const existing = prev[messageId];
           const existingParts = Array.isArray(existing?.parts) ? existing.parts : [];
           const incomingParts = Array.isArray(detail.parts) ? detail.parts : [];
@@ -4400,12 +5979,30 @@ export function App() {
         }
         return next;
       });
+      });
+      };
+      applyDetails(detailsById);
+      void hydrateTaskPartsShared(id, detailsById)
+        .then((enriched) => applyDetails(enriched))
+        .catch(() => {});
       const currentSession = agentSessionsRef.current.find((s) => s.id === id);
       const coldStart = !(currentSession?.loaded || (currentSession?.messages?.length || 0) > 0);
       // 运行中：事件流是消息列表事实来源。history 整表替换会把尚未 remap 的 user-/assistant-
       // 与服务端 id 并排（同文连发必现双气泡）。只更新 details，不动 messages。
+      // 但 loaded 必须置终态：否则 isAgentSessionLoadingState 因 !loaded 一直转「加载会话中…」，
+      // 把正在推流的 live 消息盖住（切到运行中会话会永久转圈）。
       if (String(agentRunIdBySessionRef.current[id] || "").trim()) {
         appendAgentDebugLog(`session.messages load ${id} skipped (run active, details only)`);
+        // 页游标照常落库:live 会话也保持「上翻加载更早历史」可用。loaded 翻转同步
+        // （落地不确定性实证，见本函数入口注释）。
+        if (!currentSession?.loaded) {
+          updateAgentSessionById(id, (session) => ({
+            ...session,
+            loaded: true,
+            nextCursor: agentPage.nextCursor,
+            hasMore: agentPage.hasMore
+          }));
+        }
         return;
       }
       // 手动暂停后 runId 可能已清，但乐观 user-* 尚未 remap：此时拉 history 会与本地行并排。
@@ -4414,6 +6011,14 @@ export function App() {
         appendAgentDebugLog(
           `session.messages load ${id} skipped (pending local users=${pendingLocalUsers.length}, details only)`
         );
+        if (!currentSession?.loaded) {
+          updateAgentSessionById(id, (session) => ({
+            ...session,
+            loaded: true,
+            nextCursor: agentPage.nextCursor,
+            hasMore: agentPage.hasMore
+          }));
+        }
         return;
       }
       const baseMapped = agentMessages
@@ -4508,37 +6113,48 @@ export function App() {
           }
         }
       }
+      // 消息落地必须同步（2026-12-14 探针实证，第四批的 transition 在此回退）：
+      // 落地 transition 在 bootstrap+多轮询的重态环境会被反复打断推迟（16:16:07/
+      // 16:16:36 两场景 landing t=1200ms 仍 loaded=0），UI「加载中」派生与后续点击
+      // 的快照判定全依赖它提交——落地不确定性是「永久加载会话中」级正确性风险，
+      // 大于让位收益（让位交给 applyDetails：真低优，缺失时行渲染回退 content）。
+      // updater 纪律不变：纯函数，不调 setState（appendAgentDebugLog 在 updater 外）。
+      const localCountBefore = agentSessionsRef.current.find((s) => s.id === id)?.messages.length ?? 0;
+      const keepLocalHistory = mapped.length === 0 && localCountBefore > 0;
       updateAgentSessionById(id, (session) => {
+        if (keepLocalHistory) {
+          // 历史拉空但本地有消息：同 snapshot 对账守卫，空表替换会清掉 user 消息。
+          // loaded 必须置终态——否则一切以 !loaded 为条件的加载/水合 effect
+          // 永远重试（服务端历史就是空，重试不会变出内容）。
+          return { ...session, loaded: true };
+        }
         // 暂停/中止的进行中消息：pi 未必持久化半截运行，但用户亲眼看到过这些
         // 工具卡与正文——历史缺失时保留本地行，避免暂停瞬间整块内容消失。
         const mappedIds = new Set(mapped.map((msg) => msg.id));
         const preserved = session.messages.filter(
           (msg) => !mappedIds.has(msg.id) && msg.role === "assistant" && isPauseFailureText(msg.error || "")
         );
-        // 历史拉空但本地有消息：同 snapshot 对账守卫，空表替换会清掉 user 消息。
-        if (mapped.length === 0 && session.messages.length > 0) {
-          appendAgentDebugLog(`agent.messages loaded ${id} empty history, keep local ${session.messages.length}`);
-          return session;
-        }
         return {
           ...session,
           messages: [...mapped, ...preserved],
           loaded: true,
-          nextCursor: undefined,
-          hasMore: false,
+          nextCursor: agentPage.nextCursor,
+          hasMore: agentPage.hasMore,
           updatedAt: Date.now()
         };
       });
-      appendAgentDebugLog(
-        `agent.messages loaded ${id} count=${mapped.length}` +
-        (mapped.length === 0 ? "" : "")
-      );
+      if (keepLocalHistory) {
+        appendAgentDebugLog(`agent.messages loaded ${id} empty history, keep local ${localCountBefore}`);
+      }
+      appendAgentDebugLog(`agent.messages loaded ${id} count=${mapped.length}`);
+      msgCount = mapped.length;
     } catch (e) {
       appendAgentDebugLog(`session.messages load ${id} failed: ${e}`);
+      // 错误兜底落地同样同步（同主路径）：保留现有乐观消息（尤其是失败卡片），
+      // 避免一次网络抖动清空整个列表，且 loaded 终态必须确定生效。
       updateAgentSessionById(id, (session) => {
         return {
           ...session,
-          // 保留现有乐观消息（尤其是失败卡片），避免一次网络抖动清空整个列表。
           messages: session.messages,
           turnStart: 0,
           loaded: true,
@@ -4546,7 +6162,24 @@ export function App() {
         };
       });
     } finally {
-      endAgentSessionHydration(id);
+      // 任何路径（成功/超时耗尽/异常）必达:释放 fetch 锁。
+      agentLoadGate.endFetch(id);
+      // 单条汇总:total>fetch 差值大=落地/构建慢;fetch 大=IPC/pi锁/超时链慢;
+      // count=-1=fetch 失败。配合相邻 bootstrap/service.ready 行定位重启干扰。
+      appendAgentDebugLog(
+        `session.messages timing ${id} total=${Math.round(performance.now() - loadT0)}ms fetch=${fetchMs}ms count=${msgCount} ${opts?.via || "click"} tag=${agentWindowTagRef.current}`
+      );
+      // 落地生效探针：落地走 transition，agentSessionsRef 镜像在提交后才更新。
+      // 两档采样区分「镜像延迟」与「永不生效/行被洗掉」——t=1200ms 仍 row=0 或
+      // loaded=0 即落地打空（updateAgentSessionById 找不到行或 transition 未提交）。
+      for (const [delayMs, mark] of [[100, "t=100ms"], [1200, "t=1200ms"]] as const) {
+        window.setTimeout(() => {
+          const row = agentSessionsRef.current.find((s) => s.id === id);
+          appendAgentDebugLog(
+            `session.messages landing ${id} ${mark} row=${row ? 1 : 0} loaded=${row?.loaded ? 1 : 0} msgs=${row?.messages?.length ?? -1} tag=${agentWindowTagRef.current}`
+          );
+        }, delayMs);
+      }
     }
   }
 
@@ -4559,7 +6192,7 @@ export function App() {
     appendAgentDebugLog(`session.messages load more ${id}`);
     const before = (session.nextCursor || "").trim();
     if (!before) {
-      agentLoadingOlderRef.current = false;
+      agentLoadingOlderRef.current.delete(id);
       return;
     }
     try {
@@ -4567,6 +6200,13 @@ export function App() {
       const merged = [...page.items, ...session.messages].filter((msg, index, arr) => arr.findIndex((item) => item.id === msg.id) === index);
       if (Object.keys(page.detailsById).length > 0) {
         setAgentDetailsByMessageId((prev) => ({ ...prev, ...page.detailsById }));
+      }
+      // 真分页后旧页的 task 卡不在首载 details 里:直接走子会话回填(绕过 shared
+      // 的按父会话 inflight 去重——那会把首载页的回填结果错误地当成整页结果)。
+      if (Object.keys(page.detailsById).length > 0) {
+        void hydrateTaskPartsFromChildSessions(id, page.detailsById)
+          .then((enriched) => setAgentDetailsByMessageId((prev) => ({ ...prev, ...enriched })))
+          .catch(() => {});
       }
       updateAgentSessionById(id, (s) => ({
         ...s,
@@ -4586,7 +6226,7 @@ export function App() {
       appendAgentDebugLog(`session.messages load more ${id} failed: ${e}`);
     } finally {
       // 头部插入由 AgentMessageStream 的 Virtuoso firstItemIndex 官方协议保持视觉锚点。
-      agentLoadingOlderRef.current = false;
+      agentLoadingOlderRef.current.delete(id);
     }
   }
 
@@ -4610,7 +6250,7 @@ export function App() {
     setAgentDetailsLoadingByMessageId((prev) => ({ ...prev, [mid]: true }));
     appendAgentDebugLog(`session.messages detailed load ${id} message=${serverMid}`);
     try {
-      const agentMessages = await agentClient.getMessages(id);
+      const agentMessages = await fetchSessionMessagesWithRetry(id);
       const toolResults = agentToolResultsByCallId(agentMessages);
       const hit = agentMessages
         .map((message) => agentMessageToDetailedMessage(message, toolResults))
@@ -4708,7 +6348,8 @@ export function App() {
     }
     agentSessionsRepoIdRef.current = targetRepo.id;
     if (selectedRepo?.id !== targetRepo.id) setSelectedRepo(targetRepo);
-    if (gitPaneRepo?.id !== targetRepo.id) setGitPaneRepo(targetRepo);
+    // 未武装（没开过 git 页签）或审查打开期间不重绑，git 面板不随新建会话漂移。
+    if (gitPaneArmed && !rightOptionalTabs.includes("review") && gitPaneRepo?.id !== targetRepo.id) setGitPaneRepo(targetRepo);
     setAgentSessionFetchLimit(getRepoSessionFetchLimit(targetRepo.id));
     setExpandedProjectIds((prev) => (prev.includes(targetRepo.id) ? prev : [...prev, targetRepo.id]));
     clearPendingSidebarSessionSelection();
@@ -4759,6 +6400,8 @@ export function App() {
       // 运行中「查看」停在骨架屏，直到子任务结束才有内容。
       const fallbackTitle = resolvedTitle || "子任务";
       setChildSessionPane({ sessionId: id, title: fallbackTitle });
+      // 新面板壳从干净状态起步：思考流式标记不残留上一个子会话的 true。
+      setAgentChildSessionReasoningStreaming(false);
       setAgentChildSessionPanel({
         sessionId: id,
         title: fallbackTitle,
@@ -4783,7 +6426,7 @@ export function App() {
     try {
       // open 模式的首轮快照改为 fire-and-forget 对账：结果走下方 refresh union 合并，
       // 不再阻塞首帧。这样运行中打开立即看到种子提问与实时步骤；快照可用后自动补历史。
-      const rawMessages = await agentClient.getMessages(id);
+      const rawMessages = await fetchSessionMessagesWithRetry(id);
       const chatMessages = rawMessages
         .map(agentMessageToChatMessage)
         .filter((item): item is AgentChatMessage => Boolean(item));
@@ -4886,7 +6529,9 @@ export function App() {
   function closeAgentChildSessionPanel() {
     setChildSessionPane(null);
     setAgentChildSessionPanel(null);
-    setRightPaneTab((current) => (current === "childSession" ? PINNED_RIGHT_PANE_TAB : current));
+    setAgentChildSessionReasoningStreaming(false);
+    // 子会话页签关闭后回到空态选择器，不自动激活终端/审查。
+    setRightPaneTab((current) => (current === "childSession" ? "" : current));
     // 子会话是最后一个页签时，关闭后同步收回右侧栏。
     if (rightOptionalTabs.length === 0) {
       setRightDrawerOpen(false);
@@ -4915,6 +6560,8 @@ export function App() {
         entry.reasoningDelta += delta;
         if (snapshot) entry.reasoningSnapshot = snapshot;
         childPanelReasoningMidRef.current.set(sessionId, messageId);
+        // 思考流式标记立即置位：下一帧外层段卡思考动效即转；flush 后由定时器回退。
+        setAgentChildSessionReasoningStreaming(true);
       } else {
         entry.textDelta += delta;
         if (snapshot) entry.textSnapshot = snapshot;
@@ -4924,11 +6571,20 @@ export function App() {
       if (childPanelStreamTimer.current === null) {
         childPanelStreamTimer.current = window.setTimeout(() => {
           childPanelStreamTimer.current = null;
+          // buffer 消费与 reasoning 置位都在事件期完成（updater 必须纯函数：并发渲染
+          // 重试会反复执行 updater，副作用 × 重试次数 → Maximum update depth）。
+          const current = agentChildSessionPanelRef.current;
+          if (!current) return;
+          const buffered = childPanelStreamBuffer.current.get(current.sessionId);
+          if (!buffered) return;
+          childPanelStreamBuffer.current.delete(current.sessionId);
+          // 本帧思考增量已消费：置回 false，让外层段卡动效在「无新 delta」时收口。
+          // 连续思考流下一条 delta 会立刻再置 true——24ms 合帧节奏下视觉连续不闪断。
+          if (buffered.reasoningDelta || buffered.reasoningSnapshot) {
+            setAgentChildSessionReasoningStreaming(false);
+          }
           setAgentChildSessionPanel((prev) => {
-            if (!prev) return prev;
-            const buffered = childPanelStreamBuffer.current.get(prev.sessionId);
-            if (!buffered) return prev;
-            childPanelStreamBuffer.current.delete(prev.sessionId);
+            if (!prev || prev.sessionId !== current.sessionId) return prev;
             return flushChildPanelStream(prev, buffered);
           });
         }, CHILD_PANEL_STREAM_BATCH_MS);
@@ -5488,6 +7144,7 @@ function reconcileAuthoritativeUserTurns(sessionId: string, history: AgentMessag
     const fallback = nextRepoSessions[Math.max(0, idx - 1)] ?? nextRepoSessions[0] ?? null;
     setSidebarAgentSessionsByRepo((prev) => ({ ...prev, [repoId]: nextRepoSessions }));
     setAgentSessions((prev) => prev.filter((session) => session.id !== id));
+    removeAgentPanelSid(id);
     markAgentSessionArchived(repoId, id);
     if (activeAgentSessionId === id) {
       if (fallback) {
@@ -5533,6 +7190,7 @@ function reconcileAuthoritativeUserTurns(sessionId: string, history: AgentMessag
     const next = snapshot.filter((s) => s.id !== id);
     const fallback = next[Math.max(0, idx - 1)] ?? next[0] ?? null;
     setAgentSessions(next);
+    removeAgentPanelSid(id);
     if (activeAgentSessionId === id && fallback) {
       beginAgentSessionHydration(fallback.id);
       selectAgentSession(fallback.id, "neighbor");
@@ -5718,7 +7376,6 @@ function reconcileAuthoritativeUserTurns(sessionId: string, history: AgentMessag
       const preferredRepo = all.find((repo) => pinnedRepoIds.includes(repo.id)) || all[0] || null;
       setRepos(all);
       if (preferredRepo && !selectedRepo) setSelectedRepo(preferredRepo);
-      if (preferredRepo && !gitPaneRepo) setGitPaneRepo(preferredRepo);
     } finally {
       // 幂等打点：仓库列表首次返回（含失败）即视为首批数据就绪，供启动屏判定。
       setReposLoaded(true);
@@ -5842,6 +7499,8 @@ function reconcileAuthoritativeUserTurns(sessionId: string, history: AgentMessag
       const all = await listRepositories();
       const imported = all.find((repo) => sameRepoPath(repo.path, result.targetDir));
       if (imported) setSelectedRepo(imported);
+      // 认识阶段从完成卡发起的远程导入：同样切入新工作区对话层。
+      enterImportedWorkspaceFromOnboarding();
     } catch (error) {
       if (isShareImportCancelled(error)) {
         setShareImportError("");
@@ -5879,6 +7538,18 @@ function reconcileAuthoritativeUserTurns(sessionId: string, history: AgentMessag
     if (busy || shareImportBusy || addProjectBusy) return;
     resetAddProjectDialog();
     setAddProjectOpen(true);
+  }
+
+  /** 认识阶段导入工作区成功后的跳转：切入该工作区对话层，并在内容纸留一条去向提示。 */
+  function enterImportedWorkspaceFromOnboarding() {
+    const flowHome = onboardingFlow.read().homePath.trim();
+    const repo = selectedRepoRef.current;
+    if (!repo || !flowHome || repo.path.trim() === flowHome) return;
+    setNavView("home");
+    setMainMode("agent");
+    setOnboardingNotice(
+      `已进入工作区「${repo.name}」，认识会话保留在首页「初次相识」里。`
+    );
   }
 
   function continueAddProjectStep() {
@@ -5928,6 +7599,8 @@ function reconcileAuthoritativeUserTurns(sessionId: string, history: AgentMessag
       setMessage(`已导入仓库: ${entry.name}`);
       setAddProjectOpen(false);
       resetAddProjectDialog();
+      // 认识阶段从完成卡发起的导入：成功后直接切入该工作区对话层。
+      enterImportedWorkspaceFromOnboarding();
     } catch (error) {
       setShareImportError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -6439,7 +8112,9 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     }
     agentCatalogLoadInFlightRef.current = true;
     try {
-      const state = agentProvidersToServerState(await agentClient.listProviders());
+      const providers = await agentClient.listProviders();
+      agentCatalogProvidersRef.current = providers;
+      const state = agentProvidersToServerState(providers);
       const snapshot = normalizeAgentServerProviderState(state);
       if (snapshot.providers.length === 0) {
         appendAgentDebugLog("server.providers catalog empty on first load");
@@ -6464,6 +8139,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     // 必须整表同步 providers/models：只改 connected 会在删除自定义供应商后留下僵尸条目。
     try {
       const providers = await agentClient.listProviders();
+      agentCatalogProvidersRef.current = providers;
       setAgentModelInfoByRef(indexAgentModelInfoByRef(providers));
       const state = agentProvidersToServerState(providers);
       const snapshot = normalizeAgentServerProviderState(state);
@@ -6535,6 +8211,200 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       appendAgentDebugLog(`service.ready error ${String(e)}`);
       return false;
     }
+  }
+
+  // ── 首次使用「认识你」：bootstrap ~/giteam + 认识会话 ──
+
+  /** 启动一次性 onboarding bootstrap（幂等）：确保 ~/giteam 存在并刷新状态。 */
+  const onboardingBootstrappedRef = useRef(false);
+  useEffect(() => {
+    if (!IS_TAURI || onboardingBootstrappedRef.current) return;
+    onboardingBootstrappedRef.current = true;
+    onboardingFlow.bootstrap((next) => {
+      appendAgentDebugLog(`onboarding.bootstrap phase=${next.phase} home=${next.homePath}`);
+    });
+  }, []);
+
+  /** 模型闸门：判定逻辑收敛在 lib/onboardingGate，这里只提供目录快照。 */
+  function onboardingModelConfigured(modelRef: string): boolean {
+    return isDefaultModelConfigured(modelRef || "", agentCatalogProvidersRef.current);
+  }
+
+  /**
+   * 启动认识会话：repoPath 指向 ~/giteam，注入 onboarding system prompt。
+   * agent 第一条消息即「我该怎么称呼你？」（由 model 生成，prompt 只规定行为）。
+   * modelOverride：模型面板选中后立即启动时传入，优先于 draft state（React 状态
+   * 异步生效，闭包读 draft 会拿到旧值——这是「选了 A 跑了 B」的时序根因）。
+   */
+  async function startOnboardingSession(modelOverride?: string) {
+    const flow = onboardingFlow.read();
+    const homePath = flow.homePath.trim();
+    if (!homePath) {
+      // bootstrap 尚未返回：延迟重试一次，避免闭包读到空 home 的旧快照。
+      appendAgentDebugLog("onboarding.start.skip home-not-ready");
+      window.setTimeout(() => {
+        if (!onboardingStartInFlightRef.current && onboardingFlow.read().homePath.trim()) {
+          void startOnboardingSession();
+        }
+      }, 120);
+      return;
+    }
+    // 幂等守卫：bootstrap 在仓库切换时可能被多次触发，只允许首个调用走到创建分支。
+    if (onboardingStartInFlightRef.current) return;
+    if (flow.sessionId.trim()) {
+      // 恢复链路：重启后 state 里已有 session_id。旧实现只切主页，会话既不进 agent 列表
+      // 也不被选中，首页访谈视图永远拿不到 activeAgentSessionId（onboardingSessionActive=false），
+      // 问题与输入框都无法出现；这里补齐完整恢复。
+      const sid = flow.sessionId.trim();
+      const home = homePath;
+      // 模型 gate 复检：磁盘 state 可能残留「模型还没配置时就写脏的 interview 阶段」
+      // （此前 draft 误放行 bug 的遗留物）。恢复分支必须与 bootstrap gate 同语义，
+      // 否则空模型直接进访谈，提问/回答链路全部无法工作。
+      const pendingModel = normalizeModelRef(activeAgentModel || agentDraftModel || "");
+      if (!onboardingModelConfigured(pendingModel)) {
+        // 启动早期 draft/catalog 可能尚未恢复：这里只暂缓恢复本会话，不把已持久化的
+        // interview 阶段降级回 model_setup。等 draft/catalog 就绪后由 model-setup
+        // resolved effect 重新走恢复链路，避免状态机被启动时序搅乱。
+        appendAgentDebugLog(`onboarding.resume.gate model-not-configured ref=${pendingModel || "(empty)"}`);
+        return;
+      }
+      onboardingStartInFlightRef.current = true;
+      try {
+        onboardingFlow.patch({ phase: "interview" });
+        const summary = await agentClient.getSession(sid);
+        const restored = agentSessionFromSummary(agentSummaryToChatSummary(summary), agentSessions.length + 1);
+        restored.title = "认识一下";
+        setAgentSessions((prev) => (
+          prev.some((session) => session.id === sid)
+            ? prev
+            : [restored, ...prev]
+        ));
+        bindAgentSessionToWorkspace(sid, home, "");
+        setMainMode("home");
+        if (activeAgentSessionIdRef.current.trim() !== sid) {
+          // 未加载消息的会话由「active 变化」effect 自动 loadAgentSessionMessages；
+          // onboarding 视图读 agentMessages（即该 effect 写入的数组），访谈问题因此恢复。
+          selectAgentSession(sid, "restore");
+        }
+        appendAgentDebugLog(`onboarding.resume session=${sid}`);
+      } catch (error) {
+        // 会话已被删除或服务端丢失：清空引用，走新建分支（catch 外的下方逻辑）。
+        appendAgentDebugLog(`onboarding.resume.missing ${sid} ${String(error)}`);
+        onboardingFlow.patch({ sessionId: "" });
+        onboardingFlow.persist({ sessionId: "" });
+      } finally {
+        onboardingStartInFlightRef.current = false;
+      }
+      return;
+    }
+    const parsedModel = normalizeModelRef(modelOverride || activeAgentModel || agentDraftModel || "");
+    const modelRef = parsedModel ? parseModelRef(parsedModel) : null;
+    const modelInfo = agentModelInfoByRef[parsedModel || ""] || null;
+    try {
+      appendAgentDebugLog("onboarding.start requested");
+      const createdAgent = await agentClient.createSession({
+        repoPath: homePath,
+        provider: modelRef?.provider,
+        model: modelRef?.model,
+        appendSystemPrompt: ONBOARDING_APPEND_SYSTEM_PROMPT,
+        thinking: toPiThinkingLevel(activeAgentThinkingLevel, modelInfo)
+      });
+      const created = agentSummaryToChatSummary(createdAgent);
+      created.title = "认识一下";
+      const next = agentSessionFromSummary(created, agentSessions.length + 1);
+      next.loaded = true;
+      setAgentSessions((prev) => (prev.some((s) => s.id === created.id) ? prev : [next, ...prev]));
+      const repoId = repos.find((repo) => normalizeWorkspacePath(repo.path) === normalizeWorkspacePath(onboardingHomePath))?.id || "";
+      if (repoId) upsertSidebarAgentSession(repoId, next);
+      const createdModelRef = modelRefFromAgentSummary(createdAgent) || parsedModel;
+      if (createdModelRef) {
+        selectAgentDraftModel(createdModelRef);
+        const parsedCreated = parseModelRef(createdModelRef);
+        if (parsedCreated) {
+          setAgentModelProvider(parsedCreated.provider);
+          setAgentSelectedModel(parsedCreated.model);
+        }
+      }
+      selectAgentSession(created.id, "new");
+      setDraftAgentSession(false);
+      bindAgentSessionToWorkspace(created.id, onboardingHomePath, "");
+      // 首轮访谈全自动通过工具授权（写文件装技能需要）。
+      void ensureSessionPermissionPreset(created.id, "full_access");
+      onboardingFlow.patch({ phase: "interview", sessionId: created.id });
+      onboardingFlow.persist({ phase: "interview", sessionId: created.id });
+      appendAgentDebugLog(`onboarding.started session=${created.id}`);
+    } catch (error) {
+      appendAgentDebugLog(`onboarding.start.error ${String(error)}`);
+      setError(String(error));
+      setMessage("认识会话启动失败，请检查模型配置");
+    }
+  }
+
+  /**
+   * onboarding 收尾判定：run 结束 + 当前是 onboarding 会话 + todo 无未完成项 → done。
+   * 由 prompt finalize 调用；todo 状态优先取 agentActiveTodosRef 镜像，为空回退权威历史。
+   * 兜底：agent 漏标收口 todo 但已输出「准备完成」总结时，协议标记本身即收束信号，
+   * 否则 phase 会永远停在 interview，首页的导入入口也无法出现。
+   */
+  function maybeCompleteOnboarding(
+    sessionId: string,
+    failure?: string,
+    authoritativeTodos?: AgentTodoItem[],
+    authorityMessages?: AgentMessage[]
+  ) {
+    // 硬失败恢复入口：清掉上一轮的 finishing 锁，agent 下轮完成后仍能正常判定 done。
+    if (failure && !isAgentAbortFailure(failure)) {
+      onboardingFinishingRef.current = false;
+    }
+    if (onboardingFinishingRef.current) return;
+    const sid = sessionId.trim();
+    const flow = onboardingFlow.read();
+    if (!sid || sid !== flow.sessionId.trim()) return;
+    if (flow.phase === "done") return;
+    // UI 镜像在 run 收口阶段会换键/清空，finalize 时机优先读权威历史里的 todowrite；
+    // 镜像非空时仍优先（与界面显示一致），为空才回退权威解析。
+    const todos = onboardingTodosRef.current.length > 0
+      ? onboardingTodosRef.current
+      : (authoritativeTodos || []);
+    const hasOpen = todos.some((todo) => todo.status === "pending" || todo.status === "in_progress");
+    appendAgentDebugLog(
+      `onboarding.complete.check session=${sid} mirror=${onboardingTodosRef.current.length}`
+      + ` authority=${authoritativeTodos?.length ?? 0} used=${todos.length} open=${hasOpen}`
+      + ` phase=${flow.phase} failure=${failure ? "1" : "0"}`
+    );
+    if (hasOpen) {
+      // 协议兜底：prompt 阶段四要求最终总结以「准备完成」开头；todo 只是过程状态，
+      // 收尾不该被一张漏更新的 todo 卡锁死。失败轮不兜底，让 agent 有机会重试。
+      const lastAssistantText = (() => {
+        const rows = Array.isArray(authorityMessages) ? authorityMessages : [];
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+          const msg = rows[i];
+          if (!msg || msg.role !== "assistant") continue;
+          const text = msg.parts
+            .map((part) => (part && part.type === "text" ? String(part.text || "") : ""))
+            .join("")
+            .trim();
+          if (text) return text;
+        }
+        return "";
+      })();
+      if (!failure && lastAssistantText.startsWith("准备完成")) {
+        appendAgentDebugLog(`onboarding.complete.protocol-fallback session=${sid}`);
+      } else {
+        return;
+      }
+    }
+    if (todos.length === 0) return; // 还在访谈段：不收尾。
+    // 硬失败（provider 断流等）不算准备完成：done 是不可逆状态，失败应留在会话里
+    // 让 agent 重试/总结；用户主动停止不算失败。
+    if (failure && !isAgentAbortFailure(failure)) {
+      appendAgentDebugLog(`onboarding.complete.skipped run-failed session=${sid} ${String(failure)}`);
+      return;
+    }
+    onboardingFinishingRef.current = true;
+    onboardingFlow.patch({ phase: "done" });
+    onboardingFlow.persist({ phase: "done", sessionId: sid });
+    appendAgentDebugLog(`onboarding.done session=${sid}`);
   }
 
   async function bootstrapAgentWorkspace(targetRepoId: string) {
@@ -6642,6 +8512,19 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       agentBootstrapDoneForRepoRef.current = serviceOk && providersOk ? repoId : "";
       // 启动屏信号：bootstrap 首轮结束（此时会话已选中，消息水合由 agentSessionLoading 覆盖）。
       setAgentBootstrapSettled(true);
+      // 首次使用分流：not_started + 未配置 → 写入 model_setup，首页展示模型配置面板；
+      // not_started + 已配置 → 直接进认识会话（老用户无感）。model_setup 是用户闸口：
+      // 必须由面板里明确选择模型才推进，bootstrap 不得代跳，否则清掉配置也回不到配置页。
+      if (onboardingFlow.read().phase !== "done") {
+        const flowPhase = onboardingFlow.read().phase;
+        if (flowPhase === "not_started" && !onboardingModelConfigured(activeAgentModel || agentDraftModel || "")) {
+          onboardingFlow.patch({ phase: "model_setup" });
+          onboardingFlow.persist({ phase: "model_setup" });
+          appendAgentDebugLog("onboarding.model-setup gate");
+        } else if (flowPhase !== "model_setup") {
+          void startOnboardingSession();
+        }
+      }
       appendAgentDebugLog(
         `bootstrap.done repo=${repoId} service=${serviceOk} providers=${providersOk} config=${configOk} modelConfig=${modelConfigOk} configuredModels=${configuredModelsOk} sessions=${sessionsOk}`
       );
@@ -6875,6 +8758,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     try {
       // pi 数据源：统一 catalog 的 hasCredential 即"已配置"语义。
       const agentProviders = await agentClient.listProviders();
+      agentCatalogProvidersRef.current = agentProviders;
       setAgentModelInfoByRef(indexAgentModelInfoByRef(agentProviders));
       const snapshot = buildAgentConfiguredProviderSnapshot(agentProvidersToGlobalConfig(agentProviders));
       setAgentGlobalConfigProviderMap(snapshot.providerMap);
@@ -7058,41 +8942,81 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     fromQueue?: boolean;
     /** Send-Now 插队冲刷：正文来自意图而非队头，出队逻辑不同。 */
     fromSendNow?: boolean;
+    /** 目标会话（多面板）。"" = 新建；缺省 = 聚焦面板（activeAgentSessionId）。 */
+    sessionOverride?: string;
   }) {
-    if (!ensureRepoSelected()) return;
+    const hasSessionOverride = options?.sessionOverride !== undefined;
+    const promptTargetSessionId = hasSessionOverride
+      ? (options?.sessionOverride ?? "").trim()
+      : resolvePromptTargetSessionId();
+    // 草稿目标：未指定 override 时沿用全局草稿态；指定 "" 面板总是新建。
+    const targetIsDraft = hasSessionOverride
+      ? !promptTargetSessionId
+      : draftAgentSessionRef.current;
+    // onboarding 认识会话挂载在 ~/giteam，不要求用户先选中工作区（首次使用时没有其他仓库）。
+    const isOnboardingPrompt = promptTargetSessionId === onboardingFlow.read().sessionId.trim()
+      && Boolean(onboardingFlow.read().homePath.trim());
+    if (!isOnboardingPrompt && !ensureRepoSelected()) return;
     const isQueueFlush = Boolean(options?.fromQueue);
     const isSendNowFlush = Boolean(options?.fromSendNow);
-    const typedPrompt = (options?.promptOverride ?? agentPromptInput).trim();
+    // 多面板：无 override 时草稿文本读聚焦面板镜像；有 override 时读该面板的键控草稿。
+    const targetDraftKey = promptTargetSessionId;
+    const fallbackDraftText = hasSessionOverride
+      ? (agentPromptInputBySessionRef.current[targetDraftKey] || "")
+      : agentPromptInput;
+    const fallbackAttachments = hasSessionOverride
+      ? (agentImageAttachmentsBySessionRef.current[targetDraftKey] || [])
+      : agentImageAttachments;
+    const typedPrompt = (options?.promptOverride ?? fallbackDraftText).trim();
     const prompt = typedPrompt;
     const attachments = options?.attachmentsOverride !== undefined
       ? options.attachmentsOverride
       : isQueueFlush
         ? []
-        : agentImageAttachments;
+        : fallbackAttachments;
     const graphRefs = isQueueFlush ? [] : agentGraphContextRefs;
     if (!prompt && attachments.length === 0 && graphRefs.length === 0) return;
+    /** 面板级草稿写回：聚焦面板同时维护单例镜像（快捷键/slash 等旧消费点不改）。 */
+    const writeTargetDraft = (text: string) => {
+      setAgentPromptInputBySession((prev) => (
+        prev[targetDraftKey] === text ? prev : { ...prev, [targetDraftKey]: text }
+      ));
+      setAgentImageAttachmentsBySession((prev) => (
+        targetDraftKey in prev && (prev[targetDraftKey] || []).length === 0 ? prev : { ...prev, [targetDraftKey]: [] }
+      ));
+      if (!hasSessionOverride || promptTargetSessionId === activeAgentSessionIdRef.current.trim()) {
+        setAgentPromptInput(text);
+        setAgentImageAttachments([]);
+      }
+    };
+    const restoreTargetAttachments = () => {
+      if (attachments.length === 0) return;
+      setAgentImageAttachmentsBySession((prev) => ({ ...prev, [targetDraftKey]: attachments }));
+      if (!hasSessionOverride || promptTargetSessionId === activeAgentSessionIdRef.current.trim()) {
+        setAgentImageAttachments(attachments);
+      }
+    };
     // 在任何 await 之前上锁并清空输入，避免连按 Enter 发出两次相同内容。
-    if (agentPromptSubmitLockRef.current) {
+    // 锁按会话分键：两个面板可并行各自发送，互不吞键。
+    if (agentPromptSubmitLockBySessionRef.current[promptTargetSessionId || ":draft"]) {
       // 冲刷被锁挡住时必须重试，否则插队意图会悬空既不在队列也不在时间线。
       if (isQueueFlush) {
-        const sid = resolvePromptTargetSessionId();
-        if (sid) scheduleNextQueuedFollowUp(sid, 48);
+        if (promptTargetSessionId) scheduleNextQueuedFollowUp(promptTargetSessionId, 48);
       }
       return;
     }
-    agentPromptSubmitLockRef.current = true;
+    agentPromptSubmitLockBySessionRef.current[promptTargetSessionId || ":draft"] = true;
     if (!isQueueFlush) {
-      setAgentPromptInput("");
-      setAgentImageAttachments([]);
+      writeTargetDraft("");
       setAgentGraphContextRefs([]);
     }
     const releaseSubmitLock = () => {
-      agentPromptSubmitLockRef.current = false;
+      agentPromptSubmitLockBySessionRef.current[promptTargetSessionId || ":draft"] = false;
     };
     const restoreComposer = () => {
       if (isQueueFlush) return;
-      setAgentPromptInput(prompt);
-      if (attachments.length > 0) setAgentImageAttachments(attachments);
+      writeTargetDraft(prompt);
+      restoreTargetAttachments();
       if (graphRefs.length > 0) setAgentGraphContextRefs(graphRefs);
     };
     /** 插队冲刷在写入 user 前失败：把意图放回待发送区，避免静默蒸发。 */
@@ -7106,7 +9030,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
 
     // busy 入队必须在任何 await 之前：否则 setModel/setThinking 期间 submit lock
     // 会吞掉二次发送，待发送区永远进不去。
-    const earlySessionId = resolvePromptTargetSessionId();
+    const earlySessionId = promptTargetSessionId;
     if (
       earlySessionId
       && !isQueueFlush
@@ -7129,7 +9053,22 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       return;
     }
 
-    const selectedModel = normalizeModelRef(activeAgentModel || "");
+    // 多面板：模型按目标会话解析（会话对象上的 provider/model 是唯一真相；
+    // 草稿目标沿用全局模型草稿链），不再假设目标一定是聚焦面板。
+    const targetSessionForModel = earlySessionId
+      ? agentSessionsRef.current.find((s) => s.id === earlySessionId) || null
+      : null;
+    const selectedModel = normalizeModelRef(resolveActiveAgentModel({
+      activeSessionId: earlySessionId,
+      sessionModelRef: modelRefFromChatSession(targetSessionForModel),
+      draftModel: agentDraftModel,
+      configuredModel: agentConfig?.configuredModel || "",
+      savedModels: agentSavedModels,
+      connectedProviders: agentConnectedProviders,
+      modelsByProvider: agentModelsByProvider,
+      providerNames: agentProviderNames,
+      enabledModels: agentEnabledModels
+    }) || "");
     if (!selectedModel) {
       bailSendNowToQueue(earlySessionId);
       restoreComposer();
@@ -7140,10 +9079,14 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       return;
     }
 
+    const onboardingRunRepoPath = isOnboardingPrompt
+      ? onboardingFlow.read().homePath.trim()
+      : "";
     const repoIdAtRun = selectedRepo?.id || newSessionTargetRepoId;
     // 用 ref 解析：点「新对话」后立刻发送时，state 里的 draft/active 可能尚未提交。
+    // 多面板：sessionOverride 指向具体会话时无视全局草稿态（那是聚焦面板的语义）。
     let sessionId = earlySessionId;
-    const shouldCreate = !sessionId || draftAgentSessionRef.current;
+    const shouldCreate = !sessionId || targetIsDraft;
     if (shouldCreate) {
       const attachmentOnlySeedTitle = attachments.find(
         (attachment) => !isImageAttachment(attachment)
@@ -7191,8 +9134,15 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         return;
       }
     }
-    const modelInfo = agentModelInfoByRef[activeAgentModel] || null;
-    const piThinking = toPiThinkingLevel(activeAgentThinkingLevel, modelInfo);
+    // 思考档位同样按目标会话解析（思考档位本身已按会话键控在 agentSessionThinkingLevel）。
+    const targetModelInfo = agentModelInfoByRef[selectedModel] || null;
+    const piThinking = toPiThinkingLevel(
+      clampThinkingLevelToModel(
+        agentSessionThinkingLevel[sessionId] || agentDraftThinkingLevel,
+        targetModelInfo
+      ),
+      targetModelInfo
+    );
     if (piThinking) {
       try {
         await agentClient.setThinking(sessionId, piThinking);
@@ -7279,7 +9229,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     agentMessageCache.invalidate(repoPath, sessionId);
     setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sessionId]: assistantId }));
     // 回合基线：发送时写工作区 manifest（路径 + sha256），结束时差集 = 本轮修改的文件。
-    const manifestRepo = selectedRepo?.path || repoPath;
+    const manifestRepo = selectedRepo?.path || repoPath || onboardingRunRepoPath;
     if (manifestRepo) {
       // 轮次序号 = 本会话第几个 user 消息（与渲染层按用户行计数的口径严格一致，
       // 含历史消息与运行时注入的 user 行）——diff 结果按此序号归档到对应轮。
@@ -7304,13 +9254,13 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     }
 
     const scrollToBottom = (options?: { force?: boolean }) => {
-      if (activeAgentSessionId !== sessionId) return;
+      if (!options?.force) return;
       // 仅 force（用户发送）时恢复贴底跟随：递增 signal 让 AgentMessageStream 的 stick ref 置 true，
       // 由其持续 rAF 物理钉底接管滚到底。不再用 scrollToIndex——它依赖 defaultItemHeight(160) 估算，
       // 实测校正那一帧就是「发送后气泡下移」抖动（问题2）。
-      if (!options?.force) return;
-      setAgentAutoFollowLatest(true);
-      setAgentStickResetSignal((n) => n + 1);
+      // 多面板：钉底信号按会话键控，非聚焦面板发送后同样钉自己的流。
+      bumpAgentStickResetSignal(sessionId);
+      if (activeAgentSessionId === sessionId) setAgentAutoFollowLatest(true);
     };
 
     // 同一 run 的 user + assistant 共享 turnId，归并对账按回合成组。
@@ -8328,6 +10278,13 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         case "tool.started": {
           flushStreamUpdates();
           const toolStartedId = String(event.toolCallId || "").trim();
+          // onboarding 收尾兜底：todowrite 的 started 事件携带完整 todo 快照，直接落
+          // ref。finalize 时历史投影/换键可能让权威解析为空，事件链路是最可靠的来源。
+          if (String(event.toolName || "").trim() === "todowrite"
+            && sessionId === onboardingFlow.read().sessionId.trim()) {
+            const eventTodos = parseAgentTodoItems(event.input);
+            if (eventTodos.length > 0) onboardingTodosRef.current = eventTodos;
+          }
           if (toolStartedId) {
             updateToolPart(currentServerAssistantId, buildToolPart({
               toolCallId: toolStartedId,
@@ -8662,7 +10619,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           const failureText = aborted ? "已暂停" : (rawError || "agent run failed");
           // 先清 busy，再写 error，避免「运行失败」横幅与「运行中 N / 停止键」同框。
           agentRunBusyBySessionRef.current[sessionId] = false;
-          setAgentRunBusyBySession((prev) => ({ ...prev, [sessionId]: false }));
+          setAgentRunBusyBySession((prev) => (prev[sessionId] ? { ...prev, [sessionId]: false } : prev));
           setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sessionId]: "" }));
           if (!currentServerAssistantId && currentLocalAssistantId) {
             currentServerAssistantId = `retry-pending:${runId}`;
@@ -8749,7 +10706,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         // 权威身份对账（含失败/暂停）：completed 丢失时用 history 回填映射，补齐后归并对账只出一行。
         let authorityMessages: AgentMessage[] = [];
         try {
-          authorityMessages = await agentClient.getMessages(sessionId);
+          authorityMessages = await fetchSessionMessagesWithRetry(sessionId);
           const reconciled = reconcileAuthoritativeUserTurns(sessionId, authorityMessages);
           appendAgentDebugLog(
             `agent.prompt.identityReconcile session=${sessionId} matched=${reconciled.matchedCount} pending=${reconciled.remainingPending}`
@@ -8771,6 +10728,18 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         if (failure && !sendNow && !aborted) {
           replaceQueuedFollowUps(sessionId, []);
         }
+        // onboarding 收尾：run 结束（含失败——agent 可能在失败轮已完成部分 todo，
+        // 这里只看 todo 是否还有未完成项）判定是否转入 done。
+        // 访谈视图错误提示：失败原因要能透到首页大字模式（对话视图横幅在 home 不可见）。
+        if (sessionId === onboardingFlow.read().sessionId.trim()) {
+          setOnboardingError(failure && !isAgentAbortFailure(failure) ? failure : "");
+        }
+        maybeCompleteOnboarding(
+          sessionId,
+          failure,
+          readAgentTodosFromMessages(authorityMessages),
+          authorityMessages
+        );
         // 成功收口不再按「正文已在 transcript」剔除排队：同文跟进会被误删且不会进列表。
         // 结束收口：只把 live 工具标成完成并写入 details，不再整表 reload history / 清空 live。
         // 否则会：本地 assistant id → 服务端 id 换键、live→history 结构切换、列表整段重挂，
@@ -8911,7 +10880,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
             // 与身份对账共用同一次权威拉取，成功收口不做第二次 IPC。
             const agentMessages = authorityMessages.length > 0
               ? authorityMessages
-              : await agentClient.getMessages(sessionId);
+              : await fetchSessionMessagesWithRetry(sessionId);
             const toolResults = agentToolResultsByCallId(agentMessages);
             const historyChat = agentMessages
               .map(agentMessageToChatMessage)
@@ -8988,7 +10957,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
 
         // 工具收口后再清 busy/streaming，避免「运行中→已运行」与 parts 切换分两帧闪。
         agentRunBusyBySessionRef.current[sessionId] = false;
-        setAgentRunBusyBySession((prev) => ({ ...prev, [sessionId]: false }));
+        setAgentRunBusyBySession((prev) => (prev[sessionId] ? { ...prev, [sessionId]: false } : prev));
         setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sessionId]: "" }));
 
         // 回合结束：当前工作区 vs 基线 manifest 逐文件比较（含 bash 间接写入，不依赖 git）。
@@ -9138,7 +11107,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
 
     // 乐观停止：立刻清 busy / 流式态，按钮可再发；runId 留给后台 finalize 收口。
     agentRunBusyBySessionRef.current[sid] = false;
-    setAgentRunBusyBySession((prev) => ({ ...prev, [sid]: false }));
+    setAgentRunBusyBySession((prev) => (prev[sid] ? { ...prev, [sid]: false } : prev));
     const streamingId = String(agentStreamingAssistantIdBySession[sid] || "").trim();
     setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sid]: "" }));
     updateAgentSessionById(sid, (session) => {
@@ -9173,7 +11142,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       // 手动暂停即回合终止：先做权威身份对账，再收口锚。暂停后的下一次 history
       // 对账因此有了显式 local→server 身份，同一回合不会再各出一行。
       try {
-        const authority = await agentClient.getMessages(sid);
+        const authority = await fetchSessionMessagesWithRetry(sid);
         const reconciled = reconcileAuthoritativeUserTurns(sid, authority);
         appendAgentDebugLog(
           `agent.prompt.abortIdentityReconcile session=${sid} matched=${reconciled.matchedCount} pending=${reconciled.remainingPending}`
@@ -9264,7 +11233,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       }
     }
     setAgentPromptInput(`/${cmd.trigger} `);
-    requestAnimationFrame(() => agentInputRef.current?.focus());
+    requestAnimationFrame(() => agentInputRef.current?.focus({ preventScroll: true }));
   }
 
   function referenceAgentSkill(skill: AgentSkillInfo) {
@@ -9281,7 +11250,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       resizeAgentInput();
       const el = agentInputRef.current;
       if (!el) return;
-      el.focus();
+      el.focus({ preventScroll: true });
       const end = el.value.length;
       el.setSelectionRange(end, end);
     });
@@ -9304,7 +11273,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       resizeAgentInput();
       const current = agentInputRef.current;
       if (!current) return;
-      current.focus();
+      current.focus({ preventScroll: true });
       current.setSelectionRange(cursor, cursor);
     });
   }
@@ -9312,7 +11281,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   async function pasteIntoAgentPromptFromContextMenu() {
     setComposerContextMenu(null);
     const el = agentInputRef.current;
-    el?.focus();
+    el?.focus({ preventScroll: true });
     const attachments = await readAgentClipboardAttachments();
     if (attachments.length > 0) {
       appendAgentAttachments(attachments);
@@ -9446,13 +11415,18 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   }
 
   function updateTerminalTabById(tabId: string, patch: Partial<TerminalTabState> | ((prev: TerminalTabState) => TerminalTabState)) {
-    setTerminalTabs((prev) =>
-      prev.map((tab) => {
-        if (tab.id !== tabId) return tab;
-        if (typeof patch === "function") return patch(tab);
-        return { ...tab, ...patch };
-      })
-    );
+    setTerminalTabs((prev) => {
+      const idx = prev.findIndex((tab) => tab.id === tabId);
+      if (idx < 0) return prev;
+      const tab = prev[idx];
+      const nextTab = typeof patch === "function" ? patch(tab) : { ...tab, ...patch };
+      // 320ms 轮询空转防线：浅比较全部字段（覆盖 function/object 两种 patch 形态），
+      // 全等返回原数组引用，终端静默期不再以 3.1Hz 心跳触发整树重渲染。
+      const changed = (Object.keys(nextTab) as (keyof TerminalTabState)[]).some(
+        (key) => nextTab[key] !== tab[key]
+      );
+      return changed ? prev.map((t, i) => (i === idx ? nextTab : t)) : prev;
+    });
   }
 
   function createTerminalTab() {
@@ -9474,15 +11448,15 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       });
     }
     delete terminalSeqRef.current[tabId];
-    setTerminalTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeTerminalTabId === tabId) {
-        const fallback = next[Math.max(0, idx - 1)] || next[0];
-        if (fallback) setActiveTerminalTabId(fallback.id);
-      }
-      return next;
-    });
+    // updater 必须纯函数：原实现在 updater 内 setActiveTerminalTabId，并发渲染重试
+    // 会放大成 render-phase setState。改为事件期两次独立 setState（React 自动合批）。
+    const closeIdx = terminalTabs.findIndex((t) => t.id === tabId);
+    const nextTabs = terminalTabs.filter((t) => t.id !== tabId);
+    setTerminalTabs(nextTabs);
+    if (activeTerminalTabId === tabId) {
+      const fallback = nextTabs[Math.max(0, closeIdx - 1)] || nextTabs[0];
+      if (fallback) setActiveTerminalTabId(fallback.id);
+    }
   }
 
   async function runTerminalCommand(command?: string) {
@@ -9791,6 +11765,29 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     ), candidates[0]);
   }
 
+  // MarkdownLite memo 生效前提：四个打开回调引用恒稳定。底层实现是组件内 async function
+  // 声明（每 render 重建），ref 镜像把「指向最新实现」与「引用稳定」解耦，回调零依赖管理。
+  const openWorkspacePathRef = useRef(openWorkspacePathInRightPane);
+  openWorkspacePathRef.current = openWorkspacePathInRightPane;
+  const openWorkspaceDirectoryRef = useRef(openWorkspaceDirectory);
+  openWorkspaceDirectoryRef.current = openWorkspaceDirectory;
+  const openLocalDirectoryRef = useRef(openLocalDirectory);
+  openLocalDirectoryRef.current = openLocalDirectory;
+  const openAttachmentRef = useRef(openAttachmentInRightPane);
+  openAttachmentRef.current = openAttachmentInRightPane;
+  const onOpenWorkspacePathStable = useCallback((path: string, line?: number) => {
+    void openWorkspacePathRef.current(path, line);
+  }, []);
+  const onOpenWorkspaceDirectoryStable = useCallback((path: string) => {
+    void openWorkspaceDirectoryRef.current(path);
+  }, []);
+  const onOpenLocalDirectoryStable = useCallback((path: string) => {
+    void openLocalDirectoryRef.current(path);
+  }, []);
+  const onOpenAttachmentStable = useCallback((uri: string, filename?: string, mime?: string) => {
+    void openAttachmentRef.current(uri, filename, mime);
+  }, []);
+
   async function openWorkspacePathInRightPane(path: string, line?: number) {
     const target = resolveToolFileTarget(path, {
       preferredRepoRoot: agentWorkspaceRoot,
@@ -9932,18 +11929,23 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   }
 
   function toggleRightDrawer() {
-    setRightDrawerOpen((wasOpen) => {
-      if (!wasOpen) {
-        setRightPaneTab((tab) => tab || PINNED_RIGHT_PANE_TAB);
-      }
-      return !wasOpen;
-    });
+    // 展开时不自动激活页签：无内容即空态选择器（审查/终端），用户显式选择。
+    setRightDrawerOpen((wasOpen) => !wasOpen);
+  }
+
+  // 审查页签钉定：展开瞬间把 git 面板锚到当前项目；打开期间会话/项目切换不再
+  // 自动重绑（三处 gate），关闭时解除（见 closeRightPaneTab）。
+  function pinGitPaneToSelectedRepo() {
+    if (!selectedRepo) return;
+    setGitPaneRepo((current) => (current?.id === selectedRepo.id ? current : selectedRepo));
   }
 
   function selectRightPaneTab(tab: RightPaneTab) {
     // childSession 是事件驱动的临时页签，不走 rightOptionalTabs 的持久可选列表。
     if (tab !== PINNED_RIGHT_PANE_TAB && tab !== "childSession" && !rightOptionalTabs.includes(tab)) return;
     if (tab === "childSession" && !childSessionPane) return;
+    // 审查：从其它页签切进来=展开 → 按当前项目钉定；已激活再点不重钉。
+    if (tab === "review" && rightPaneTab !== "review") pinGitPaneToSelectedRepo();
     setRightPaneTab(tab);
   }
 
@@ -9953,6 +11955,9 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       closeAgentChildSessionPanel();
       return;
     }
+    // 审查关闭=解除钉定：gitPaneRepo 回 null 即回到「跟随当前项目」基线，
+    // changes 激活时的重绑点会重新接管。
+    if (tab === "review") setGitPaneRepo(null);
     setRightOptionalTabs((tabs) => {
       // 关闭最后一个可选页签后自动收回右侧栏，避免留下空面板。
       if (tabs.length <= 1 && !childSessionPane && !standaloneRightFileTab) {
@@ -9960,7 +11965,8 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       }
       return tabs.filter((item) => item !== tab);
     });
-    setRightPaneTab((current) => (current === tab ? PINNED_RIGHT_PANE_TAB : current));
+    // 关闭激活页签回到空态选择器，不自动落终端。
+    setRightPaneTab((current) => (current === tab ? "" : current));
   }
 
   function openRightPane(tab: RightPaneTab) {
@@ -9972,12 +11978,13 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       return;
     }
     if (tab === "skills") {
-      openPluginsPage("skills");
+      openPluginsPage();
       return;
     }
     if (tab !== PINNED_RIGHT_PANE_TAB) {
       setRightOptionalTabs((tabs) => (tabs.includes(tab) ? tabs : [...tabs, tab]));
     }
+    if (tab === "review" && rightPaneTab !== "review") pinGitPaneToSelectedRepo();
     setRightPaneTab(tab);
     setRightDrawerOpen(true);
   }
@@ -10289,6 +12296,39 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     void refreshRepositories().catch((e) => setError(String(e)));
   }, []);
 
+  // onboarding bootstrap 可能新注册 ~/giteam 仓库；完成后补刷一次列表，
+  // 让侧栏/看板看到「Giteam」条目（幂等：仅 onboarding 会话存在时刷新）。
+  useEffect(() => {
+    if (!onboardingSessionId) return;
+    void refreshRepositories().catch(() => {});
+  }, [onboardingSessionId]);
+
+  // model_setup 是用户闸口：本地残留的 draft（比如以前用过的 provider）不算完成配置，
+  // 必须由 OnboardingModelSetup 面板里明确选择模型（handleOnboardingModelSelected）才推进。
+  // 这里不再有自动跳过 effect——否则清掉配置后依然会被 draft 兜底直接送进认识阶段。
+
+  // interview 恢复兜底：bootstrap 早期 draft/catalog 未就绪时，恢复分支会被模型闸门暂缓；
+  // 依赖数组里的模型/catalog 一旦就绪，这里重新触发 startOnboardingSession（内部恢复分支
+  // 带 sessionId/inflight 守卫，不会重复建会话）。
+  useEffect(() => {
+    if (onboardingPhase !== "interview" || !onboardingSessionId) return;
+    const pendingModel = normalizeModelRef(activeAgentModel || agentDraftModel || "");
+    if (!onboardingModelConfigured(pendingModel)) return;
+    appendAgentDebugLog(`onboarding.interview resolved → resume session=${onboardingSessionId}`);
+    void startOnboardingSession();
+  }, [onboardingPhase, onboardingSessionId, activeAgentModel, agentDraftModel, agentModelInfoByRef, agentConnectedProviders]);
+
+  // 面板内完成默认模型选择 → 立即推进到认识阶段（用户路径主触发点）。
+  // 先落草稿再启动会话：startOnboardingSession 闭包读 draft state 创建新会话，
+  // 时序上必须保证面板选中的模型写入后才建会话，否则会沿用旧 draft（例如残留的
+  // openai/gpt-5.5），这正是「设置完模型还在跑旧模型」的根因。
+  const handleOnboardingModelSelected = (modelRef: string) => {
+    const normalized = normalizeModelRef(modelRef);
+    appendAgentDebugLog(`onboarding.model-selected ${normalized} → start interview`);
+    if (normalized) selectAgentDraftModel(normalized);
+    void startOnboardingSession(normalized || undefined);
+  };
+
   useEffect(() => {
     if (!installingDep) return;
     const timer = window.setInterval(() => {
@@ -10502,7 +12542,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   }, []);
 
   useEffect(() => {
-    if (!gitPaneRepo) return;
+    if (!gitPaneArmed || !gitPaneRepo) return;
     resetGitPaneState();
     setError("");
     setMessage(`Git 目录: ${gitPaneRepo.name}`);
@@ -10514,7 +12554,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       setError(String(e));
       setMessage("目录 Git 数据加载失败");
     });
-  }, [gitPaneRepo?.id]);
+  }, [gitPaneRepo?.id, gitPaneArmed]);
 
   useEffect(() => {
     if (!gitPaneRepo || rightPaneTab !== "worktree") return;
@@ -10528,7 +12568,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   }, [selectedRepo?.id]);
 
   useEffect(() => {
-    if (!gitPanePath) {
+    if (!gitPanePath || !gitPaneArmed) {
       void stopGitWorktreeWatcher().catch(() => { });
       return;
     }
@@ -10539,7 +12579,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         gitAutoRefreshTimerRef.current = null;
       }
     };
-  }, [gitPanePath]);
+  }, [gitPanePath, gitPaneArmed]);
 
   useEffect(() => {
     const scheduleRefresh = (delay = 600) => {
@@ -10549,6 +12589,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       gitAutoRefreshTimerRef.current = window.setTimeout(() => {
         gitAutoRefreshTimerRef.current = null;
         if (!gitPanePathRef.current) return;
+        if (!gitPaneArmedRef.current) return;
         if (document.visibilityState === "hidden") return;
         if (gitAutoRefreshBlockedRef.current) return;
         const activePreviewPath = selectedAttachmentPreviewPathRef.current ? "" : selectedWorktreeFileRef.current;
@@ -10711,6 +12752,32 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     agentSessionsRef.current = agentSessions;
   }, [agentSessions]);
 
+  // React commit 归因探针：Profiler onRender 给出每次 commit 的 actualDuration，
+  // 阈值 200ms 记录（render-phase 回调，禁 setState——ref 收集，500ms 定时 flush
+  // 到 appendAgentDebugLog），用于定罪最贵的 commit 在渲染什么。
+  const reactCommitBufferRef = useRef<string[]>([]);
+  const reactCommitFlushAtRef = useRef(0);
+  const onAppRootRender = (id: string, phase: "mount" | "update" | "nested-update", actualDuration: number) => {
+    if (actualDuration < 200) return;
+    const now = performance.now();
+    reactCommitBufferRef.current.push(`react.commit ${id} ${phase} ${Math.round(actualDuration)}ms at=${Math.round(now)}`);
+    if (reactCommitFlushAtRef.current) return;
+    reactCommitFlushAtRef.current = now;
+    window.setTimeout(() => {
+      reactCommitFlushAtRef.current = 0;
+      const batch = reactCommitBufferRef.current;
+      reactCommitBufferRef.current = [];
+      for (const line of batch) appendAgentDebugLog(line, true);
+    }, 500);
+  };
+  // 右栏面板点名器：右栏五个重面板（child/browser/worktree/changes/terminal）
+  // 各包 Profiler，单面板贵时直接看哪块贡献。editor/sideBar/panel 三分支切分
+  // 探针已于定罪后撤除（2026-12-14，660ms 归因 GitChangesPanel 引用 churn）。
+  const onBranchRender = (id: string, phase: "mount" | "update" | "nested-update", actualDuration: number) => {
+    if (actualDuration < 150) return;
+    reactCommitBufferRef.current.push(`react.branch ${id} ${phase} ${Math.round(actualDuration)}ms`);
+  };
+
   useEffect(() => {
     activeAgentSessionIdRef.current = activeAgentSessionId;
   }, [activeAgentSessionId]);
@@ -10718,6 +12785,89 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   useEffect(() => {
     draftAgentSessionRef.current = draftAgentSession;
   }, [draftAgentSession]);
+
+  // ── 多面板对账 ────────────────────────────────────────────────────────────
+  // ref 同步：保证事件回调里读到的面板布局与渲染一致。
+  useEffect(() => {
+    agentPanelColumnsRef.current = agentPanelColumns;
+  }, [agentPanelColumns]);
+
+  // active → 面板：activeAgentSessionId 的一切变更入口（侧栏点击/新建/恢复/删除邻居/
+  // 子会话/回滚）统一落到「聚焦面板」上，无需各调用点各自关心面板。
+  useEffect(() => {
+    const sid = activeAgentSessionId.trim();
+    setAgentPanelColumns((prev) => {
+      const base = prev.length > 0 ? prev : [[""]];
+      const flat = flatAgentPanelColumns(base);
+      const hit = flat.indexOf(sid);
+      if (hit >= 0) {
+        focusedAgentPanelIndexRef.current = hit;
+        return base;
+      }
+      // 草稿面板（""）全局最多一个：再次进入草稿态时复用既有面板位。
+      if (!sid) {
+        const existingDraft = flat.indexOf("");
+        if (existingDraft >= 0) {
+          focusedAgentPanelIndexRef.current = existingDraft;
+          return base;
+        }
+      }
+      const idx = Math.min(Math.max(focusedAgentPanelIndexRef.current, 0), flat.length - 1);
+      const slot = agentPanelSlotAtFlatIndex(base, idx);
+      if (!slot) return base;
+      return base.map((col, c) =>
+        c === slot.col ? col.map((s, r) => (r === slot.row ? sid : s)) : col
+      );
+    });
+  }, [activeAgentSessionId]);
+
+  // 面板摘除只由显式删除入口（archive/remove）驱动，绝不按 agentSessions 内容反推：
+  // agentSessions 是「编辑器工作集」+ 当前仓库刷新会整表替换（mapped），按内容过滤会把
+  // 跨仓库/未加载/瞬空期的合法面板当已删除会话摘掉（多面板开不出来的根因）。
+
+  // 多窗口关闭（默认）：把残留的多面板布局收敛到聚焦面板单面板。旧模式的侧栏点击
+  // 走 selectAgentSession → 面板对账（替换聚焦面板内容）天然以单面板运行；这里只兜
+  // 「开着多面板时关掉设置」的切换瞬间。开启时不干预。
+  useEffect(() => {
+    if (generalSettings.multiWindowEnabled) return;
+    const flat = panelSessionsRefSynced();
+    if (flat.length <= 1) return;
+    const focus = flat[Math.min(Math.max(focusedAgentPanelIndexRef.current, 0), flat.length - 1)];
+    commitAgentPanelColumns([[focus]], 0);
+  }, [generalSettings.multiWindowEnabled]);
+
+  // 多面板水合：面板里未驻留（catalog 直出、无消息）的会话拉取消息。聚焦/非聚焦面板
+  // 统一走 agentLoadGate(fetch 锁由 loadAgentSessionMessages 内部 beginFetch/endFetch
+  // 自治），effect 只负责触发与取消——曾经的手工登记/释放（agentPanelHydratingIdsRef
+  // 双状态同步）是「cancelled 不释放 → 永久加载」bug 的温床（f0958272）。
+  // 会话列表用 ref 读、不进 deps：load 落地会换 agentSessions 引用，进 deps = 自激循环。
+  useEffect(() => {
+    const active = activeAgentSessionId.trim();
+    const targets = flatAgentPanelColumns(agentPanelColumns)
+      .map((sid) => sid.trim())
+      .filter((sid) => sid
+        && sid !== active
+        && !agentLoadGate.isFetching(sid))
+      .map((sid) => ({ sid, session: agentSessionsRef.current.find((s) => s.id === sid) || null }))
+      .filter((row) => row.session && !row.session.loaded && (row.session.messages?.length || 0) === 0);
+    if (targets.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      for (const target of targets) {
+        if (cancelled) break;
+        try {
+          await loadAgentSessionMessages(target.sid, resolveSessionRepoPath(target.sid) || repoPath, { via: 'panel' });
+        } catch (error) {
+          appendAgentDebugLog(`panel.hydrate.error sid=${target.sid} ${String(error)}`);
+        }
+      }
+    })();
+    return () => {
+      // 已开始的 load 各自 finally settle（gate 自治）；cancelled 只负责不再启动新 target。
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentPanelColumns, activeAgentSessionId, repoPath]);
 
   // 对齐 effect：后台数据通道。只派生 stale 提示信号，绝不替用户改写 active。
   // 首次选中交由 bootstrap 显式 selectAgentSession；列表瞬空时保留 active 不抖；
@@ -10828,13 +12978,23 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   }, [applyAgentModelVisibility]);
 
   // 自动化完成/失败通知：尊重全局 notificationsAgent。
+  // 失败时顺带点火一轮系统检查 agent（5 分钟节流）：任务失败的确定性推送
+  // 已进首页消息流，这里让系统层 agent 再做一次全面核查并推结论。
+  const lastFailureInspectRef = useRef(0);
   useEffect(() => {
     const unlistenPromise = listen<{ title?: string; body?: string }>(
       "giteam://automation-notify",
       (event) => {
-        if (!generalSettings.notificationsAgent) return;
         const title = String(event.payload?.title || "任务").trim() || "任务";
         const body = String(event.payload?.body || "").trim();
+        if (`${title} ${body}`.includes("失败")) {
+          const nowMs = Date.now();
+          if (nowMs - lastFailureInspectRef.current > 5 * 60_000) {
+            lastFailureInspectRef.current = nowMs;
+            void runSystemInspect().catch(() => {});
+          }
+        }
+        if (!generalSettings.notificationsAgent) return;
         void showSettingsNotification(title, body);
       }
     );
@@ -11061,7 +13221,18 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       try {
         const st = await invoke<GiteamMobileServiceStatus>("giteam_cli_get_mobile_service_status");
         if (stopped) return;
-        setMobileServiceStatus(st);
+        // 1.5s 轮询空转防线：状态字段全等保留 prev 引用，macOS 静默期不再每 1.5s 全量重渲染。
+        setMobileServiceStatus((prev) =>
+          prev &&
+          prev.cliInstalled === st.cliInstalled &&
+          prev.enabled === st.enabled &&
+          prev.port === st.port &&
+          prev.listeningPort === st.listeningPort &&
+          prev.running === st.running &&
+          prev.portRemapped === st.portRemapped
+            ? prev
+            : st
+        );
         setMobileServiceStatusError("");
       } catch (e) {
         if (stopped) return;
@@ -11165,11 +13336,16 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
 
   useEffect(() => {
     const sid = activeAgentSessionId;
-    const session = agentSessions.find((s) => s.id === sid);
+    // agentSessions 绝不能进 deps：loadAgentSessionMessages 的落地（哪怕只是入口
+    // 预检查的 loaded:true）都会换 agentSessions 引用，dep 回路 = effect 重跑 →
+    // 再 load → 再换引用 → 自激循环（Maximum update depth exceeded，2026-12-11 实证）。
+    // 改读同步镜像：会话对象在切换时刻是否存在以 ref 为准。
+    const session = agentSessionsRef.current.find((s) => s.id === sid);
     if (session && !session.loaded && selectedRepo) {
       void loadAgentSessionMessages(sid).catch((e) => setError(String(e)));
     }
-  }, [activeAgentSessionId, agentSessions, selectedRepo?.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAgentSessionId, selectedRepo?.id]);
 
   useEffect(() => {
     if (!selectedRepo || !repoPath || !activeAgentSessionId) return;
@@ -11179,7 +13355,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     agentPassiveSyncSeqRef.current = seq;
     let stopped = false;
     let refreshTimer: number | null = null;
-    const refresh = async () => {
+    const refresh = async (withListSync: boolean) => {
       if (stopped || agentPassiveSyncSeqRef.current !== seq) return;
       // 本机正在跑的 prompt：事件流是事实来源。此时拉 history 会把服务端 user id
       // 与乐观 `user-`/`assistant-` 并排合并，叠出重复气泡。
@@ -11192,8 +13368,15 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       }
       try {
         agentMessageCache.invalidate(repoPath, sessionId);
-        await loadAgentSessionMessages(sessionId);
-        if (!stopped && selectedRepo) {
+        // 不 force：effect 重建（每次聚焦切换）都会跑 600ms 首拉，force 会穿透短路
+        // 把「每次切会话」变成一轮完整全页 IPC（2026-12-14 实测回退）。消息事实来源
+        // 是 giteam://agent-event 事件流（含手机端发起），此处短路即是零成本确认。
+        await loadAgentSessionMessages(sessionId, repoPath);
+        // 列表整表对账只随低频兜底跑，不随聚焦切换跑（2026-12-14 开源对照定罪：
+        // TanStack Query 切换缓存 query 只检查该 query，绝不失效整个缓存；DSH 切换
+        // 零列表对账——此前每次切会话都发一轮 session.list IPC + 整表合并 = 多余
+        // 动作）。列表新鲜度由 30s 兜底 + 事件流驱动 + 点击入口自身的 list 刷新覆盖。
+        if (withListSync && !stopped && selectedRepo) {
           await refreshAgentSessions(getRepoSessionFetchLimit(selectedRepo.id));
         }
       } catch (error) {
@@ -11202,11 +13385,11 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     };
     refreshTimer = window.setTimeout(() => {
       refreshTimer = null;
-      void refresh();
+      void refresh(false);
     }, activeAgentSessionBusy ? 1200 : 600);
     // 空闲低频兜底：busy/idle 状态已由 giteam://agent-event 事件实时驱动（含手机端
     // 发起的会话），列表轮询只为标题/排序兜底；间隔从 5s 放宽到 30s 降低空闲 IPC。
-    const interval = window.setInterval(() => void refresh(), activeAgentSessionBusy ? 1500 : 30000);
+    const interval = window.setInterval(() => void refresh(true), activeAgentSessionBusy ? 1500 : 30000);
     return () => {
       stopped = true;
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
@@ -11214,38 +13397,25 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     };
   }, [repoPath, activeAgentSessionId, activeAgentSessionBusy, selectedRepo?.id]);
 
-  const agentRenderedMessages = useMemo(() => {
-    const visible = agentMessages;
-    const streamingId = activeAgentStreamingAssistantId;
-    const running = activeAgentSessionBusy;
-    return visible.filter((msg) => {
-      if (msg.role !== "assistant") return true;
-      if (msg.error?.trim() || /^Run failed\s*\n/i.test(msg.content || "")) return true;
-      if ((msg.content || "").trim()) return true;
-      const mappedServerMid = (agentServerMessageIdByLocalId[msg.id] || "").trim();
-      const liveParts =
-        (mappedServerMid && (agentLivePartsByServerMessageId[mappedServerMid] || []))
-        || agentLivePartsByServerMessageId[msg.id]
-        || [];
-      if (liveParts.length > 0) return true;
-      const detail = agentDetailsByMessageId[msg.id] || (mappedServerMid ? agentDetailsByMessageId[mappedServerMid] : undefined);
-      const loading = agentDetailsLoadingByMessageId[msg.id] || (mappedServerMid ? agentDetailsLoadingByMessageId[mappedServerMid] : false);
-      if (detail === undefined || loading) return true;
-      // 保留：当前正在流式输出的消息，或已经有内容的非流式消息
-      if (msg.id === streamingId && running) return true;
-      // 新增：如果消息有 detail.parts 内容，也保留（避免流式结束后短暂消失）
-      if (detail && Array.isArray(detail.parts) && detail.parts.length > 0) return true;
-      return false;
-    });
-  }, [
-    agentMessages,
-    activeAgentStreamingAssistantId,
-    activeAgentSessionBusy,
-    agentDetailsByMessageId,
-    agentDetailsLoadingByMessageId,
-    agentLivePartsByServerMessageId,
-    agentServerMessageIdByLocalId
-  ]);
+  const agentRenderedMessages = useMemo(
+    () => filterAgentRenderedMessages(agentMessages, {
+      streamingId: activeAgentStreamingAssistantId,
+      running: activeAgentSessionBusy,
+      serverMessageIdByLocalId: agentServerMessageIdByLocalId,
+      livePartsByServerMessageId: agentLivePartsByServerMessageId,
+      detailsByMessageId: agentDetailsByMessageId,
+      detailsLoadingByMessageId: agentDetailsLoadingByMessageId
+    }),
+    [
+      agentMessages,
+      activeAgentStreamingAssistantId,
+      activeAgentSessionBusy,
+      agentDetailsByMessageId,
+      agentDetailsLoadingByMessageId,
+      agentLivePartsByServerMessageId,
+      agentServerMessageIdByLocalId
+    ]
+  );
 
   const agentActiveTodos = useMemo(() => {
     const visible = agentMessages;
@@ -11264,81 +13434,51 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     }
     return [] as AgentTodoItem[];
   }, [agentMessages, agentServerMessageIdByLocalId, agentDetailsByMessageId, agentLivePartsByServerMessageId]);
-
-  const agentActiveQuestions = useMemo(() => {
-    const dismissed = new Set(agentDismissedQuestionsBySession[activeAgentSessionId] || []);
-    const sid = activeAgentSessionId.trim();
-    // PR6：从 agentInteractions 的 question kind 派生提问卡片数据。
-    return agentInteractions
-      .filter((item) => item.kind === "question" && (!sid || item.sessionId === sid))
-      .filter((item) => !dismissed.has(item.id))
-      .map((item): QuestionRequest => {
-        if (item.kind !== "question") return null as unknown as QuestionRequest;
-        return {
-          id: item.id,
-          sessionID: item.sessionId,
-          questions: item.questions.map((q) => ({
-            question: q.question,
-            header: q.header,
-            options: (q.options || []).map((opt) => ({ label: opt.label, description: opt.description })),
-            multiple: q.multiple === true,
-            custom: q.custom !== false,
-          })),
-          tool: { messageID: "", callID: item.toolCallId },
-        };
-      })
-      .filter(Boolean) as QuestionRequest[];
-  }, [agentInteractions, activeAgentSessionId, agentDismissedQuestionsBySession]);
-
-  const agentStaleQuestions = useMemo(() => {
-    if (agentActiveQuestions.length > 0) return [] as QuestionRequest[];
-    const visible = agentMessages;
-    const requests: QuestionRequest[] = [];
-    const seenIds = new Set<string>();
-    const dismissed = new Set(agentDismissedQuestionsBySession[activeAgentSessionId] || []);
-    for (let i = visible.length - 1; i >= 0; i -= 1) {
-      const msg = visible[i];
+  // onboarding 收尾判定镜像：finalize 在事件闭包内，只能安全读 ref。
+  onboardingTodosRef.current = agentActiveTodos;
+  // 访谈→准备段的视图切换信号：todo 是权威信号，但 agent 收敛后、写 todo 前可能
+  // 先做只读勘察（看现状/查环境），若只按「无 todo = 访谈」渲染，会把准备开始的
+  // 宣言当成问题继续用大字模式展示。访谈期协议禁止调用工具，所以首个工具调用
+  // 即视为准备段已开始（question 闸口只会出现在准备段，不受影响）。
+  const onboardingPreparationStarted = useMemo(() => {
+    if (agentActiveTodos.length > 0) return true;
+    for (let i = agentMessages.length - 1; i >= 0; i -= 1) {
+      const msg = agentMessages[i];
       if (msg.role !== "assistant") continue;
       const serverMid = (agentServerMessageIdByLocalId[msg.id] || "").trim();
       const detail = agentDetailsByMessageId[msg.id] || null;
       const fetchedParts = Array.isArray(detail?.parts) ? (detail.parts as AgentDetailedPart[]) : [];
       const liveParts = serverMid ? (agentLivePartsByServerMessageId[serverMid] || []) : [];
-      const detailParts = liveParts.length > 0 ? liveParts : fetchedParts;
-      for (let j = detailParts.length - 1; j >= 0; j -= 1) {
-        const part = detailParts[j] as any;
-        // PR6：question 是 pi 原生工具，part 形状为 {type:"toolCall", toolName:"question", status, input:{questions}}。
-        if (String(part?.type || "").trim() !== "toolCall") continue;
-        if (String(part?.toolName || "").trim() !== "question") continue;
-        const status = String(part?.status || "").trim().toLowerCase();
-        // question 等待回答时 part 处于 running（未收到 completed）。
-        if (status !== "running" && status !== "pending" && status !== "deciding") continue;
-        const questions = part?.input?.questions;
-        if (!Array.isArray(questions) || questions.length === 0) continue;
-        const id = `stale-question-${msg.id}-${String(part?.id || j)}`;
-        if (seenIds.has(id) || dismissed.has(id)) continue;
-        seenIds.add(id);
-        requests.push({
-          id,
-          sessionID: activeAgentSessionId,
-          questions: questions.map((q: any) => ({
-            question: String(q?.question || "").trim(),
-            header: String(q?.header || "").trim() || undefined,
-            options: Array.isArray(q?.options)
-              ? q.options
-                .map((opt: any) => ({
-                  label: String(opt?.label || "").trim(),
-                  description: String(opt?.description || "").trim() || undefined,
-                }))
-                .filter((opt: any) => opt.label)
-              : [],
-            multiple: q?.multiple === true,
-            custom: q?.custom !== false,
-          })),
-        });
+      const parts = liveParts.length > 0 ? liveParts : fetchedParts;
+      for (const part of parts) {
+        if (String((part as { type?: string })?.type || "") === "toolCall") return true;
       }
     }
-    return requests;
-  }, [agentActiveQuestions.length, agentMessages, agentServerMessageIdByLocalId, agentDetailsByMessageId, agentLivePartsByServerMessageId, activeAgentSessionId, agentDismissedQuestionsBySession]);
+    return false;
+  }, [agentMessages, agentServerMessageIdByLocalId, agentDetailsByMessageId, agentLivePartsByServerMessageId, agentActiveTodos]);
+
+  const agentActiveQuestions = useMemo(
+    () => deriveAgentQuestionRequests(
+      activeAgentSessionId.trim(),
+      agentInteractions,
+      agentDismissedQuestionsBySession[activeAgentSessionId] || []
+    ),
+    [agentInteractions, activeAgentSessionId, agentDismissedQuestionsBySession]
+  );
+
+  const agentStaleQuestions = useMemo(
+    () => (agentActiveQuestions.length > 0
+      ? [] as QuestionRequest[]
+      : deriveAgentStaleQuestionRequests(
+        activeAgentSessionId,
+        agentMessages,
+        agentServerMessageIdByLocalId,
+        agentDetailsByMessageId,
+        agentLivePartsByServerMessageId,
+        agentDismissedQuestionsBySession[activeAgentSessionId] || []
+      )),
+    [agentActiveQuestions.length, agentMessages, agentServerMessageIdByLocalId, agentDetailsByMessageId, agentLivePartsByServerMessageId, activeAgentSessionId, agentDismissedQuestionsBySession]
+  );
 
   const agentSideRailTodos = agentViewportTodos.length > 0 ? agentViewportTodos : agentActiveTodos;
   const agentSideRailTodoProgress = useMemo(() => {
@@ -11351,6 +13491,32 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       null;
     return { total, done, active };
   }, [agentSideRailTodos]);
+
+  // ── onboarding 首页视图派生 ──
+  // 模型配置阶段：未配置模型时首页渲染内嵌模型面板（复用设置页组件）。
+  const onboardingModelSetupActive = onboardingPhase === "model_setup";
+  // 当前 active 会话就是认识会话时，首页渲染访谈视图而非看板。
+  const onboardingSessionActive = Boolean(
+    onboardingPhase !== "done"
+    && onboardingSessionId.trim()
+  );
+  // 访谈段问题：首个问题固定为「我该怎么称呼你？」（UI 直接展示，不等 agent 生成、
+  // 也不需要模型已配置）；agent 回复后切到最后一条 assistant 文本（agent 接管提问）。
+  const onboardingQuestion = useMemo(() => {
+    if (!onboardingSessionActive) return "";
+    for (let i = agentMessages.length - 1; i >= 0; i -= 1) {
+      const msg = agentMessages[i];
+      if (msg.role !== "assistant") continue;
+      if (msg.error) continue;
+      const text = String(msg.content || "").trim();
+      if (text) return text;
+    }
+    return ONBOARDING_FIRST_QUESTION;
+  }, [onboardingSessionActive, agentMessages]);
+  const onboardingTodoProgress = agentSideRailTodoProgress;
+  // done 后首页的两态：折叠态 = 「初次相识」纸张卡；展开态 = 认识内容纸（对话空间）。
+  const profileStripVisible = onboardingPhase === "done" && !profileStripCollapsed;
+  const firstMeetExpanded = onboardingPhase === "done" && firstMeetOpen;
 
   function setAgentViewportTodosFromDom(nextTodos: AgentTodoItem[]) {
     const signature = nextTodos.map((todo) => `${todo.id}:${todo.status}:${todo.content}`).join("|");
@@ -11424,69 +13590,102 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   }, [worktreeTree]);
 
   useEffect(() => {
-    const sid = activeAgentSessionId.trim();
-    if (!sid) return;
-    const missing = agentMessages
-      .filter((msg) => msg.role === "assistant")
-      .filter((msg) => agentDetailsByMessageId[msg.id] === undefined && !agentDetailsLoadingByMessageId[msg.id])
-      .slice(-8);
-    if (missing.length === 0) return;
-    const missingIds = missing.map((msg) => msg.id);
+    // 多面板：逐面板补齐 assistant 详情 parts（无 detail 的历史 assistant 会被可见性
+    // 过滤掉，背景面板若不补齐会近乎空白）。草稿面板（""）跳过。
+    const panelIds = flatAgentPanelColumns(agentPanelColumns).map((sid) => sid.trim()).filter(Boolean);
+    if (panelIds.length === 0) return;
+    const missingBySid: Array<{ sid: string; ids: string[] }> = [];
+    for (const sid of panelIds) {
+      const session = agentSessions.find((s) => s.id === sid);
+      if (!session) continue;
+      const missing = session.messages
+        .filter((msg) => msg.role === "assistant")
+        .filter((msg) => agentDetailsByMessageId[msg.id] === undefined && !agentDetailsLoadingByMessageId[msg.id])
+        .slice(-8);
+      if (missing.length > 0) missingBySid.push({ sid, ids: missing.map((msg) => msg.id) });
+    }
+    if (missingBySid.length === 0) return;
+    const flatIds = missingBySid.flatMap((group) => group.ids);
     setAgentDetailsLoadingByMessageId((prev) => {
       const next = { ...prev };
-      for (const id of missingIds) next[id] = true;
+      for (const id of flatIds) next[id] = true;
       return next;
     });
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      void fetchAgentDetailedMessagePage(sid, "", AGENT_INITIAL_MESSAGE_FETCH_LIMIT)
-        .then((page) => {
-          if (activeAgentSessionId.trim() !== sid) return;
-          setAgentDetailsByMessageId((prev) => {
-            const next = { ...prev };
-            for (const id of missingIds) {
-              const serverId = (agentServerMessageIdByLocalId[id] || "").trim() || id;
-              next[id] = page.detailsById[serverId] || null;
-            }
-            return next;
-          });
-        })
-        .finally(() => {
-          setAgentDetailsLoadingByMessageId((prev) => {
-            const next = { ...prev };
-            for (const id of missingIds) next[id] = false;
-            return next;
-          });
+      void (async () => {
+        for (const group of missingBySid) {
+          if (cancelled) return;
+          try {
+            const page = await fetchAgentDetailedMessagePage(group.sid, "", AGENT_INITIAL_MESSAGE_FETCH_LIMIT);
+            if (cancelled) return;
+            setAgentDetailsByMessageId((prev) => {
+              const next = { ...prev };
+              for (const id of group.ids) {
+                const serverId = (agentServerMessageIdByLocalId[id] || "").trim() || id;
+                next[id] = page.detailsById[serverId] || null;
+              }
+              return next;
+            });
+          } catch (error) {
+            appendAgentDebugLog(`session.details.prefetch.error sid=${group.sid} ${String(error)}`);
+          }
+        }
+      })().finally(() => {
+        if (cancelled) return;
+        setAgentDetailsLoadingByMessageId((prev) => {
+          const next = { ...prev };
+          for (const id of flatIds) next[id] = false;
+          return next;
         });
+      });
     }, 120);
-    return () => window.clearTimeout(timer);
-  }, [activeAgentSessionId, agentMessages, agentDetailsByMessageId, agentDetailsLoadingByMessageId]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [agentPanelColumns, agentSessions, agentDetailsByMessageId, agentDetailsLoadingByMessageId]);
 
   const agentHasHiddenHistory = Boolean(activeAgentSession?.hasMore);
 
   // virtuoso 通过 atBottomStateChange 驱动跟随/暂停：贴底时跟随流式，离开底部则暂停并显示"跳到最新"。
-  const handleAgentAtBottomChange = useCallback((atBottom: boolean) => {
+  // 多面板：回调带会话 id，键控镜像恒写；聚焦面板再同步旧单例（onboarding 面复用）。
+  const handleAgentAtBottomChange = useCallback((atBottom: boolean, sessionIdArg?: string) => {
+    const sid = (sessionIdArg ?? activeAgentSessionId).trim();
+    const isFocused = !sessionIdArg || sid === activeAgentSessionId.trim();
     // 空会话/草稿态没有可滚动内容，忽略 virtuoso 卸载时的 atBottom=false，避免把旧会话的「拉到最新」带过来
-    if (agentShowEmptyState || draftAgentSession || !activeAgentSessionId) {
+    if (agentShowEmptyState || draftAgentSession || !sid) {
       if (!locateInFlightRef.current) {
-        setAgentAutoFollowLatest(true);
-        setAgentShowJumpLatest(false);
+        // 滚动热路径每帧都会进来：值等时必须返回 prev（引用稳定），否则 map spread 产生
+        // 新引用 → React 无法 bail out → 每帧重渲染整棵 App（多面板 = 数倍子树）。
+        setAgentAutoFollowLatestBySession((prev) => (prev[sid] === true ? prev : { ...prev, [sid]: true }));
+        setAgentShowJumpLatestBySession((prev) => (prev[sid] === false ? prev : { ...prev, [sid]: false }));
+        if (isFocused) {
+          setAgentAutoFollowLatest(true);
+          setAgentShowJumpLatest(false);
+        }
       }
       return;
     }
     // 搜索定位中：忽略 atBottom 抖动，禁止重新打开追底。
-    if (locateInFlightRef.current) {
+    if (locateInFlightRef.current && isFocused) {
       setAgentAutoFollowLatest(false);
       setAgentShowJumpLatest(true);
       return;
     }
-    setAgentAutoFollowLatest(atBottom);
-    setAgentShowJumpLatest(!atBottom);
+    // 同上：值等返回 prev，滚动中 atBottom 不变时零重渲染（官方 rAF 滚动每帧触发 scroll 事件）。
+    setAgentAutoFollowLatestBySession((prev) => (prev[sid] === atBottom ? prev : { ...prev, [sid]: atBottom }));
+    setAgentShowJumpLatestBySession((prev) => (prev[sid] === !atBottom ? prev : { ...prev, [sid]: !atBottom }));
+    if (isFocused) {
+      setAgentAutoFollowLatest(atBottom);
+      setAgentShowJumpLatest(!atBottom);
+    }
   }, [activeAgentSessionId, agentShowEmptyState, draftAgentSession]);
 
   // 会话切换（含切到草稿空会话）：清掉「拉到最新」；有真实会话时再滚到底。
   // pending/locate 故意不进 deps：定位结束清空 pending 时不得再滚 LAST。
   useEffect(() => {
-    agentLoadingOlderRef.current = false;
+    agentLoadingOlderRef.current.clear();
     if (!activeAgentSessionId || draftAgentSession) {
       if (!locateInFlightRef.current) {
         setAgentAutoFollowLatest(true);
@@ -11502,31 +13701,44 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     }
     setAgentAutoFollowLatest(true);
     setAgentShowJumpLatest(false);
+    // 多面板纯聚焦切换（目标会话已开在某面板）不 bump 钉底：面板在原地保有滚动位置，
+    // 强制拉底很突兀；换入新会话（sid 尚不在面板布局）仍拉底看最新。单面板切会话时
+    // 新 sid 必不在旧布局里，行为不变。同步读 ref：对账 effect 本轮才发起 setState、
+    // ref 下一轮才刷新，此刻读到的是变化前快照，恰好区分两种意图。
+    const isPanelSwitch =
+      activeAgentSessionId.trim() !== "" && panelSessionsRefSynced().includes(activeAgentSessionId.trim());
     const frame = window.requestAnimationFrame(() => {
       if (locateInFlightRef.current) return;
+      if (isPanelSwitch) return;
       // 贴底由 AgentMessageStream stickReset / 就绪 wake 负责；这里只保证切会话意图。
-      setAgentStickResetSignal((value) => value + 1);
+      bumpAgentStickResetSignal(activeAgentSessionId);
     });
     return () => window.cancelAnimationFrame(frame);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeAgentSessionId, draftAgentSession]);
 
-  function loadOlderAgentHistory() {
-    if (agentLoadingOlderRef.current) return;
-    const session = activeAgentSession;
+  function loadOlderAgentHistory(sessionIdArg?: string) {
+    const session = sessionIdArg
+      ? agentSessions.find((s) => s.id === sessionIdArg) || null
+      : activeAgentSession;
     if (!session?.hasMore) return;
-    agentLoadingOlderRef.current = true;
+    // 多面板：按会话在途去重，两个面板各自上滑加载互不阻塞。
+    if (agentLoadingOlderRef.current.has(session.id)) return;
+    agentLoadingOlderRef.current.add(session.id);
     void loadMoreAgentSessionMessages(session.id);
   }
 
-  function jumpAgentToLatest() {
-    locateInFlightRef.current = false;
-    setAgentAutoFollowLatest(true);
-    setAgentShowJumpLatest(false);
-    // 官方 Chat 的按钮是“切回 live edge”而非只做一次滚动：这里同样切到钉底跟随。
-    // rAF 循环在 Virtuoso 补测量、DOM 实测校正后继续钉到当前最新 max；一次性 scrollToIndex
-    // 只算一次落点，长消息补测后会停在旧 max，表现为“要点多次”。
-    setAgentStickResetSignal((value) => value + 1);
+  function jumpAgentToLatest(sessionIdArg?: string) {
+    const sid = (sessionIdArg ?? activeAgentSessionId).trim();
+    const isFocused = !sessionIdArg || sid === activeAgentSessionId.trim();
+    if (isFocused) locateInFlightRef.current = false;
+    setAgentAutoFollowLatestBySession((prev) => ({ ...prev, [sid]: true }));
+    setAgentShowJumpLatestBySession((prev) => ({ ...prev, [sid]: false }));
+    bumpAgentStickResetSignal(sid);
+    if (isFocused) {
+      setAgentAutoFollowLatest(true);
+      setAgentShowJumpLatest(false);
+    }
   }
 
   useEffect(() => {
@@ -11711,7 +13923,13 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       }}
     />
   );
-  const noRepos = repos.length === 0;
+  // onboarding 工作区（~/giteam）只承载认识会话，不作为用户项目展示：
+  // 未导入任何真实项目时侧栏/看板都不出现「Giteam」占位；导入首个项目后自然出现。
+  const visibleRepos = useMemo(
+    () => repos.filter((repo) => repo.path.trim() !== onboardingHomePath.trim()),
+    [repos, onboardingHomePath]
+  );
+  const noRepos = visibleRepos.length === 0;
   const selectedRemoteRepo = remoteReposWithServerState.find((repo) => repo.id === selectedRemoteRepoId) || null;
   const selectedRemoteRepoBranches = selectedRemoteRepo ? remoteRepoBranches[selectedRemoteRepo.id] || [] : [];
   const selectedRemoteRepoBranchError = selectedRemoteRepo ? remoteRepoBranchErrors[selectedRemoteRepo.id] || "" : "";
@@ -12001,330 +14219,851 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     }
   }
 
+  // ── 侧栏稳定动作集与数据快照 ────────────────────────────────────────────
+  // 动作函数身份恒定：闭包每次渲染换新（ref 中转），DesktopSidebar/ProjectRow/
+  // SessionRow 的 memo 才不会被回调引用击穿——流式期 App 全量渲染时侧栏不再陪跑。
+  const sidebarActionsRef = useRef<SidebarActions | null>(null);
+  sidebarActionsRef.current = {
+    onImportRepository: () => openAddProjectDialog(),
+    onCreateSession: () => void createAndSwitchAgentSessionForSidebar(),
+    onOpenSearch: () => setSearchPanelOpen(true),
+    onToggleRepoSessions: (repo) => toggleRepoSessions(repo),
+    onEnsureRepoSessions: (repo) => {
+      // 悬浮卡片需要任务数量：未加载且不在加载中时补拉一次会话列表。
+      if (hasLoadedSidebarRepoSessions(repo.id) || isRepoSessionsLoading(repo.id)) return;
+      void refreshSidebarRepoSessions(repo).catch((e) => setError(String(e)));
+    },
+    onOpenRepoContextMenu: (x, y, repo) => openRepoContextMenu(x, y, repo),
+    onTogglePinnedRepo: (repoId) => togglePinnedRepo(repoId),
+    onStartDraftSession: (repo) => startDraftSessionForRepo(repo),
+    onFocusDraftSession: () => agentInputRef.current?.focus({ preventScroll: true }),
+    onOpenSession: (repo, session) => openSessionFromSidebar(repo, session),
+    onOpenSystemSession: (session) => openSystemAgentSession(session),
+    onCreateSystemSession: () => void createSystemAgentSession(),
+    onArchiveSystemSession: (sessionId) => archiveSystemAgentSession(sessionId),
+    onArchiveSession: (repo, sessionId) => archiveAgentSession(repo, sessionId),
+    onLoadMoreSessions: (repo) => loadMoreSidebarRepoSessions(repo),
+    onOpenRightPane: (tab) => openRightPane(tab),
+    onOpenRemoteRepos: () => openRemoteRepoInspector(),
+  };
+  const sidebarActions = useMemo<SidebarActions>(() => ({
+    onImportRepository: () => sidebarActionsRef.current!.onImportRepository(),
+    onCreateSession: () => sidebarActionsRef.current!.onCreateSession(),
+    onOpenSearch: () => sidebarActionsRef.current!.onOpenSearch(),
+    onToggleRepoSessions: (repo) => sidebarActionsRef.current!.onToggleRepoSessions(repo),
+    onEnsureRepoSessions: (repo) => sidebarActionsRef.current!.onEnsureRepoSessions(repo),
+    onOpenRepoContextMenu: (x, y, repo) => sidebarActionsRef.current!.onOpenRepoContextMenu(x, y, repo),
+    onTogglePinnedRepo: (repoId) => sidebarActionsRef.current!.onTogglePinnedRepo(repoId),
+    onStartDraftSession: (repo) => sidebarActionsRef.current!.onStartDraftSession(repo),
+    onFocusDraftSession: () => sidebarActionsRef.current!.onFocusDraftSession(),
+    onOpenSession: (repo, session) => sidebarActionsRef.current!.onOpenSession(repo, session),
+    onOpenSystemSession: (session) => sidebarActionsRef.current!.onOpenSystemSession(session),
+    onCreateSystemSession: () => sidebarActionsRef.current!.onCreateSystemSession(),
+    onArchiveSystemSession: (sessionId) => sidebarActionsRef.current!.onArchiveSystemSession(sessionId),
+    onArchiveSession: (repo, sessionId) => sidebarActionsRef.current!.onArchiveSession(repo, sessionId),
+    onLoadMoreSessions: (repo) => sidebarActionsRef.current!.onLoadMoreSessions(repo),
+    onOpenRightPane: (tab) => sidebarActionsRef.current!.onOpenRightPane(tab),
+    onOpenRemoteRepos: () => sidebarActionsRef.current!.onOpenRemoteRepos(),
+  }), []);
+  // 数据快照：按 repo 查表且引用稳定（accessor 函数 + 逐渲染 slice 数组会双重击穿 memo）。
+  const sidebarSessionMaps = useMemo<SidebarSessionMaps>(() => {
+    const sessionsByRepo: Record<string, AgentChatSession[]> = {};
+    const hasMoreByRepo: Record<string, boolean> = {};
+    const loadingByRepo: Record<string, boolean> = {};
+    const pagingByRepo: Record<string, boolean> = {};
+    const loadedByRepo: Record<string, boolean> = {};
+    for (const repo of visibleRepos) {
+      const id = repo.id;
+      const sessions = sidebarAgentSessionsByRepo[id];
+      const limit = Math.max(AGENT_SESSION_PAGE_SIZE, sidebarAgentSessionFetchLimitByRepo[id] ?? AGENT_SESSION_PAGE_SIZE);
+      sessionsByRepo[id] = sessions && sessions.length > limit ? sessions.slice(0, limit) : sessions || [];
+      hasMoreByRepo[id] = Boolean(sidebarAgentSessionHasMoreByRepo[id]);
+      loadingByRepo[id] = Boolean(sidebarAgentSessionLoadingByRepo[id]);
+      pagingByRepo[id] = Boolean(sidebarAgentSessionPagingByRepo[id]);
+      // loaded 只有 ref 镜像（加载完成时 sessions state 随之变化触发重算），渲染期读 ref 与旧 accessor 同语义。
+      loadedByRepo[id] = Boolean(sidebarAgentSessionLoadedByRepoRef.current[id]);
+    }
+    return { sessionsByRepo, hasMoreByRepo, loadingByRepo, pagingByRepo, loadedByRepo };
+  }, [visibleRepos, sidebarAgentSessionsByRepo, sidebarAgentSessionFetchLimitByRepo, sidebarAgentSessionHasMoreByRepo, sidebarAgentSessionLoadingByRepo, sidebarAgentSessionPagingByRepo]);
+  // 分支选择器数据快照：回调经 ref 中转保持稳定，deps 只留数据。
+  const branchPickerCallbacksRef = useRef<{
+    checkout: (b: string) => void;
+    create: (b: string) => Promise<string | null | void> | string | null | void;
+    refresh: () => void;
+  }>({ checkout: () => {}, create: () => {}, refresh: () => {} });
+  branchPickerCallbacksRef.current = {
+    checkout: (branchName) => void checkoutBranchFromTopology(branchName),
+    create: (branchName) => createAndCheckoutBranch(branchName),
+    refresh: () => void refreshBranchListForPicker(),
+  };
+  const sidebarBranchPicker = useMemo(() => selectedRepo ? {
+    repoName: selectedRepo.name,
+    currentBranch: worktreeOverview.branch || selectedBranch,
+    branches,
+    uncommittedCount: worktreeChangeStats.total,
+    busy,
+    onCheckoutBranch: (branchName: string) => branchPickerCallbacksRef.current.checkout(branchName),
+    onCreateAndCheckout: (branchName: string) => branchPickerCallbacksRef.current.create(branchName),
+    onRefreshBranches: () => branchPickerCallbacksRef.current.refresh(),
+  } : null, [selectedRepo, worktreeOverview.branch, selectedBranch, branches, worktreeChangeStats.total, busy]);
+
   const sideBar = (
     <DesktopSidebar
       text={appText}
       noRepos={noRepos}
+      onboardingActive={onboardingPhase !== "done"}
       busy={busy}
       agentInstalled={true}
-      repos={repos}
+      repos={visibleRepos}
       pinnedRepoIds={pinnedRepoIds}
       expandedProjectIds={expandedProjectIds}
       selectedRepoId={selectedRepo?.id || ""}
       activeSessionId={activeAgentSessionId}
       draftRepoId={draftAgentSession ? (selectedRepo?.id || "") : ""}
       sessionBusyById={agentRunBusyBySession}
-      getVisibleRepoSessions={getVisibleRepoSessions}
-      hasMoreRepoSessions={hasMoreRepoSessions}
-      isRepoSessionsLoading={isRepoSessionsLoading}
-      isRepoSessionsPaging={isRepoSessionsPaging}
-      isRepoSessionsLoaded={hasLoadedSidebarRepoSessions}
-      onImportRepository={() => openAddProjectDialog()}
-      onCreateSession={() => void createAndSwitchAgentSessionForSidebar()}
-      onOpenSearch={() => setSearchPanelOpen(true)}
-      onToggleRepoSessions={toggleRepoSessions}
-      onEnsureRepoSessions={(repo) => {
-        // 悬浮卡片需要任务数量：未加载且不在加载中时补拉一次会话列表。
-        if (hasLoadedSidebarRepoSessions(repo.id) || isRepoSessionsLoading(repo.id)) return;
-        void refreshSidebarRepoSessions(repo).catch((e) => setError(String(e)));
-      }}
-      onOpenRepoContextMenu={openRepoContextMenu}
-      onTogglePinnedRepo={togglePinnedRepo}
-      onStartDraftSession={startDraftSessionForRepo}
-      onFocusDraftSession={() => agentInputRef.current?.focus()}
-      onOpenSession={openSidebarAgentSession}
-      onArchiveSession={(repo, sessionId) => archiveAgentSession(repo, sessionId)}
-      onLoadMoreSessions={(repo) => void loadMoreSidebarRepoSessions(repo)}
+      actions={sidebarActions}
+      sessionMaps={sidebarSessionMaps}
+      systemSessions={sidebarSystemSessions}
       rightDrawerOpen={rightDrawerOpen}
       rightPaneTab={rightPaneTab}
       rightOptionalTabs={rightOptionalTabs}
       rightModules={rightModuleVisibility}
-      branchPicker={selectedRepo ? {
-        repoName: selectedRepo.name,
-        currentBranch: worktreeOverview.branch || selectedBranch,
-        branches,
-        uncommittedCount: worktreeChangeStats.total,
-        busy,
-        onCheckoutBranch: (branchName) => void checkoutBranchFromTopology(branchName),
-        onCreateAndCheckout: (branchName) => createAndCheckoutBranch(branchName),
-        onRefreshBranches: () => void refreshBranchListForPicker(),
-      } : null}
-      onOpenRightPane={openRightPane}
+      branchPicker={sidebarBranchPicker}
       remoteRepoActive={rightDrawerOpen && rightPaneTab === "remoteRepos"}
-      onOpenRemoteRepos={openRemoteRepoInspector}
     />
   );
 
-  const centerPane = (
-    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background">
-      <div className={agentShowEmptyState ? "flex min-h-0 flex-1 flex-col items-center justify-center" : "flex min-h-0 flex-1 flex-col overflow-hidden"}>
-        <AgentChatFrame
-          empty={agentShowEmptyState}
-          theme={theme}
-          navigatorStyle={generalSettings.navigatorStyle}
-          navigatorSide={generalSettings.navigatorSide}
-          jumpLatest={
-            !agentShowEmptyState && agentShowJumpLatest ? (
-              <Button
-                className="size-9 rounded-full border border-border/60 bg-card shadow-md"
-                onClick={jumpAgentToLatest}
-                aria-label="拉到最新"
-                title="拉到最新"
-                variant="ghost"
-                size="icon"
-              >
-                <ArrowDownIcon />
-              </Button>
-            ) : null
+  // ── 多面板视图派生与渲染 ──────────────────────────────────────────────────
+  // 每个打开面板一份视图：消息可见性/模型/思考/提问/审批/草稿/滚动意图全部按会话解析。
+  // 聚焦面板的旧单例派生（agentMessages/agentRenderedMessages 等）保留不动——onboarding
+  // 首页、快捷键、搜索等仍消费它们；对话页渲染改走这里的 per-panel 视图。
+  // displayAgentPanelColumns 在渲染期就地合并 active（不等对账 effect 提交），切会话零帧滞后；
+  // effect 只负责把同一结果落回 state 持久化。扁平面板列表是它的列优先展开，单一合并实现。
+  const displayAgentPanelColumns = useMemo(() => {
+    const base = agentPanelColumns.length > 0 ? agentPanelColumns : [[""]];
+    const sid = activeAgentSessionId.trim();
+    const flat = flatAgentPanelColumns(base);
+    if (flat.includes(sid)) return base;
+    const idx = Math.min(Math.max(focusedAgentPanelIndexRef.current, 0), flat.length - 1);
+    const slot = agentPanelSlotAtFlatIndex(base, idx);
+    if (!slot) return base;
+    return base.map((col, c) =>
+      c === slot.col ? col.map((s, r) => (r === slot.row ? sid : s)) : col
+    );
+  }, [agentPanelColumns, activeAgentSessionId]);
+  const displayAgentPanels = useMemo(
+    () => flatAgentPanelColumns(displayAgentPanelColumns),
+    [displayAgentPanelColumns]
+  );
+
+  // Activity keepalive 已回退(2026-12-14 官方文档实证):「hidden 不渲染零成本」是误解——
+  // react.dev 明确 "While hidden, children still re-render in response to new props, albeit
+  // at a lower priority"。12 个常驻实例(4 槽×3 历史)在流式期随 App 每渲染持续后台重渲染,
+  // WKWebView 单线程下抢占交互帧=切面板卡(误用根源)。官方适用场景是 1-2 个实例(sidebar/
+  // 单 tab 组)。「切回旧会话全量重解析」的正确路线=DSH 同款渲染产物缓存(markdown 块级
+  // 缓存跨实例),与 DOM keepalive 是两条路,另行立项。
+
+  // 面板候选冻结:聚焦面板的全局工作区候选缓存到该会话名下,失焦后继续沿用同一数组引用。
+  // 候选在「有↔无」间跳变会让 MarkdownLite 的路径链接化(等宽 0.94em)↔纯文本(正文 1em)
+  // 重排,消息行数变化,同 scrollTop 下内容整体位移——「点别的面板,这个面板内容滑动」的根因。
+  const agentPanelCandidatesBySessionRef = useRef<Record<string, { files: string[]; dirs: string[] }>>({});
+  useEffect(() => {
+    const sid = activeAgentSessionId.trim();
+    if (!sid) return;
+    const cache = agentPanelCandidatesBySessionRef.current;
+    const prev = cache[sid];
+    if (prev && prev.files === agentWorkspaceFileCandidates && prev.dirs === agentWorkspaceDirectoryCandidates) return;
+    cache[sid] = { files: agentWorkspaceFileCandidates, dirs: agentWorkspaceDirectoryCandidates };
+  }, [activeAgentSessionId, agentWorkspaceFileCandidates, agentWorkspaceDirectoryCandidates]);
+
+  const agentPanelViewsCacheRef = useRef<Map<string, AgentSessionPanelView>>(new Map());
+  const agentPanelViews = useMemo(() => {
+    const views: Record<string, AgentSessionPanelView> = {};
+    for (const panelSid of displayAgentPanels) {
+      const sid = panelSid.trim();
+      const session = sid ? agentSessions.find((s) => s.id === sid) || null : null;
+      const messages = session?.messages ?? [];
+      const busy = Boolean(sid && agentRunBusyBySession[sid]);
+      const streamingAssistantId = sid ? (agentStreamingAssistantIdBySession[sid] || "") : "";
+      const isFocused = sid === activeAgentSessionId.trim();
+      const model = resolveActiveAgentModel({
+        activeSessionId: sid,
+        sessionModelRef: modelRefFromChatSession(session),
+        draftModel: agentDraftModel,
+        configuredModel: agentConfig?.configuredModel || "",
+        savedModels: agentSavedModels,
+        connectedProviders: agentConnectedProviders,
+        modelsByProvider: agentModelsByProvider,
+        providerNames: agentProviderNames,
+        enabledModels: agentEnabledModels
+      });
+      // 已有可展示内容时不得再盖「加载会话中…」——多面板水合 id 曾泄漏导致
+      // loaded 后仍转圈（大会话点开右侧面板永久加载）。
+      const hasRenderable = Boolean(session?.loaded || messages.length > 0);
+      const loading = sid
+        ? (hasRenderable
+          ? false
+          : isFocused
+            // 聚焦面板：常规 loading 之外，点击刚开、仍在后台水合的面板也要显示 loading，
+            // 否则会先闪一帧空态再闪内容。
+            ? agentSessionLoading
+            : Boolean(session && !session.loaded))
+        : false;
+      const empty = !loading && messages.length === 0;
+      const renderedMessages = filterAgentRenderedMessagesCached(messages, {
+        streamingId: streamingAssistantId,
+        running: busy,
+        serverMessageIdByLocalId: agentServerMessageIdByLocalId,
+        livePartsByServerMessageId: agentLivePartsByServerMessageId,
+        detailsByMessageId: agentDetailsByMessageId,
+        detailsLoadingByMessageId: agentDetailsLoadingByMessageId
+      });
+      const usageScan = scanAgentSessionUsage(session);
+      const dismissedQuestions = agentDismissedQuestionsBySession[sid] || EMPTY_STRING_ARRAY;
+      // 派生字段走引用缓存：deps 未变返回同引用，view 快照比对才可能在非聚焦面板命中。
+      const activeQuestions = deriveViewField(`q:${sid || ":draft"}`, [agentInteractions, dismissedQuestions], () =>
+        deriveAgentQuestionRequests(sid, agentInteractions, dismissedQuestions)
+      );
+      const staleQuestions = activeQuestions.length > 0
+        ? EMPTY_QUESTIONS
+        : deriveViewField(
+          `sq:${sid || ":draft"}`,
+          [messages, agentServerMessageIdByLocalId, agentDetailsByMessageId, agentLivePartsByServerMessageId, dismissedQuestions],
+          () =>
+            deriveAgentStaleQuestionRequests(
+              sid,
+              messages,
+              agentServerMessageIdByLocalId,
+              agentDetailsByMessageId,
+              agentLivePartsByServerMessageId,
+              dismissedQuestions
+            )
+        );
+      const panelAgentRaw = sid ? (agentSessionAgent[sid] || "") : "";
+      const panelAgentNormalized = panelAgentRaw.trim().toLowerCase();
+      const agentName = isComposerAgentName(panelAgentNormalized)
+        ? panelAgentNormalized
+        : normalizeComposerAgentName(agentDraftAgent);
+      const modelInfo = agentModelInfoByRef[model] || null;
+      const thinkingLevel = clampThinkingLevelToModel(
+        normalizeThinkingLevel(
+          sid ? (agentSessionThinkingLevel[sid] || agentDraftThinkingLevel) : agentDraftThinkingLevel
+        ),
+        modelInfo
+      );
+      const panelWorkspaceRoot = sid
+        ? (isFocused ? agentWorkspaceRoot : (resolveSessionRepoPath(sid) || agentWorkspaceRoot))
+        : agentWorkspaceRoot;
+      const sameWorkspace = normalizeWorkspacePath(panelWorkspaceRoot) === normalizeWorkspacePath(agentWorkspaceRoot);
+      const panelRepoName = sid && sidebarSystemSessions.some((s) => s.id === sid)
+        ? "Giteam"
+        : repos.find((repo) => normalizeWorkspacePath(repo.path) === normalizeWorkspacePath(panelWorkspaceRoot))?.name
+          || selectedRepo?.name
+          || "Giteam";
+      const draftText = agentPromptInputBySession[panelSid] ?? "";
+      const attachments = agentImageAttachmentsBySession[panelSid] ?? EMPTY_AGENT_ATTACHMENTS;
+      const view: AgentSessionPanelView = {
+        sid,
+        session,
+        isFocused,
+        isDraft: !sid,
+        busy,
+        loading,
+        empty,
+        messages,
+        renderedMessages,
+        streamingAssistantId,
+        model,
+        thinkingLevel,
+        thinkingOptions: deriveViewField(`th:${model}`, [modelInfo], () => thinkingLevelsForModel(modelInfo)),
+        agentName,
+        permissions: deriveViewField(`perm:${sid || ":draft"}`, [agentInteractions], () =>
+          filterAgentPermissionInteractions(sid, agentInteractions)
+        ),
+        activeQuestions,
+        staleQuestions,
+        usage: usageScan.usage ?? undefined,
+        breakdown: usageScan.breakdown ?? undefined,
+        contextWindow: modelInfo?.contextWindow ?? null,
+        workspaceRoot: panelWorkspaceRoot,
+        // 非聚焦面板沿用聚焦期间缓存的候选(同引用):候选清空会触发 MarkdownLite
+        // 路径链接化↔纯文本重排,消息高度变化,滚动位置不变时内容整体位移。
+        workspaceFileCandidates: sameWorkspace
+          ? agentWorkspaceFileCandidates
+          : (agentPanelCandidatesBySessionRef.current[sid]?.files ?? EMPTY_STRING_ARRAY),
+        workspaceDirectoryCandidates: sameWorkspace
+          ? agentWorkspaceDirectoryCandidates
+          : (agentPanelCandidatesBySessionRef.current[sid]?.dirs ?? EMPTY_STRING_ARRAY),
+        repoName: panelRepoName,
+        draftText,
+        attachments,
+        showJumpLatest: agentShowJumpLatestBySession[sid] ?? (isFocused ? agentShowJumpLatest : false),
+        stickSignal: agentStickResetSignalBySession[sid] ?? 0
+      };
+      // 快照稳定：逐字段浅比较全等时复用 prev 引用——切会话时 activeAgentSessionId 在 memo
+      // deps 里整体重算不可避免，但未变面板的 view 必须保持同引用，下游消息流/输入框的
+      // memo 才能跳过非聚焦面板的全量重渲染。
+      const prevView = agentPanelViewsCacheRef.current.get(panelSid);
+      if (prevView && isSamePanelViewShallow(prevView, view)) {
+        views[panelSid] = prevView;
+      } else {
+        views[panelSid] = view;
+        agentPanelViewsCacheRef.current.set(panelSid, view);
+      }
+    }
+    for (const key of agentPanelViewsCacheRef.current.keys()) {
+      if (!views[key]) agentPanelViewsCacheRef.current.delete(key);
+    }
+    return views;
+  }, [
+    displayAgentPanels,
+    agentSessions,
+    agentRunBusyBySession,
+    agentStreamingAssistantIdBySession,
+    activeAgentSessionId,
+    agentDraftModel,
+    agentConfig?.configuredModel,
+    agentSavedModels,
+    agentConnectedProviders,
+    agentModelsByProvider,
+    agentProviderNames,
+    agentEnabledModels,
+    agentSessionLoading,
+    agentServerMessageIdByLocalId,
+    agentLivePartsByServerMessageId,
+    agentDetailsByMessageId,
+    agentDetailsLoadingByMessageId,
+    agentInteractions,
+    agentDismissedQuestionsBySession,
+    agentSessionAgent,
+    agentDraftAgent,
+    agentSessionThinkingLevel,
+    agentDraftThinkingLevel,
+    agentModelInfoByRef,
+    agentWorkspaceRoot,
+    agentWorkspaceFileCandidates,
+    agentWorkspaceDirectoryCandidates,
+    // ↑ 候选数组变化时重算 view:聚焦面板取全局新数组,失焦面板读冻结缓存(引用稳定)。
+    sidebarSystemSessions,
+    repos,
+    selectedRepo?.name,
+    agentPromptInputBySession,
+    agentImageAttachmentsBySession,
+    agentShowJumpLatestBySession,
+    agentShowJumpLatest,
+    agentStickResetSignalBySession
+  ]);
+
+  // 每面板消息流滚动容器：viewport todos/定位等聚焦语义仍读 agentThreadRef（跟随聚焦面板写入）。
+  const agentThreadRefBySessionRef = useRef<Record<string, HTMLDivElement | null>>({});
+  /** 每面板隐藏附件 input：附件选择器落到发起面板（全局单 ref 在多面板下会点错面板）。 */
+  const agentImageInputRefBySessionRef = useRef<Map<string, RefObject<HTMLInputElement | null>>>(new Map());
+  const getAgentImageInputRef = useCallback((sid: string) => {
+    const key = sid.trim() || ":draft";
+    let ref = agentImageInputRefBySessionRef.current.get(key);
+    if (!ref) {
+      ref = { current: null };
+      agentImageInputRefBySessionRef.current.set(key, ref);
+    }
+    return ref;
+  }, []);
+
+  function agentComposerFor(view: AgentSessionPanelView) {
+    const sid = view.sid;
+    const isFocused = view.isFocused;
+    const slashText = view.draftText;
+    const slashMatch = slashText.match(/^\/(\S*)$/);
+    const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : "";
+    const slashOpenForPanel = Boolean(slashMatch) && (isFocused || slashOwnerSessionRef.current === sid);
+    const slashSuggestionsForPanel = slashOpenForPanel
+      ? filterAgentSlashSuggestions(slashQuery, builtinAgentSlashCommands, agentSlashCommands)
+      : agentSlashSuggestions;
+    return (
+      <AgentComposerPanel
+        permissions={view.permissions}
+        activeSessionStale={isFocused ? agentActiveSessionStale : false}
+        contextUsage={view.usage}
+        contextBreakdown={view.breakdown}
+        contextWindow={view.contextWindow}
+        onOpenPermissionsPanel={() => openAgentModulePanel("permissions")}
+        onReplyPermission={(requestId, reply) => { void sendPermissionReply(requestId, reply); }}
+        questionLoading={agentQuestionLoading}
+        activeQuestions={view.activeQuestions}
+        staleQuestions={view.staleQuestions}
+        onReplyQuestion={(requestId, answers) => {
+          void sendQuestionReply(requestId, answers).then((ok) => {
+            if (!ok) return;
+            setAgentDismissedQuestionsBySession((prev) => ({
+              ...prev,
+              [sid]: Array.from(new Set([...(prev[sid] || []), requestId])),
+            }));
+          });
+        }}
+        onDismissQuestion={(requestId) => {
+          void sendQuestionReject(requestId).then((ok) => {
+            if (!ok) return;
+            setAgentDismissedQuestionsBySession((prev) => ({
+              ...prev,
+              [sid]: Array.from(new Set([...(prev[sid] || []), requestId])),
+            }));
+          });
+        }}
+        onDismissStaleQuestion={(requestId) => {
+          setAgentDismissedQuestionsBySession((prev) => ({
+            ...prev,
+            [sid]: Array.from(new Set([...(prev[sid] || []), requestId])),
+          }));
+        }}
+        showEmptyState={view.empty}
+        selectedRepoName={view.repoName}
+        showJumpLatest={false}
+        onJumpLatest={() => jumpAgentToLatest(sid)}
+        attachments={view.attachments}
+        onRemoveAttachment={(id) => {
+          setAgentImageAttachmentsBySession((prev) => ({
+            ...prev,
+            [sid]: (prev[sid] || []).filter((item) => item.id !== id),
+          }));
+          if (isFocused) {
+            setAgentImageAttachments((prev) => prev.filter((item) => item.id !== id));
           }
-          stream={(
-            <AgentMessageStream
-              sessionLoading={agentSessionLoading}
-              activeSessionId={activeAgentSessionId}
-              scrollerRef={(node) => { agentThreadRef.current = node instanceof HTMLDivElement ? node : null; }}
-              onStartReached={loadOlderAgentHistory}
-              onAtBottomChange={handleAgentAtBottomChange}
-              onRangeChanged={() => requestAnimationFrame(updateAgentViewportTodos)}
-              pendingScrollMessageId={locateScrollMessageId}
-              locateNonce={locateNonce}
-              onPendingScrollDone={() => {
-                clearLocateRequest();
-              }}
-              highlightKeyword={highlightKeyword}
-              text={appText}
-              navigatorHidden={rightDrawerOpen}
-              navigatorSide={generalSettings.navigatorSide}
-              navigatorScope={generalSettings.navigatorScope}
-              navigatorStyle={generalSettings.navigatorStyle}
-              stickResetSignal={agentStickResetSignal}
-              messages={agentMessages}
-              renderedMessages={agentRenderedMessages}
-              activeStreamingAssistantId={activeAgentStreamingAssistantId}
-              turnManifest={turnManifestBySession[activeAgentSessionId] || {}}
-              onOpenTurnDiff={openTurnDiff}
-              activeSessionBusy={activeAgentSessionBusy}
-              serverMessageIdByLocalId={agentServerMessageIdByLocalId}
-              detailsByMessageId={agentDetailsByMessageId}
-              livePartsByServerMessageId={agentLivePartsByServerMessageId}
-              detailsLoadingByMessageId={agentDetailsLoadingByMessageId}
-              detailsErrorByMessageId={agentDetailsErrorByMessageId}
-              showReasoningSummaries={generalSettings.showReasoningSummaries}
-              shellToolPartsExpanded={generalSettings.shellToolPartsExpanded}
-              editToolPartsExpanded={generalSettings.editToolPartsExpanded}
-              workspaceRoot={agentWorkspaceRoot}
-              workspaceFileCandidates={agentWorkspaceFileCandidates}
-              workspaceDirectoryCandidates={agentWorkspaceDirectoryCandidates}
-              onOpenTaskSession={(sessionId, titleHint, seedUserPrompt) => {
-                void openAgentChildSession(sessionId, titleHint, seedUserPrompt);
-              }}
-              onOpenWorkspacePath={(path, line) => {
-                void openWorkspacePathInRightPane(path, line);
-              }}
-              onOpenWorkspaceDirectory={(path) => {
-                void openWorkspaceDirectory(path);
-              }}
-              onOpenLocalDirectory={(path) => {
-                void openLocalDirectory(path);
-              }}
-              onOpenToolFile={(target) => {
-                void openToolFileInRightPane(target);
-              }}
-              onOpenBrowserUrl={(url) => openUrlInBrowserPane(url)}
-              onPreviewImageGroup={(images, index) => {
-                setAgentPreviewImage({ images, index });
-              }}
-              onCopyAttachmentUri={(uri) => {
-                void copyText(uri);
-              }}
-              onOpenAttachment={(uri, filename, mime) => {
-                void openAttachmentInRightPane(uri, filename, mime);
-              }}
-            />
-          )}
-          sideRail={generalSettings.showSessionProgressBar && agentSideRailTodos.length > 0 ? ({ collapsed }) => (
-            <AgentTodoProgressCard
-              todos={agentSideRailTodos}
-              progress={agentSideRailTodoProgress}
-              activeSessionBusy={activeAgentSessionBusy}
-              collapsed={collapsed}
-            />
-          ) : null}
-          sideRailHidden={rightDrawerOpen}
-          composer={(
-            <AgentComposerPanel
-              permissions={agentActivePermissions}
-              activeSessionStale={agentActiveSessionStale}
-              contextUsage={sessionContextUsage}
-              contextBreakdown={sessionContextBreakdown}
-              contextWindow={agentModelInfoByRef[activeAgentModel]?.contextWindow ?? null}
-              onOpenPermissionsPanel={() => openAgentModulePanel("permissions")}
-              onReplyPermission={(requestId, reply) => { void sendPermissionReply(requestId, reply); }}
-              questionLoading={agentQuestionLoading}
-              activeQuestions={agentActiveQuestions}
-              staleQuestions={agentStaleQuestions}
-              onReplyQuestion={(requestId, answers) => {
-                void sendQuestionReply(requestId, answers).then((ok) => {
-                  if (!ok) return;
-                  setAgentDismissedQuestionsBySession((prev) => ({
-                    ...prev,
-                    [activeAgentSessionId]: Array.from(new Set([...(prev[activeAgentSessionId] || []), requestId])),
-                  }));
-                });
-              }}
-              onDismissQuestion={(requestId) => {
-                void sendQuestionReject(requestId).then((ok) => {
-                  if (!ok) return;
-                  setAgentDismissedQuestionsBySession((prev) => ({
-                    ...prev,
-                    [activeAgentSessionId]: Array.from(new Set([...(prev[activeAgentSessionId] || []), requestId])),
-                  }));
-                });
-              }}
-              onDismissStaleQuestion={(requestId) => {
-                setAgentDismissedQuestionsBySession((prev) => ({
-                  ...prev,
-                  [activeAgentSessionId]: Array.from(new Set([...(prev[activeAgentSessionId] || []), requestId])),
-                }));
-              }}
-              showEmptyState={agentShowEmptyState}
-              selectedRepoName={selectedRepo?.name || "Giteam"}
-              showJumpLatest={false}
-              onJumpLatest={jumpAgentToLatest}
-              attachments={agentImageAttachments}
-              onRemoveAttachment={(id) => setAgentImageAttachments((prev) => prev.filter((item) => item.id !== id))}
-              graphRefs={agentGraphContextRefs}
-              onRemoveGraphRef={(id) => setAgentGraphContextRefs((prev) => prev.filter((item) => item.id !== id))}
-              slashOpen={agentSlashOpen}
-              slashSuggestions={agentSlashSuggestions}
-              slashActiveIndex={agentSlashActiveIndex}
-              onHoverSlashSuggestion={setAgentSlashActiveIndex}
-              onActivateSlashCommand={activateAgentSlashCommand}
-              onDraftChange={(text) => setAgentDraftText(text)}
-              attachmentMenuOpen={agentAttachmentMenuOpen}
-              onToggleAttachmentMenu={() => setAgentAttachmentMenuOpen((prev) => !prev)}
-              attachmentInputRef={agentImageInputRef}
-              attachmentInputAccept={AGENT_ATTACHMENT_INPUT_ACCEPT}
-              onOpenAttachmentPicker={() => {
-                void openAgentAttachmentPicker();
-              }}
-              onAttachmentInputChange={async (event) => {
-                const files = Array.from(event.target.files || []);
-                if (files.length === 0) return;
-                const attachments = await Promise.all(files.map((file) => readFileAsAttachment(file)));
-                appendAgentAttachments(attachments.filter(Boolean) as AgentAttachment[]);
-                event.currentTarget.value = "";
-              }}
-              activeAgent={activeAgentAgent}
-              onApplyAgent={applyAgentAgent}
-              activeThinkingLevel={activeAgentThinkingLevel}
-              thinkingLevelOptions={activeAgentThinkingOptions}
-              onApplyThinkingLevel={(level) => void applyAgentThinkingLevel(level)}
-              autoAcceptPermissions={agentAutoAcceptPermissions}
-              permissionPreset={agentPermissionPreset}
-              onApplyPermissionPreset={(preset) => {
-                setAgentPermissionPreset(preset);
-                if (activeAgentSessionId) void ensureSessionPermissionPreset(activeAgentSessionId, preset);
-              }}
-              onToggleAutoAcceptPermissions={() => {
-                const next = !agentAutoAcceptPermissions;
-                setAgentAutoAcceptPermissions(next);
-                if (activeAgentSessionId) void ensureSessionAutoAcceptPermissions(activeAgentSessionId, next);
-              }}
-              configuredModelCandidates={agentConfiguredModelCandidates}
-              activeModel={activeAgentModel}
-              getModelDisplay={getAgentModelDisplay}
-              onApplyModel={(modelRef) => {
-                void applyAgentModel(modelRef);
-              }}
-              onOpenModelSettings={() => {
-                openSettingsPage("models");
-                setAgentProviderPickerSearch("");
-                setAgentProviderPickerProvider(agentModelProvider);
-                setAgentProviderPickerModelSearch("");
-              }}
-              labels={{
-                model: appText.model,
-                configureModels: appText.configureModels,
-                configureModelsAction: appText.configureModelsAction,
-                emptyComposerHeadline: appText.emptyComposerHeadline
-              }}
-              activeSessionBusy={activeAgentSessionBusy}
-              queuedFollowUps={agentQueuedFollowUpsBySession[activeAgentSessionId] || []}
-              onRemoveQueuedFollowUp={(id) => {
-                if (!activeAgentSessionId) return;
-                removeQueuedFollowUp(activeAgentSessionId, id);
-              }}
-              onEditQueuedFollowUp={(id) => {
-                if (!activeAgentSessionId) return;
-                const row = (agentQueuedFollowUpsBySessionRef.current[activeAgentSessionId] || [])
-                  .find((item) => item.id === id);
-                if (!row) return;
-                removeQueuedFollowUp(activeAgentSessionId, id);
-                captureAgentPromptHistoryDraft(row.content);
-                setAgentPromptInput(row.content);
-                focusAgentComposer();
-              }}
-              onSendQueuedFollowUpNow={(id) => {
-                if (!activeAgentSessionId) return;
-                const sid = activeAgentSessionId;
-                const row = (agentQueuedFollowUpsBySessionRef.current[sid] || [])
-                  .find((item) => item.id === id);
-                if (!row) return;
-                const text = row.content.trim();
-                if (!text) return;
-                // 先离队再发/插队，避免 UI 与意图双持同一条。
-                removeQueuedFollowUp(sid, id);
-                const busy = Boolean(
-                  agentRunBusyBySessionRef.current[sid]
-                  || String(agentRunIdBySessionRef.current[sid] || "").trim()
-                );
-                if (!busy) {
-                  void runAgentPrompt({ promptOverride: text });
-                  return;
-                }
-                // 插队：意图耐久到乐观 user 入时间线；abort 双终态不得清掉它。
-                setSendNowIntent(sid, text);
-                appendAgentDebugLog(`agent.prompt.sendNow.interrupt session=${sid} chars=${text.length}`);
-                void stopAgentPrompt(sid);
-              }}
-              canSubmit={Boolean(
-                (activeAgentModel || "").trim()
-                && (agentPromptInput.trim() || agentImageAttachments.length > 0 || agentGraphContextRefs.length > 0)
-              )}
-              onPrimaryAction={() => {
-                // busy + 有草稿 → runAgentPrompt 内入队；busy + 空 → 停止。
-                if (
-                  activeAgentSessionBusy
-                  && !agentPromptInput.trim()
-                  && agentImageAttachments.length === 0
-                ) {
-                  void stopAgentPrompt();
-                  return;
-                }
-                void runAgentPrompt();
-              }}
-              onAddEngineAttachments={appendAgentAttachments}
-              captureDraft={captureAgentPromptHistoryDraft}
-              onComposerSubmit={({ text, attachments }) => {
-                if (
-                  activeAgentSessionBusy
-                  && !text.trim()
-                  && attachments.length === 0
-                  && agentGraphContextRefs.length === 0
-                ) {
-                  void stopAgentPrompt();
-                  return;
-                }
-                // 引擎附件已在受理时进入宿主预览层；提交 payload 就是唯一真相。
-                void runAgentPrompt({
-                  promptOverride: text,
-                  attachmentsOverride: attachments
-                });
-              }}
-            />
-          )}
-        />
-      </div>
+        }}
+        graphRefs={agentGraphContextRefs}
+        onRemoveGraphRef={(id) => setAgentGraphContextRefs((prev) => prev.filter((item) => item.id !== id))}
+        slashOpen={slashOpenForPanel}
+        slashSuggestions={slashSuggestionsForPanel}
+        slashActiveIndex={agentSlashActiveIndex}
+        onHoverSlashSuggestion={setAgentSlashActiveIndex}
+        onActivateSlashCommand={activateAgentSlashCommand}
+        onDraftChange={(text) => setAgentDraftText(text, { sessionId: sid })}
+        attachmentMenuOpen={agentAttachmentMenuOpen}
+        onToggleAttachmentMenu={() => setAgentAttachmentMenuOpen((prev) => !prev)}
+        attachmentInputRef={getAgentImageInputRef(sid)}
+        attachmentInputAccept={AGENT_ATTACHMENT_INPUT_ACCEPT}
+        onOpenAttachmentPicker={() => {
+          void openAgentAttachmentPicker(sid);
+        }}
+        onAttachmentInputChange={async (event) => {
+          const files = Array.from(event.target.files || []);
+          if (files.length === 0) return;
+          const attachments = await Promise.all(files.map((file) => readFileAsAttachment(file)));
+          appendAgentAttachments(attachments.filter(Boolean) as AgentAttachment[], sid);
+          event.currentTarget.value = "";
+        }}
+        activeAgent={view.agentName}
+        onApplyAgent={applyAgentAgent}
+        activeThinkingLevel={view.thinkingLevel}
+        thinkingLevelOptions={view.thinkingOptions}
+        onApplyThinkingLevel={(level) => void applyAgentThinkingLevel(level, { sessionId: sid })}
+        autoAcceptPermissions={agentAutoAcceptPermissions}
+        permissionPreset={agentPermissionPreset}
+        onApplyPermissionPreset={(preset) => {
+          setAgentPermissionPreset(preset);
+          if (sid) void ensureSessionPermissionPreset(sid, preset);
+        }}
+        onToggleAutoAcceptPermissions={() => {
+          const next = !agentAutoAcceptPermissions;
+          setAgentAutoAcceptPermissions(next);
+          if (sid) void ensureSessionAutoAcceptPermissions(sid, next);
+        }}
+        configuredModelCandidates={agentConfiguredModelCandidates}
+        activeModel={view.model}
+        getModelDisplay={getAgentModelDisplay}
+        onApplyModel={(modelRef) => {
+          void applyAgentModel(modelRef, { sessionId: sid });
+        }}
+        onOpenModelSettings={() => {
+          openSettingsPage("models");
+          setAgentProviderPickerSearch("");
+          setAgentProviderPickerProvider(agentModelProvider);
+          setAgentProviderPickerModelSearch("");
+        }}
+        labels={{
+          model: appText.model,
+          configureModels: appText.configureModels,
+          configureModelsAction: appText.configureModelsAction,
+          emptyComposerHeadline: appText.emptyComposerHeadline
+        }}
+        activeSessionBusy={view.busy}
+        queuedFollowUps={agentQueuedFollowUpsBySession[sid] || []}
+        onRemoveQueuedFollowUp={(id) => {
+          if (!sid) return;
+          removeQueuedFollowUp(sid, id);
+        }}
+        onEditQueuedFollowUp={(id) => {
+          if (!sid) return;
+          const row = (agentQueuedFollowUpsBySessionRef.current[sid] || [])
+            .find((item) => item.id === id);
+          if (!row) return;
+          removeQueuedFollowUp(sid, id);
+          captureAgentPromptHistoryDraft(row.content);
+          setAgentDraftText(row.content, { sessionId: sid, focus: isFocused });
+        }}
+        onSendQueuedFollowUpNow={(id) => {
+          if (!sid) return;
+          const row = (agentQueuedFollowUpsBySessionRef.current[sid] || [])
+            .find((item) => item.id === id);
+          if (!row) return;
+          const text = row.content.trim();
+          if (!text) return;
+          // 先离队再发/插队，避免 UI 与意图双持同一条。
+          removeQueuedFollowUp(sid, id);
+          const busy = Boolean(
+            agentRunBusyBySessionRef.current[sid]
+            || String(agentRunIdBySessionRef.current[sid] || "").trim()
+          );
+          if (!busy) {
+            void runAgentPrompt({ promptOverride: text, sessionOverride: sid });
+            return;
+          }
+          // 插队：意图耐久到乐观 user 入时间线；abort 双终态不得清掉它。
+          setSendNowIntent(sid, text);
+          appendAgentDebugLog(`agent.prompt.sendNow.interrupt session=${sid} chars=${text.length}`);
+          void stopAgentPrompt(sid);
+        }}
+        canSubmit={Boolean(
+          (view.model || "").trim()
+          && (view.draftText.trim() || view.attachments.length > 0 || agentGraphContextRefs.length > 0)
+        )}
+        onPrimaryAction={() => {
+          // busy + 有草稿 → runAgentPrompt 内入队；busy + 空 → 停止。
+          if (
+            view.busy
+            && !view.draftText.trim()
+            && view.attachments.length === 0
+          ) {
+            void stopAgentPrompt(sid);
+            return;
+          }
+          void runAgentPrompt({ sessionOverride: sid });
+        }}
+        onAddEngineAttachments={(attachments) => appendAgentAttachments(attachments, sid)}
+        captureDraft={(text) => setAgentDraftText(text, { sessionId: sid })}
+        onComposerSubmit={({ text, attachments: submittedAttachments }) => {
+          if (
+            view.busy
+            && !text.trim()
+            && submittedAttachments.length === 0
+            && agentGraphContextRefs.length === 0
+          ) {
+            void stopAgentPrompt(sid);
+            return;
+          }
+          // 引擎附件已在受理时进入宿主预览层；提交 payload 就是唯一真相。
+          void runAgentPrompt({
+            promptOverride: text,
+            attachmentsOverride: submittedAttachments,
+            sessionOverride: sid
+          });
+        }}
+      />
+    );
+  }
+
+  // 消息流全局动作稳定 stub：ref 中转（闭包每渲染换新、身份恒定），面板无关。
+  const agentStreamActionsRef = useRef<AgentPaneStreamActions | null>(null);
+  agentStreamActionsRef.current = {
+    onOpenTurnDiff: (files, turnIndex, initialPath) => openTurnDiff(files, turnIndex, initialPath),
+    onOpenTaskSession: (sessionId, titleHint, seedUserPrompt) => void openAgentChildSession(sessionId, titleHint, seedUserPrompt),
+    onOpenToolFile: (target) => void openToolFileInRightPane(target),
+    onOpenBrowserUrl: (url) => openUrlInBrowserPane(url),
+    onPreviewImageGroup: (images, index) => setAgentPreviewImage({ images, index }),
+    onCopyAttachmentUri: (uri) => void copyText(uri),
+  };
+  const agentStreamActions = useMemo<AgentPaneStreamActions>(() => ({
+    onOpenTurnDiff: (files, turnIndex, initialPath) => agentStreamActionsRef.current!.onOpenTurnDiff(files, turnIndex, initialPath),
+    onOpenTaskSession: (sessionId, titleHint, seedUserPrompt) => agentStreamActionsRef.current!.onOpenTaskSession(sessionId, titleHint, seedUserPrompt),
+    onOpenToolFile: (target) => agentStreamActionsRef.current!.onOpenToolFile(target),
+    onOpenBrowserUrl: (url) => agentStreamActionsRef.current!.onOpenBrowserUrl(url),
+    onPreviewImageGroup: (images, index) => agentStreamActionsRef.current!.onPreviewImageGroup(images, index),
+    onCopyAttachmentUri: (uri) => agentStreamActionsRef.current!.onCopyAttachmentUri(uri),
+  }), []);
+
+  function agentPaneFor(panelSid: string) {
+    const view = agentPanelViews[panelSid];
+    if (!view) return null;
+    // 多面板窄栏走紧凑密度：正文贴边、标尺/进度轨让位（90px 保留区会把 1/3 宽面板挤成细条）。
+    const compact = displayAgentPanels.length > 1;
+    return (
+      <AgentPane
+        view={view}
+        compact={compact}
+        theme={theme}
+        appText={appText}
+        navigatorStyle={generalSettings.navigatorStyle}
+        navigatorSide={generalSettings.navigatorSide}
+        navigatorScope={generalSettings.navigatorScope}
+        rightDrawerOpen={rightDrawerOpen}
+        showSessionProgressBar={generalSettings.showSessionProgressBar}
+        agentSideRailTodos={agentSideRailTodos}
+        agentSideRailTodoProgress={agentSideRailTodoProgress}
+        turnManifest={turnManifestBySession[view.sid] || EMPTY_TURN_MANIFEST}
+        serverMessageIdByLocalId={agentServerMessageIdByLocalId}
+        detailsByMessageId={agentDetailsByMessageId}
+        livePartsByServerMessageId={agentLivePartsByServerMessageId}
+        detailsLoadingByMessageId={agentDetailsLoadingByMessageId}
+        detailsErrorByMessageId={agentDetailsErrorByMessageId}
+        showReasoningSummaries={generalSettings.showReasoningSummaries}
+        shellToolPartsExpanded={generalSettings.shellToolPartsExpanded}
+        editToolPartsExpanded={generalSettings.editToolPartsExpanded}
+        locateScrollMessageId={locateScrollMessageId}
+        locateNonce={locateNonce}
+        highlightKeyword={highlightKeyword}
+        composer={agentComposerFor(view)}
+        streamActions={agentStreamActions}
+        openers={{
+          onOpenWorkspacePath: onOpenWorkspacePathStable,
+          onOpenWorkspaceDirectory: onOpenWorkspaceDirectoryStable,
+          onOpenLocalDirectory: onOpenLocalDirectoryStable,
+          onOpenAttachment: onOpenAttachmentStable,
+        }}
+        live={{
+          isFocused: view.isFocused,
+          agentThreadRefBySessionRef,
+          agentThreadRef,
+          loadOlderAgentHistory,
+          handleAgentAtBottomChange,
+          updateAgentViewportTodos,
+          clearLocateRequest,
+          jumpAgentToLatest,
+          setFocusedAgentSession,
+        }}
+      />
+    );
+  }
+
+  const centerPane = (() => {
+    // 各列首面板的扁平 index（列优先前缀和），供关闭按钮定位。
+    const colStarts: number[] = [];
+    let flatAcc = 0;
+    // 行内标题条（拖拽把手+关闭按钮）仅多面板渲染；单面板由外层标题带承担。
+    const multiPane = displayAgentPanels.length > 1;
+    for (const col of displayAgentPanelColumns) {
+      colStarts.push(flatAcc);
+      flatAcc += col.length;
+    }
+    return (
+    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background">
+      {/* 拖拽落点指示框：单例 fixed 元素，拖动中由 positionAgentPanelDropHint 直写
+          style（零 React 渲染）；边缘带半区框=dock 四向，中央全框=交换（dockview 同款），
+          位置走 transition 让指示框在相邻目标间平滑滑动（dockview anchored overlay 同款）。 */}
+      <div
+        ref={agentPanelDropHintRef}
+        aria-hidden
+        className="pointer-events-none fixed z-[3000] rounded-md border-2 border-primary/60 bg-primary/10 transition-[opacity,left,top,width,height] duration-150 ease-out"
+        style={{ opacity: 0 }}
+      />
+      {/* 恒定元素类型：单面板与多面板共用同一棵 PanelGroup 子树。关闭面板 2→1 时
+          存活面板的消息流/输入框整树原位保留，不再因三元换分支整树卸载重建
+          （关闭面板卡顿主元凶：commit 阶段同步不可分片）。单面板不渲染行内
+          标题条（multiPane 门控），视觉与旧单面板路径一致。 */}
+      {/* 两层列布局（VS Code 编辑器组同款）：外层列左右并排，列内面板上下堆叠。
+          拖拽停靠（左右=旁新列 / 上下=同列内目标面板上/下，与指示框所见一致）
+          由 dockAgentPanelColumns 在列数组上完成。 */}
+      <ResizablePanelGroup
+          id="agent-session-columns"
+          orientation="horizontal"
+          className="h-full min-h-0 flex-1"
+        >
+          {displayAgentPanelColumns.map((col, colIdx) => (
+            <Fragment key={`agent-panel-col-${colIdx}`}>
+              {colIdx > 0 ? <ResizableHandle className="w-px bg-border/60" /> : null}
+              <ResizablePanel
+                // 尺寸约束仅在多列时有意义：单列独占时 85% 上限会把面板压小留空。
+                minSize={displayAgentPanelColumns.length > 1 ? "18%" : undefined}
+                maxSize={displayAgentPanelColumns.length > 1 ? "85%" : undefined}
+                className="flex h-full min-h-0 min-w-0 flex-col"
+              >
+                <ResizablePanelGroup
+                  id={`agent-session-stack-c${colIdx}`}
+                  orientation="vertical"
+                  className="h-full min-h-0 flex-1"
+                >
+                  {col.map((panelSid, rowIdx) => {
+                    const index = colStarts[colIdx] + rowIdx;
+                    const view = agentPanelViews[panelSid];
+                    const rawTitle = view?.session?.title || (view?.isDraft ? appText.newSession : "会话摘要");
+                    const title = clipAgentSessionTitle(rawTitle) || rawTitle;
+                    const dragKey = panelSid || "draft";
+                    return (
+                      // 槽位键+槽位 id（内容=props）：切会话是「同一窗格换显示的会话」，面板子树
+                      // （消息流/Lenis/输入框）必须原位复用——sid 键会把整个面板实例卸载重建
+                      // （Lenis 重挂+数千行 DOM+全量 markdown 解析）=「切会话卡得很」主元凶。
+                      // 拖拽/dock 不依赖 React key（快照走 data-agent-panel-slot，事件闭包持 sid）；
+                      // 代价=列内关闭上方面板时下方面板换槽重挂（多面板堆叠才触发，罕见）。
+                      <Fragment key={`agent-panel-slot-${colIdx}-${rowIdx}`}>
+                        {rowIdx > 0 ? <ResizableHandle className="bg-border/60" /> : null}
+                        <ResizablePanel
+                          id={`agent-panel-slot-${colIdx}-${rowIdx}`}
+                          minSize="20%"
+                          maxSize="85%"
+                          data-agent-panel-col={colIdx}
+                          data-agent-panel-row={rowIdx}
+                          data-agent-panel-slot=""
+                          // overflow 由 ResizablePanel 封装 + layout.css [data-panel] 双保险收口
+                          // （库外壳写死 visible，单靠 className 挡不住长会话顶窗）。
+                          className="relative flex h-full min-h-0 min-w-0 flex-col"
+                          onPointerDownCapture={() => setFocusedAgentSession(panelSid)}
+                        >
+                          {/* 拖拽重排/停靠用 Pointer Events 自实现（5px 阈值区分点击/拖动）：
+                              Tauri v2 macOS 默认 dragDropEnabled 会吞掉 WKWebView 的 HTML5
+                              DnD 事件，应用内重排不能走 draggable/dataTransfer。
+                              外层必须是 div 而非 button：内嵌关闭按钮后（button 嵌 button 非法）
+                              且 onPointerDown setPointerCapture 会把后续 click 重定向到捕获元素，
+                              关闭按钮的 onClick 永远收不到（面板关不掉的根因）。 */}
+                          {multiPane ? (
+                          <div
+                            onPointerDown={(event) => {
+                              if (event.button !== 0) return;
+                              // 按下点落在子交互件（关闭按钮）上时不作拖拽把手、不捕获指针，
+                              // 否则该按钮的 click 被指针捕获吞掉。
+                              const target = event.target instanceof Element ? event.target : null;
+                              if (target && target.closest("button")) return;
+                              // 阻止浏览器默认的文本选择/原生拖选启动（pointer capture 不拦默认行为）。
+                              event.preventDefault();
+                              agentPanelDragRef.current = {
+                                sid: dragKey,
+                                started: false,
+                                startX: event.clientX,
+                                startY: event.clientY,
+                                rects: [],
+                                srcSlot: null,
+                                lastHit: null,
+                                ghost: null,
+                                escapeHandler: null,
+                              };
+                              event.currentTarget.setPointerCapture(event.pointerId);
+                            }}
+                            onPointerMove={(event) => {
+                              const drag = agentPanelDragRef.current;
+                              if (!drag || drag.sid !== dragKey) return;
+                              if (!drag.started) {
+                                if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return;
+                                drag.started = true;
+                                agentPanelDragSuppressClickRef.current = true;
+                                // 真正开始拖拽才快照面板 rect（dnd-kit 的 shape 注册模式）：
+                                // 此后 pointermove 只做纯数学，零 DOM 读、零 React 渲染。
+                                drag.rects = snapshotAgentPanelRects();
+                                drag.srcSlot = agentPanelSlotAtFlatIndex(
+                                  agentPanelColumnsRef.current,
+                                  flatAgentPanelColumns(agentPanelColumnsRef.current).indexOf(drag.sid)
+                                );
+                                setPanelDragGlobalStyles(true);
+                                // 幽灵跟随指针（dockview PointerGhost 同款），提升「拖的是什么」的感知。
+                                drag.ghost = startAgentPanelDragGhost(event.currentTarget, event.clientX, event.clientY);
+                                // Escape 取消（pragmatic-drag-and-drop 官方手势；HTML5 DnD 浏览器自带，
+                                // Pointer Events 自实现必须自己补）。
+                                const onEscapeKey = (ev: KeyboardEvent) => {
+                                  if (ev.key !== "Escape") return;
+                                  ev.preventDefault();
+                                  agentPanelDragRef.current = null;
+                                  abortAgentPanelDrag(drag, agentPanelDropHintRef.current);
+                                };
+                                window.addEventListener("keydown", onEscapeKey);
+                                drag.escapeHandler = onEscapeKey;
+                              }
+                              drag.ghost?.style.setProperty(
+                                "transform",
+                                `translate3d(${event.clientX + 14}px, ${event.clientY + 14}px, 0)`
+                              );
+                              const hit = agentPanelHitFromRects(drag.rects, event.clientX, event.clientY, drag.srcSlot);
+                              const prev = drag.lastHit;
+                              const hitChanged =
+                                (hit?.slot.row !== prev?.slot.row)
+                                || (hit?.slot.col !== prev?.slot.col)
+                                || (hit?.zone !== prev?.zone)
+                                || (!!hit !== !!prev);
+                              if (hitChanged) {
+                                drag.lastHit = hit;
+                                positionAgentPanelDropHint(agentPanelDropHintRef.current, hit, drag.rects);
+                              }
+                            }}
+                            onPointerUp={(event) => {
+                              const drag = agentPanelDragRef.current;
+                              agentPanelDragRef.current = null;
+                              abortAgentPanelDrag(drag, agentPanelDropHintRef.current);
+                              if (drag?.started) {
+                                const hit = agentPanelHitFromRects(drag.rects, event.clientX, event.clientY, drag.srcSlot);
+                                if (hit) {
+                                  dockAgentPanel(drag.sid, hit.slot, hit.zone);
+                                }
+                              }
+                            }}
+                            onPointerCancel={() => {
+                              const drag = agentPanelDragRef.current;
+                              agentPanelDragRef.current = null;
+                              abortAgentPanelDrag(drag, agentPanelDropHintRef.current);
+                            }}
+                            onClick={() => {
+                              if (agentPanelDragSuppressClickRef.current) {
+                                agentPanelDragSuppressClickRef.current = false;
+                                return;
+                              }
+                              setFocusedAgentSession(panelSid);
+                            }}
+                            className={cn(
+                              "flex h-9 min-w-0 shrink-0 cursor-grab select-none items-center gap-2 overflow-hidden border-b border-border/60 pl-4 pr-2 text-left active:cursor-grabbing",
+                              // 聚焦面板标题行=dockview/VS Code active tab 同款双信号：底色抬升+文字提亮；非聚焦压灰。
+                              panelSid === activeAgentSessionId ? "bg-muted/40" : "bg-background"
+                            )}
+                            style={
+                              // 最左面板头左端给 fixed 开关按钮（窗口 x108~172）让位——仅侧栏
+                              // 收起时按钮才压在 editor 左缘上；展开态标题保持原起点。
+                              // 其余面板头不受影响。
+                              headerToggleReserved && colIdx === 0 && rowIdx === 0
+                                ? { paddingLeft: AGENT_HEADER_TOGGLE_RESERVED }
+                                : undefined
+                            }
+                          >
+                            {view?.busy ? (
+                              /* 执行态=标题文字扫光（会话内同款语言）：浅 zinc 底+海洋青、深亮灰底+金。 */
+                              <ShimmerText
+                                text={title}
+                                className={cn(
+                                  "block! min-w-0 flex-1 truncate text-[13px] font-medium leading-5",
+                                  theme === "dark"
+                                    ? "[--shimmer-base:#d4d4d8] [--shimmer-highlight:#fbbf24]"
+                                    : "[--shimmer-base:#3f3f46] [--shimmer-highlight:#0891b2]"
+                                )}
+                              />
+                            ) : (
+                              <span
+                                className={cn(
+                                  "min-w-0 flex-1 truncate text-[13px] font-medium leading-5",
+                                  panelSid === activeAgentSessionId ? "text-foreground" : "text-muted-foreground"
+                                )}
+                                title={title}
+                              >
+                                {title}
+                              </span>
+                            )}
+                            <Button
+                              className="size-7 shrink-0 rounded-md text-muted-foreground hover:text-foreground"
+                              variant="ghost"
+                              size="icon"
+                              aria-label="关闭此面板"
+                              title="关闭此面板"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                closeAgentPanel(index);
+                              }}
+                            >
+                              <CloseIcon className="size-3.5" />
+                            </Button>
+                          </div>
+                          ) : null}
+                          <div className="min-h-0 flex-1 overflow-hidden">
+                            {agentPaneFor(panelSid)}
+                          </div>
+                        </ResizablePanel>
+                      </Fragment>
+                    );
+                  })}
+                </ResizablePanelGroup>
+              </ResizablePanel>
+            </Fragment>
+          ))}
+        </ResizablePanelGroup>
       {showAgentDebugLog ? (
         <Card className="mx-2.5 mb-2.5 overflow-hidden rounded-lg">
           <CardHeader className="flex min-h-8 flex-row items-center justify-between gap-2 border-b border-border/60 px-2 py-1.5">
@@ -12337,27 +15076,56 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         </Card>
       ) : null}
     </div>
-  );
+    );
+  })();
 
   const rightPane = (
     <RightSidebarPanel
       ref={agentRightPaneRef}
-      variant={rightPaneTab === "changes" || rightPaneTab === "worktree"
+      variant={rightPaneTab === "changes" || rightPaneTab === "worktree" || rightPaneTab === "review"
         ? "workspace"
         : rightPaneTab === "terminal"
           ? "terminal"
           : "default"}
     >
+      {/* 空态选择器：右栏无激活页签时给出显式入口，不默认打开任何内容。 */}
+      {rightPaneTab === "" ? (
+        <div className="flex h-full min-h-0 flex-col items-center justify-center gap-2.5 p-6">
+          {([
+            { tab: "review" as const, icon: FileDiff, title: "审查", desc: "按当前项目钉定改动审查，不随会话切换漂移" },
+            { tab: "terminal" as const, icon: SquareTerminal, title: "终端", desc: "打开内置仓库终端" }
+          ]).map(({ tab, icon: Icon, title, desc }) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => openRightPane(tab)}
+              className="group flex w-full max-w-[280px] flex-col items-start gap-0.5 rounded-lg border border-border bg-card px-4 py-3 text-left outline-none transition-colors hover:border-[color-mix(in_srgb,#8f8270_35%,var(--border))] hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            >
+              <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                <Icon className="size-4 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" />
+                {title}
+              </span>
+              <span className="text-xs text-muted-foreground">{desc}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
       {rightPaneTab === "childSession" && agentChildSessionPanel ? (
-        <ChildSessionPanel
+        <Profiler id="wb-child" onRender={onBranchRender}><ChildSessionPanel
           state={agentChildSessionPanel}
           showReasoningSummaries={generalSettings.showReasoningSummaries}
+          reasoningStreaming={agentChildSessionReasoningStreaming}
           onOpenToolFile={(target) => void openToolFileInRightPane(target)}
           onOpenBrowserUrl={(url) => openUrlInBrowserPane(url)}
-        />
+        /></Profiler>
       ) : null}
-      {rightPaneTab === "browser" ? (
-        <BrowserPanel url={browserPaneUrl} />
+      {visitedRightTabs.has("browser") ? (
+        <div
+          className={cn("h-full min-h-0", rightPaneTab !== "browser" && "hidden")}
+          aria-hidden={rightPaneTab !== "browser"}
+        >
+          <Profiler id="wb-browser" onRender={onBranchRender}><BrowserPanel url={browserPaneUrl} active={rightPaneTab === "browser"} /></Profiler>
+        </div>
       ) : null}
       {rightPaneTab === "remoteRepos" ? (
         selectedRemoteRepo ? (
@@ -12431,9 +15199,13 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         )
       ) : null}
 
-      {rightPaneTab === "worktree" ? (
+      {visitedRightTabs.has("worktree") ? (
+        <div
+          className={cn("h-full min-h-0", rightPaneTab !== "worktree" && "hidden")}
+          aria-hidden={rightPaneTab !== "worktree"}
+        >
         <div className="flex h-full min-h-0 w-full overflow-hidden">
-          <GitTreeTopologyPanel
+          <Profiler id="wb-worktree" onRender={onBranchRender}><GitTreeTopologyPanel
             defaultSidebarSize={gitTreeSidebarSize}
             selectedRepo={selectedRepo}
             linkedWorktrees={linkedWorktrees}
@@ -12474,12 +15246,17 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
             onOpenWorktreeMenu={(x, y, path) => setWorktreeContextMenu({ x, y, path })}
             onActivateWorktree={(path) => void activateLinkedWorktree(path)}
             onSidebarSizeChange={setGitTreeSidebarSize}
-          />
+          /></Profiler>
+        </div>
         </div>
       ) : null}
 
-      {rightPaneTab === "changes" ? (
-        <GitChangesPanel
+      {visitedRightTabs.has("changes") || visitedRightTabs.has("review") ? (
+        <div
+          className={cn("h-full min-h-0", rightPaneTab !== "changes" && rightPaneTab !== "review" && "hidden")}
+          aria-hidden={rightPaneTab !== "changes" && rightPaneTab !== "review"}
+        >
+        <Profiler id="wb-changes" onRender={onBranchRender}><GitChangesPanel
           branchName={worktreeOverview.branch || selectedBranch || "no branch"}
           changesSidebarWidth={changesSidebarWidth}
           isResizing={draggingSplit?.kind === "changes"}
@@ -12568,11 +15345,17 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           onDiscardEntries={(entries, label) => void handleDiscardEntries(entries, label)}
           onCopyText={(text) => void copyText(text)}
           onBeginResize={(clientX) => beginSplitDrag("changes", clientX)}
-        />
+        /></Profiler>
+        </div>
       ) : null}
 
-      {rightPaneTab === "terminal" ? (
-        <TerminalPanel
+      {visitedRightTabs.has("terminal") ? (
+        <div
+          className={cn("h-full min-h-0", rightPaneTab !== "terminal" && "hidden")}
+          aria-hidden={rightPaneTab !== "terminal"}
+        >
+        <Suspense fallback={null}>
+        <Profiler id="wb-terminal" onRender={onBranchRender}><TerminalPanel
           tabs={terminalTabs}
           activeTabId={activeTerminalTabId}
           activeTab={activeTerminalTab}
@@ -12598,6 +15381,8 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
             }
           }}
         />
+        </Profiler></Suspense>
+        </div>
       ) : null}
 
       <RemoteRepoFormDialog
@@ -12631,6 +15416,8 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       tabLabels={{
         changes: appText.changes,
         worktree: appText.worktree,
+        // 审查打开期间 gitPaneRepo 即钉定项目（不变式），标签直接亮出锚定的项目名。
+        review: gitPaneRepo ? `审查 · ${gitPaneRepo.name}` : "审查",
         terminal: appText.terminal,
         remoteRepos: "远程仓库",
         skills: appText.skills,
@@ -12660,10 +15447,10 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     conversationChrome
       ? // 对话：阅读面；会话栏 elev 由 wb-sidebar 承担
         "bg-background"
-      : mainMode === "settings" || mainMode === "home"
-        ? // 设置 / 首页：与导航空布同色，不抬起独立面板
+      : mainMode === "home"
+        ? // 首页：底板本身，与导航空布同色，不抬起独立面板
           "bg-transparent"
-        : // 插件/自动化/记忆等：整页面板突出，阴影落在导航与内容侧
+        : // 设置/插件/自动化/记忆等：整页面板突出，阴影落在导航与内容侧
           "relative z-[3] rounded-l-[14px] bg-background shadow-[var(--gt-elev-sidebar)]"
   );
 
@@ -12727,20 +15514,26 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     runtimeJob?.status === "running" && runtimeJob.action === "update"
       ? settingsText.updating
       : settingsText.installing;
+  const pluginsScrollRef = useRef<HTMLDivElement | null>(null);
+  // pluginsPage 是按 mainMode 条件挂载的：首帧 effect 时 ref 还是 null，
+  // 必须把 mainMode 放进依赖，切到插件页后再真正创建 Lenis。
+  useLenisWheelInertia(pluginsScrollRef, [mainMode]);
 
   const pluginsPage = (
     <motion.div
       key="plugins-editor"
       className={editorShellClass}
       initial={{ opacity: 0, x: 24 }}
-      animate={{ opacity: 1, x: 0 }}
+      animate={mainMode === "plugins" ? { opacity: 1, x: [24, 0] } : { opacity: 0, x: 0 }}
       transition={{ type: "spring", stiffness: 380, damping: 36 }}
     >
-      <div className="gt-subtle-scrollbar h-full min-h-0 overflow-y-auto bg-background">
-        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-[clamp(24px,3vw,32px)] py-[clamp(28px,5vh,44px)]">
+      <div
+        ref={pluginsScrollRef}
+        className="gt-subtle-scrollbar h-full min-h-0 overflow-y-auto bg-background"
+      >
+        <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-6 px-[clamp(24px,3vw,32px)] py-[clamp(28px,5vh,44px)]">
           <PluginsSettingsSection
             repoPath={repoPath}
-            initialTab={pluginsInitialTab}
             dependenciesTitle={settingsText.dependencies}
             dependenciesDesc={settingsText.dependenciesDesc}
             installLabel={settingsText.install}
@@ -12757,17 +15550,23 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
               if (unchecked) void refreshRuntimeRequirements();
             }}
             onRunDependencyAction={(name, action) => void runDependencyAction(name, action, { showRuntimePanel: false })}
-            skillsContent={settingsSkillsContent}
-            skillsCount={groupedAgentSkills.length}
-            onSkillsVisible={() => {
-              if (agentSkillsRepoPathRef.current !== repoPath) {
-                agentSkillsRepoPathRef.current = repoPath;
-                const cached = restoreCachedSkillsForRepo(repoPath);
-                if (!cached) scheduleAfterInteraction(() => void refreshAgentSkills(), 220);
-                return;
-              }
-              if (!agentSkillsLoading && !agentSkillsLoadedOnce) scheduleAfterInteraction(() => void refreshAgentSkills(), 220);
+            skillsGroups={groupedAgentSkills.map((group) => ({
+              name: group.name,
+              description: group.description,
+              items: group.items,
+              removableItems: group.removableItems,
+            }))}
+            onSetSkillGroupEnabled={(group, enabled) => {
+              const names = (group.items || [])
+                .map((item) => String(item.name || "").trim())
+                .filter(Boolean);
+              if (names.length === 0) return;
+              void Promise.all(names.map((name) => setAgentSkillEnabled(repoPath, name, enabled)))
+                .then(() => refreshAgentSkills())
+                .catch((cause) => setError(String(cause)));
             }}
+
+            onRemoveSkillGroup={(group) => void removeAgentSkillGroup(group as AgentInstalledSkillGroup)}
             onBrowseMarketplace={() => {
               void invoke("open_external_url", { url: "https://skillsmp.com/zh/docs/api#authentication" });
             }}
@@ -12968,106 +15767,128 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
               }
               if (!agentSkillsLoading && !agentSkillsLoadedOnce) scheduleAfterInteraction(() => void refreshAgentSkills(), 220);
             }}
-            modelsContent={(
-              <AgentProviderSettingsPanel
-                providerSearch={agentProviderPickerSearch}
-                modelSearch={agentProviderPickerModelSearch}
-                providers={agentSettingsConfiguredProviders}
-                availableProviders={agentSettingsAddProviderCandidates}
-                selectedProvider={agentProviderPickerProvider}
-                connectedProviders={agentConnectedProviders}
-                providerNames={agentProviderNames}
-                modelCountsByProvider={agentProviderPickerModelCounts}
-                modelsByProvider={agentModelsByProvider}
-                configuredModelsByProvider={agentConfiguredModelsByProvider}
-                configuredModelNamesByProvider={agentConfiguredModelNamesByProvider}
-                modelNamesByProvider={agentModelNamesByProvider}
-                activeModel={activeAgentModel}
-                hiddenModels={agentHiddenModels}
-                enabledModels={agentEnabledModels}
-                connectBusy={agentConnectBusy}
-                connectProviderId={agentConnectProviderId}
-                connectApiKey={agentConnectApiKey}
-                connectBaseUrl={agentConnectBaseUrl}
-                connectName={agentConnectCustomName}
-                inlineAuthOpenFor={agentInlineAuthOpenFor}
-                onProviderSearchChange={setAgentProviderPickerSearch}
-                onModelSearchChange={setAgentProviderPickerModelSearch}
-                onSelectProvider={(provider, connected) => {
-                  setAgentProviderPickerProvider(provider);
-                  const pretty = resolveProviderDisplayName(provider);
-                  setAgentConnectProviderId(provider);
-                  setAgentConnectProviderName(pretty);
-                  setAgentInlineAuthOpenFor(connected ? "" : provider);
-                  // agentConnectApiKey 是全局单一 state：切换查看的 provider 时必须清空，
-                  // 否则上一个 provider（如 zai）输入的 key 会残留并显示到当前 provider
-                  // （如 kimi-coding）的编辑框，点保存即把 key 错写到别的 provider。
-                  setAgentConnectApiKey("");
-                  setAgentConnectBaseUrl(
-                    isOpenAICompatibleProviderId(provider) && provider !== OPENAI_COMPATIBLE_PROVIDER_ID
-                      ? resolveProviderBaseUrlHint(provider)
-                      : ""
-                  );
-                  setAgentConnectCustomName(
-                    isOpenAICompatibleProviderId(provider) && provider !== OPENAI_COMPATIBLE_PROVIDER_ID
-                      ? (agentProviderNames[provider] || pretty)
-                      : ""
-                  );
-                }}
-                onConnectApiKeyChange={(providerId, providerName, value) => {
-                  setAgentConnectProviderId(providerId);
-                  setAgentConnectProviderName(providerName);
-                  setAgentConnectApiKey(value);
-                }}
-                onConnectBaseUrlChange={(providerId, providerName, value) => {
-                  setAgentConnectProviderId(providerId);
-                  setAgentConnectProviderName(providerName);
-                  setAgentConnectBaseUrl(value);
-                }}
-                onConnectNameChange={(providerId, providerName, value) => {
-                  setAgentConnectProviderId(providerId);
-                  setAgentConnectProviderName(providerName);
-                  setAgentConnectCustomName(value);
-                }}
-                resolveProviderBaseUrlHint={resolveProviderBaseUrlHint}
-                onToggleInlineAuth={(providerId, providerName) => {
-                  setAgentConnectProviderId(providerId);
-                  setAgentConnectProviderName(providerName);
-                  setAgentInlineAuthOpenFor((prev) => prev === providerId ? "" : providerId);
-                  // 展开/收起密钥编辑时清空输入，杜绝上一个 provider 的 key 残留串到当前 provider。
-                  setAgentConnectApiKey("");
-                  setAgentConnectBaseUrl(
-                    isOpenAICompatibleProviderId(providerId) ? resolveProviderBaseUrlHint(providerId) : ""
-                  );
-                  setAgentConnectCustomName(
-                    isOpenAICompatibleProviderId(providerId)
-                      ? (agentProviderNames[providerId] || providerName)
-                      : ""
-                  );
-                }}
-                onConnectProvider={(providerId, connected) =>
-                  void submitAgentProviderAuthKey(providerId, connected, {
-                    // 首次连接成功后收起密钥区，露出模型列表；更新密钥时同样收起。
-                    closeInlineAuth: true
-                  })
-                }
-                onRemoveCustomProvider={(providerId) => {
-                  void removeAgentCustomProvider(providerId);
-                }}
-                removingProvider={agentDisconnectingProvider}
-                onSelectModel={(ref) => void applyAgentModel(ref)}
-                onHideModel={hideAgentModel}
-                onEnableModel={enableAgentModel}
-                getProviderTag={getAgentProviderTag}
-                canRemoveCustomProvider={(providerId) =>
-                  canRemoveAgentCustomProvider(providerId, agentProviderSourceById)
-                }
-                getProviderDisplayName={resolveProviderDisplayName}
-              />
-            )}
+            modelsContent={renderAgentModelSettingsPanel()}
           />
     </motion.div>
   );
+
+  /** 模型配置面板（设置页与 onboarding 首页共用）：集中维护所有 props，避免两处漂移。 */
+  function renderAgentModelSettingsPanel() {
+    return (
+      <AgentProviderSettingsPanel
+        providerSearch={agentProviderPickerSearch}
+        modelSearch={agentProviderPickerModelSearch}
+        providers={agentSettingsConfiguredProviders}
+        selectedProvider={agentProviderPickerProvider}
+        connectedProviders={agentConnectedProviders}
+        providerNames={agentProviderNames}
+        modelCountsByProvider={agentProviderPickerModelCounts}
+        modelsByProvider={agentModelsByProvider}
+        configuredModelsByProvider={agentConfiguredModelsByProvider}
+        configuredModelNamesByProvider={agentConfiguredModelNamesByProvider}
+        modelNamesByProvider={agentModelNamesByProvider}
+        activeModel={activeAgentModel}
+        hiddenModels={agentHiddenModels}
+        enabledModels={agentEnabledModels}
+        connectBusy={agentConnectBusy}
+        connectProviderId={agentConnectProviderId}
+        connectApiKey={agentConnectApiKey}
+        connectBaseUrl={agentConnectBaseUrl}
+        connectName={agentConnectCustomName}
+        inlineAuthOpenFor={agentInlineAuthOpenFor}
+        onProviderSearchChange={setAgentProviderPickerSearch}
+        onModelSearchChange={setAgentProviderPickerModelSearch}
+        onSelectProvider={(provider, connected) => {
+          setAgentProviderPickerProvider(provider);
+          const pretty = resolveProviderDisplayName(provider);
+          setAgentConnectProviderId(provider);
+          setAgentConnectProviderName(pretty);
+          setAgentInlineAuthOpenFor(connected ? "" : provider);
+          // agentConnectApiKey 是全局单一 state：切换查看的 provider 时必须清空，
+          // 否则上一个 provider（如 zai）输入的 key 会残留并显示到当前 provider
+          // （如 kimi-coding）的编辑框，点保存即把 key 错写到别的 provider。
+          setAgentConnectApiKey("");
+          setAgentConnectBaseUrl(
+            isOpenAICompatibleProviderId(provider) && provider !== OPENAI_COMPATIBLE_PROVIDER_ID
+              ? resolveProviderBaseUrlHint(provider)
+              : ""
+          );
+          setAgentConnectCustomName(
+            isOpenAICompatibleProviderId(provider) && provider !== OPENAI_COMPATIBLE_PROVIDER_ID
+              ? (agentProviderNames[provider] || pretty)
+              : ""
+          );
+        }}
+        onConnectApiKeyChange={(providerId, providerName, value) => {
+          setAgentConnectProviderId(providerId);
+          setAgentConnectProviderName(providerName);
+          setAgentConnectApiKey(value);
+        }}
+        onConnectBaseUrlChange={(providerId, providerName, value) => {
+          setAgentConnectProviderId(providerId);
+          setAgentConnectProviderName(providerName);
+          setAgentConnectBaseUrl(value);
+        }}
+        onConnectNameChange={(providerId, providerName, value) => {
+          setAgentConnectProviderId(providerId);
+          setAgentConnectProviderName(providerName);
+          // 名称必须落 customName（与首页 onboarding 同源）；写进 baseUrl 会让
+          // 新增弹窗里自定义服务的「名称」输入覆盖端点，连接校验随之错乱。
+          setAgentConnectCustomName(value);
+        }}
+        resolveProviderBaseUrlHint={resolveProviderBaseUrlHint}
+        onToggleInlineAuth={(providerId, providerName) => {
+          setAgentConnectProviderId(providerId);
+          setAgentConnectProviderName(providerName);
+          setAgentInlineAuthOpenFor((prev) => prev === providerId ? "" : providerId);
+          // 展开/收起密钥编辑时清空输入，杜绝上一个 provider 的 key 残留串到当前 provider。
+          setAgentConnectApiKey("");
+          setAgentConnectBaseUrl(
+            isOpenAICompatibleProviderId(providerId) ? resolveProviderBaseUrlHint(providerId) : ""
+          );
+          setAgentConnectCustomName(
+            isOpenAICompatibleProviderId(providerId)
+              ? (agentProviderNames[providerId] || providerName)
+              : ""
+          );
+        }}
+        onConnectProvider={(providerId, connected) =>
+          void submitAgentProviderAuthKey(providerId, connected, {
+            // 首次连接成功后收起密钥区，露出模型列表；更新密钥时同样收起。
+            closeInlineAuth: true
+          })
+        }
+        onConnectProviderOnboarding={(providerId, onError) =>
+          submitOnboardingProviderAuthKey(providerId, onError)
+        }
+        onRefreshProviderModels={(providerId) => fetchAgentModels(providerId)}
+        onBeginAdd={() => {
+          // 全局单一 connect 输入：打开新增弹窗前清空，防止上一供应商的密钥串到新供应商。
+          setAgentConnectProviderId("");
+          setAgentConnectProviderName("");
+          setAgentConnectApiKey("");
+          setAgentConnectBaseUrl("");
+          setAgentConnectCustomName("");
+        }}
+        onRemoveCustomProvider={(providerId) => {
+          void removeAgentCustomProvider(providerId);
+        }}
+        removingProvider={agentDisconnectingProvider}
+        onSelectModel={(ref) => {
+          // onboarding 首页：选模型 = 阶段推进信号（model_setup → interview）。
+          if (onboardingModelSetupActive) handleOnboardingModelSelected(ref);
+          void applyAgentModel(ref);
+        }}
+        onHideModel={hideAgentModel}
+        onEnableModel={enableAgentModel}
+        getProviderTag={getAgentProviderTag}
+        canRemoveCustomProvider={(providerId) =>
+          canRemoveAgentCustomProvider(providerId, agentProviderSourceById)
+        }
+        getProviderDisplayName={resolveProviderDisplayName}
+      />
+    );
+  }
 
   const homeSessionsByRepoId = useMemo(() => {
     const next: Record<string, ChatSessionSummary[]> = {};
@@ -13076,15 +15897,36 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     }
     return next;
   }, [repos, sidebarAgentSessionsByRepo, sidebarAgentSessionFetchLimitByRepo]);
+  // 首页项目行数据：只保留用户真实项目（onboarding 工作区不出现），会话随侧栏加载节奏走。
+  const homeWorkspaceRepos = useMemo<HomeWorkspaceRepo[]>(() => {
+    return visibleRepos.map((repo) => ({
+      repo,
+      sessions: (homeSessionsByRepoId[repo.id] || []).slice(0, 3),
+      sessionsLoading: !hasLoadedSidebarRepoSessions(repo.id) && !noRepos
+        ? true
+        : isRepoSessionsLoading(repo.id),
+    }));
+  }, [visibleRepos, homeSessionsByRepoId, noRepos]);
 
   // 首页与对话双向保活：只切换显隐，不卸载。
   // 根因级优化——避免每次点导航空白都重挂 GlassFolder、重绘纹理、重跑进场动画。
   const agentEditor = (
-    <div
+    <motion.div
       className={cn(
         "wb-editor-inner absolute inset-0 flex min-h-0 flex-col overflow-hidden bg-background",
-        mainMode === "agent" ? "z-[1]" : "pointer-events-none invisible z-0"
+        // 对话是浮在首页底板之上的阅读面，z 序高于 home；进出与侧栏同拍位移+淡化，
+        // 一个整体入场；投影与其他模块浮层同源
+        mainMode === "agent" ? "z-[2] shadow-[var(--gt-elev-sidebar)]" : "pointer-events-none z-0"
       )}
+      initial={false}
+      animate={{
+        // 与几何落位联动：落位前隐藏，落位后整体浮入，杜绝入场期间被几何变化拖动。
+        // 浮入用 keyframes（起点即动画起点），非激活稳态 x 归 0——恒驻 x:24 会让
+        // transform 盒永久超出容器右缘（scrollable overflow），与 home-workspace 同病。
+        opacity: mainMode === "agent" && sidebarLayoutSettled ? 1 : 0,
+        x: mainMode === "agent" && sidebarLayoutSettled ? [24, 0] : 0,
+      }}
+      transition={{ duration: 0.2, ease: "easeOut" }}
       style={{
         containerType: "inline-size",
         "--chat-content-left": chatContentLeftCss(
@@ -13098,58 +15940,386 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       aria-hidden={mainMode !== "agent"}
       inert={mainMode !== "agent" ? true : undefined}
     >
-      <div className="shrink-0" style={{ paddingLeft: "var(--chat-content-left)" }}>
-        <EditorSessionHeader
-          title={activeAgentSession?.title || (draftAgentSession ? appText.newSession : "会话摘要")}
-        />
-      </div>
+      {/* 标题带左端给 fixed 开关按钮让位（AGENT_HEADER_TOGGLE_RESERVED，含 CardHeader
+          px-6 后标题起点=editor 内 112）——仅侧栏收起时生效（展开态按钮在侧栏区域内，
+          不压 editor，标题保持原起点）。 */}
+      {displayAgentPanels.length <= 1 ? (
+        <div
+          className="relative min-w-0 shrink-0 overflow-hidden"
+          style={headerToggleReserved ? { paddingLeft: AGENT_HEADER_TOGGLE_RESERVED - 24 } : undefined}
+        >
+          <EditorSessionHeader
+            title={activeAgentSession?.title || (draftAgentSession ? appText.newSession : "会话摘要")}
+          />
+          {/* 多面板入口：仅多窗口模式显示；新开「新会话」草稿面板（已有草稿面板则聚焦它）。 */}
+          {generalSettings.multiWindowEnabled ? (
+            <Button
+              className={cn(
+                "absolute right-2 top-1/2 size-7 -translate-y-1/2 rounded-md text-muted-foreground hover:text-foreground",
+                mainMode !== "agent" && "pointer-events-none opacity-0"
+              )}
+              variant="ghost"
+              size="icon"
+              aria-label="新会话面板"
+              title="新会话面板"
+              onClick={() => openAgentDraftPanel()}
+            >
+              <PlusIcon className="size-4" />
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className={centerColClass}>{centerPane}</div>
       </div>
-    </div>
+    </motion.div>
   );
 
   const homeEditor = (
-    <div
+    <motion.div
       className={cn(
+        // 首页整体落在导航画布上，不抬白色面板；白色只留给内部真正浮起的卡片。
+        // 首页是最底层底板（z 低于对话），切换时以透明度过渡，作为其余页面的背景存在
         "absolute inset-0 flex min-h-0 flex-col overflow-hidden bg-transparent",
-        mainMode === "home" ? "z-[2]" : "pointer-events-none invisible z-0"
+        mainMode === "home" ? "z-[1]" : "pointer-events-none z-0"
       )}
+      initial={false}
+      animate={{ opacity: mainMode === "home" && sidebarLayoutSettled ? 1 : 0 }}
+      transition={{ duration: 0.2, ease: "easeOut" }}
       aria-hidden={mainMode !== "home"}
       inert={mainMode !== "home" ? true : undefined}
     >
-      <LocalReposOverview
-        repos={repos}
-        selectedRepoId={selectedRepo?.id || null}
-        sessionsByRepoId={homeSessionsByRepoId}
-        ensureRepoSessions={ensureHomeRepoSessions}
-        onSelectRepo={(repo) => {
-          if (selectedRepo?.id !== repo.id) setSelectedRepo(repo);
-        }}
-        onOpenRepo={openRepoFromHome}
-        onOpenSession={openSessionFromHome}
-        onCloseProject={(repo) => {
-          void closeRepository(repo);
-        }}
-        onAddProject={() => openAddProjectDialog()}
-        animateEnter={false}
-      />
-    </div>
+      {onboardingModelSetupActive ? (
+        // 模型配置阶段：首页专属三步流（选服务商 → 滑出参数 → 滑出模型列表）。
+        // 刻意不复用设置页双栏面板——onboarding 只需要一条直线，不需要全量目录浏览。
+        <OnboardingModelSetup
+          connectedProviders={agentConnectedProviders}
+          providerNames={agentProviderNames}
+          modelsByProvider={agentModelsByProvider}
+          modelNamesByProvider={agentModelNamesByProvider}
+          activeModel={activeAgentModel}
+          connectBusy={agentConnectBusy}
+          connectApiKey={agentConnectApiKey}
+          connectBaseUrl={agentConnectBaseUrl}
+          connectName={agentConnectCustomName}
+          onConnectApiKeyChange={(providerId, providerName, value) => {
+            setAgentConnectProviderId(providerId);
+            setAgentConnectProviderName(providerName);
+            setAgentConnectApiKey(value);
+          }}
+          onConnectBaseUrlChange={(providerId, providerName, value) => {
+            setAgentConnectProviderId(providerId);
+            setAgentConnectProviderName(providerName);
+            setAgentConnectBaseUrl(value);
+          }}
+          onConnectNameChange={(providerId, providerName, value) => {
+            setAgentConnectProviderId(providerId);
+            setAgentConnectProviderName(providerName);
+            setAgentConnectCustomName(value);
+          }}
+          onConnectProvider={async (providerId, onError) =>
+            submitOnboardingProviderAuthKey(providerId, onError)
+          }
+          onRefreshModels={(providerId) => fetchAgentModels(providerId)}
+          onSelectModel={(ref) => {
+            // 选模型 = 阶段推进信号（model_setup → interview）。
+            if (onboardingModelSetupActive) handleOnboardingModelSelected(ref);
+            void applyAgentModel(ref);
+          }}
+        />
+      ) : onboardingSessionActive && !onboardingPreparationStarted ? (
+        // 访谈段：问题大字 + 简化输入框，访谈期的问题应该占住整个注意力。
+        // 切换信号是「todo 出现或已有工具调用」，而不是「todo 出现」——
+        // agent 写 todo 前的只读勘察不应再停留在访谈大字模式。
+        <OnboardingInterviewView
+          question={onboardingQuestion}
+          todos={agentActiveTodos}
+          todoProgress={onboardingTodoProgress}
+          busy={activeAgentSessionBusy}
+          canSubmit={Boolean((activeAgentModel || "").trim())}
+          error={onboardingRunError}
+          onSubmit={(text) => {
+            // 发送前清掉上一轮失败提示，避免旧错误与新回答叠加显示。
+            onboardingLastPromptRef.current = text;
+            setOnboardingError("");
+            // 直接走 promptOverride，避免 setAgentPromptInput 的 state 时序。
+            void runAgentPrompt({ promptOverride: text });
+          }}
+          onRetry={() => {
+            const text = onboardingLastPromptRef.current.trim();
+            if (!text || activeAgentSessionBusy) return;
+            setOnboardingError("");
+            void runAgentPrompt({ promptOverride: text });
+          }}
+        />
+      ) : onboardingPhase === "done" ? (
+        // done 后首页两态完全交给 firstMeetEditor：折叠 =「初次相识」纸张卡，展开 = 认识内容纸。
+        null
+      ) : (
+        // 准备段：对话式空间，访谈历史气泡在场 + 进度侧栏 + 可打断输入框。
+        <OnboardingHomeSpace
+          messages={agentMessages}
+          renderedMessages={agentRenderedMessages}
+          sessionLoading={agentSessionLoading}
+          activeSessionId={activeAgentSessionId}
+          activeStreamingAssistantId={activeAgentStreamingAssistantId}
+          activeSessionBusy={activeAgentSessionBusy}
+          serverMessageIdByLocalId={agentServerMessageIdByLocalId}
+          detailsByMessageId={agentDetailsByMessageId}
+          livePartsByServerMessageId={agentLivePartsByServerMessageId}
+          detailsLoadingByMessageId={agentDetailsLoadingByMessageId}
+          detailsErrorByMessageId={agentDetailsErrorByMessageId}
+          showReasoningSummaries={generalSettings.showReasoningSummaries}
+          shellToolPartsExpanded={generalSettings.shellToolPartsExpanded}
+          editToolPartsExpanded={generalSettings.editToolPartsExpanded}
+          stickResetSignal={agentStickResetSignal}
+          text={appText}
+          todos={agentActiveTodos}
+          todoProgress={onboardingTodoProgress}
+          completed={false}
+          onImportWorkspace={() => openAddProjectDialog()}
+          onSend={(text) => {
+            onboardingLastPromptRef.current = text;
+            setOnboardingError("");
+            void runAgentPrompt({ promptOverride: text });
+          }}
+          onStop={() => { void stopAgentPrompt(); }}
+          configuredModels={agentConfiguredModelCandidates}
+          activeModel={activeAgentModel}
+          onApplyModel={(modelRef) => { void applyAgentModel(modelRef); }}
+          activeThinkingLevel={activeAgentThinkingLevel}
+          thinkingLevelOptions={activeAgentThinkingOptions}
+          onApplyThinkingLevel={(level) => void applyAgentThinkingLevel(level)}
+          permissionPreset={agentPermissionPreset}
+          onApplyPermissionPreset={(preset) => {
+            setAgentPermissionPreset(preset);
+            if (activeAgentSessionId) void ensureSessionPermissionPreset(activeAgentSessionId, preset);
+          }}
+          permissions={agentActivePermissions}
+          onReplyPermission={(requestId, reply) => { void sendPermissionReply(requestId, reply); }}
+          activeQuestions={agentActiveQuestions}
+          onReplyQuestion={(requestId, answers) => {
+            void sendQuestionReply(requestId, answers).then((ok) => {
+              if (!ok) return;
+              setAgentDismissedQuestionsBySession((prev) => ({
+                ...prev,
+                [activeAgentSessionId]: Array.from(new Set([...(prev[activeAgentSessionId] || []), requestId])),
+              }));
+            });
+          }}
+          onDismissQuestion={(requestId) => {
+            void sendQuestionReject(requestId).then((ok) => {
+              if (!ok) return;
+              setAgentDismissedQuestionsBySession((prev) => ({
+                ...prev,
+                [activeAgentSessionId]: Array.from(new Set([...(prev[activeAgentSessionId] || []), requestId])),
+              }));
+            });
+          }}
+        />
+      )}
+    </motion.div>
   );
+
+  /** 「初次相识」开合：开合偏好持久化，冷启动按上次状态恢复。
+   *  开合同时是会话切换意图：展开锁回认识会话（消息/权限/提问/busy 全部走既有
+   *  active 链路，杜绝读串成工作区会话）；收起恢复之前的工作会话，不打断手头工作。 */
+  function openFirstMeet() {
+    const sid = onboardingFlow.read().sessionId.trim();
+    const home = onboardingFlow.read().homePath.trim();
+    if (sid && home) {
+      const sessionExists = agentSessionsRef.current.some((session) => session.id === sid)
+        || (sidebarAgentSessionsByRepoRef.current[normalizeWorkspacePath(home)] || []).some(
+          (session) => session.id === sid
+        );
+      if (!sessionExists) {
+        const restored = agentSessionFromSummary(
+          {
+            id: sid,
+            title: "认识一下",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+          0
+        );
+        setAgentSessions((prev) => (prev.some((session) => session.id === sid) ? prev : [restored, ...prev]));
+      }
+      if (activeAgentSessionIdRef.current.trim() !== sid) {
+        firstMeetReturnSessionRef.current = activeAgentSessionIdRef.current.trim();
+        selectAgentSession(sid, "restore");
+        bindAgentSessionToWorkspace(sid, home, "");
+        void ensureSessionPermissionPreset(sid, "full_access");
+        void refreshPendingPermissions(sid);
+      }
+    }
+    setFirstMeetOpen(true);
+    try { window.localStorage.setItem(FIRST_MEET_COLLAPSED_KEY, "0"); } catch { /* 忽略存储失败 */ }
+  }
+  function collapseFirstMeet() {
+    setFirstMeetOpen(false);
+    setOnboardingNotice("");
+    const returnSid = firstMeetReturnSessionRef.current.trim();
+    firstMeetReturnSessionRef.current = "";
+    if (returnSid && returnSid !== activeAgentSessionIdRef.current.trim()
+      && agentSessionsRef.current.some((session) => session.id === returnSid)
+    ) {
+      selectAgentSession(returnSid, "restore");
+    }
+    try { window.localStorage.setItem(FIRST_MEET_COLLAPSED_KEY, "1"); } catch { /* 忽略存储失败 */ }
+    try { window.localStorage.setItem(PROFILE_STRIP_COLLAPSED_KEY, "1"); } catch { /* 忽略存储失败 */ }
+    setProfileStripCollapsed(true);
+  }
+
+  /** 关掉首页认识档案行：仅折叠该行，不动会话选择。 */
+  function collapseProfileStrip() {
+    setProfileStripCollapsed(true);
+    try { window.localStorage.setItem(PROFILE_STRIP_COLLAPSED_KEY, "1"); } catch { /* 忽略存储失败 */ }
+  }
+
+  // done 后统一首页工作台（独立保活层，不占用 agentEditor/homeEditor 原有语义）：
+  // 问候 + 认识档案摘要行 + 项目列表，一行一个项目，不再做「纸张卡 ↔ 内容纸」两态。
+  // firstMeetOpen 只控制展开的认识对话浮层；档案行折叠偏好走独立 key。
+  const firstMeetEditor = onboardingPhase === "done" ? (
+    <>
+      {firstMeetExpanded ? (
+        <motion.div
+          key="first-meet-expanded"
+          initial={{ opacity: 0, y: 24 }}
+          animate={{ opacity: 1, y: 0, transition: { type: "spring", stiffness: 340, damping: 32 } }}
+          // exit 只淡出不位移：y:24 会在退场动画期间把 transform 盒压出容器底（溢出同病）。
+          exit={{ opacity: 0, transition: { duration: 0.18, ease: "easeIn" } }}
+          className={cn(
+            "absolute inset-0 z-[3] flex min-h-0 flex-col overflow-hidden bg-background",
+            mainMode === "home" && sidebarLayoutSettled ? "" : "pointer-events-none invisible"
+          )}
+          aria-hidden={mainMode !== "home"}
+          inert={mainMode !== "home" ? true : undefined}
+        >
+          <OnboardingHomeSpace
+            messages={agentMessages}
+            renderedMessages={agentRenderedMessages}
+            sessionLoading={agentSessionLoading}
+            activeSessionId={activeAgentSessionId}
+            activeStreamingAssistantId={activeAgentStreamingAssistantId}
+            activeSessionBusy={activeAgentSessionBusy}
+            serverMessageIdByLocalId={agentServerMessageIdByLocalId}
+            detailsByMessageId={agentDetailsByMessageId}
+            livePartsByServerMessageId={agentLivePartsByServerMessageId}
+            detailsLoadingByMessageId={agentDetailsLoadingByMessageId}
+            detailsErrorByMessageId={agentDetailsErrorByMessageId}
+            showReasoningSummaries={generalSettings.showReasoningSummaries}
+            shellToolPartsExpanded={generalSettings.shellToolPartsExpanded}
+            editToolPartsExpanded={generalSettings.editToolPartsExpanded}
+            stickResetSignal={agentStickResetSignal}
+            text={appText}
+            todos={agentActiveTodos}
+            todoProgress={onboardingTodoProgress}
+            completed
+            notice={onboardingNotice}
+            onImportWorkspace={() => openAddProjectDialog()}
+            onContinue={collapseFirstMeet}
+            onSend={(text) => {
+              onboardingLastPromptRef.current = text;
+              setOnboardingError("");
+              void runAgentPrompt({ promptOverride: text });
+            }}
+            onStop={() => { void stopAgentPrompt(); }}
+            configuredModels={agentConfiguredModelCandidates}
+            activeModel={activeAgentModel}
+            onApplyModel={(modelRef) => { void applyAgentModel(modelRef); }}
+            activeThinkingLevel={activeAgentThinkingLevel}
+            thinkingLevelOptions={activeAgentThinkingOptions}
+            onApplyThinkingLevel={(level) => void applyAgentThinkingLevel(level)}
+            permissionPreset={agentPermissionPreset}
+            onApplyPermissionPreset={(preset) => {
+              setAgentPermissionPreset(preset);
+              if (activeAgentSessionId) void ensureSessionPermissionPreset(activeAgentSessionId, preset);
+            }}
+            permissions={agentActivePermissions}
+            onReplyPermission={(requestId, reply) => { void sendPermissionReply(requestId, reply); }}
+            activeQuestions={agentActiveQuestions}
+            onReplyQuestion={(requestId, answers) => {
+              void sendQuestionReply(requestId, answers).then((ok) => {
+                if (!ok) return;
+                setAgentDismissedQuestionsBySession((prev) => ({
+                  ...prev,
+                  [activeAgentSessionId]: Array.from(new Set([...(prev[activeAgentSessionId] || []), requestId])),
+                }));
+              });
+            }}
+            onDismissQuestion={(requestId) => {
+              void sendQuestionReject(requestId).then((ok) => {
+                if (!ok) return;
+                setAgentDismissedQuestionsBySession((prev) => ({
+                  ...prev,
+                  [activeAgentSessionId]: Array.from(new Set([...(prev[activeAgentSessionId] || []), requestId])),
+                }));
+              });
+            }}
+          />
+        </motion.div>
+      ) : null}
+      <motion.div
+        key="home-workspace"
+        initial={{ opacity: 0, y: 16 }}
+        animate={{
+          opacity: mainMode === "home" && sidebarLayoutSettled ? 1 : 0,
+          // 浮入只在进入 home 时播（keyframes 起点即动画起点）；离开只淡出、y 归 0——
+          // 恒驻 y:16 会让 transform 盒永久超出容器底 16px（计入 scrollable overflow），
+          // 实测沿 wb-editor（oy=visible）冒到 .wb 撑出滚动溢出，WKWebView 聚焦
+          // composer 时原生 scroll-into-view 推页滞留 =「开启会话整页上移」。
+          y: mainMode === "home" && sidebarLayoutSettled ? [16, 0] : 0,
+          transition: { duration: 0.2, ease: "easeOut" },
+        }}
+        className={cn(
+          // 首页与导航画布同色，轨条不是相邻模块而是整体的一部分；与 homeEditor 同层作底板
+          "absolute inset-0 z-[1] flex min-h-0 flex-col overflow-hidden bg-transparent",
+          mainMode === "home" && sidebarLayoutSettled ? "" : "pointer-events-none"
+        )}
+        aria-hidden={mainMode !== "home"}
+        inert={mainMode !== "home" ? true : undefined}
+      >
+        <DashboardBoard
+          profile={onboardingProfile || EMPTY_PROFILE}
+          repos={homeWorkspaceRepos}
+          showProfileCard={profileStripVisible}
+          busySessionIds={busySessionIds}
+          onOpenProfile={openFirstMeet}
+          onCloseProfile={collapseProfileStrip}
+          onOpenRepo={openRepoFromHome}
+          onOpenSession={openSessionFromHome}
+          onOpenSessionByPath={openDashboardSession}
+          onOpenAutomation={() => handleNavSelect("tasks")}
+          onAddProject={() => openAddProjectDialog()}
+        />
+      </motion.div>
+    </>
+  ) : null;
 
   // 主内容统一保活：home/agent 双层始终挂载，其他页以浮层覆盖。
   // 旧实现走三元卸载，任意页切回对话都要重挂消息流/输入区/会话首页，首帧掉帧明显。
   const editor = (
-    <div className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+    // 不设 overflow-hidden：阅读面/模块浮层的落影要能越过自身边界落到相邻画布与轨条上，
+    // 越窗部分由系统裁剪，向右越界滑入的部分被 DOM 靠后的右面板自然覆盖。
+    // 溢出安全由两层机制保证（不靠约定）：① .wb overflow:clip 非滚动容器，
+    // 任何冒出的溢出都不会产生可被 native scroll-into-view 推动的滚动区；
+    // ② 保活层动画铁律：非激活稳态 x/y 必须为 0，浮入用 keyframes [n, 0]，
+    // exit 只淡出——恒驻位移会把 transform 盒压出容器底（曾致「整页上移」）。
+    <div className="relative flex h-full min-h-0 flex-1 flex-col">
       {agentEditor}
       {homeEditor}
-      {mainMode === "automation" ? (
-        <div className="absolute inset-0 z-[3] flex overflow-hidden">
+      {firstMeetEditor}
+      {visitedMainModes.has("automation") && sidebarLayoutSettled ? (
+        <div
+          className={cn("absolute inset-0 z-[3] flex", mainMode !== "automation" && "pointer-events-none")}
+          aria-hidden={mainMode !== "automation"}
+          inert={mainMode !== "automation" ? true : undefined}
+        >
           <motion.div
             key="automation-editor"
             className={editorShellClass}
             initial={{ opacity: 0, x: 24 }}
-            animate={{ opacity: 1, x: 0 }}
+            animate={mainMode === "automation" ? { opacity: 1, x: [24, 0] } : { opacity: 0, x: 0 }}
             transition={{ type: "spring", stiffness: 380, damping: 36 }}
           >
             <AutomationView
@@ -13177,13 +16347,17 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           </motion.div>
         </div>
       ) : null}
-      {mainMode === "memory" ? (
-        <div className="absolute inset-0 z-[3] flex overflow-hidden">
+      {visitedMainModes.has("memory") && sidebarLayoutSettled ? (
+        <div
+          className={cn("absolute inset-0 z-[3] flex", mainMode !== "memory" && "pointer-events-none")}
+          aria-hidden={mainMode !== "memory"}
+          inert={mainMode !== "memory" ? true : undefined}
+        >
           <motion.div
             key="memory-editor"
             className={editorShellClass}
             initial={{ opacity: 0, x: 24 }}
-            animate={{ opacity: 1, x: 0 }}
+            animate={mainMode === "memory" ? { opacity: 1, x: [24, 0] } : { opacity: 0, x: 0 }}
             transition={{ type: "spring", stiffness: 380, damping: 36 }}
           >
             <AssetGraphPanel
@@ -13195,24 +16369,34 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           </motion.div>
         </div>
       ) : null}
-      {mainMode === "stats" ? (
-        <div className="absolute inset-0 z-[3] flex overflow-hidden">
+      {visitedMainModes.has("stats") && sidebarLayoutSettled ? (
+        <div
+          className={cn("absolute inset-0 z-[3] flex", mainMode !== "stats" && "pointer-events-none")}
+          aria-hidden={mainMode !== "stats"}
+          inert={mainMode !== "stats" ? true : undefined}
+        >
           <motion.div
             key="stats-editor"
             className={editorShellClass}
             initial={{ opacity: 0, x: 24 }}
-            animate={{ opacity: 1, x: 0 }}
+            animate={mainMode === "stats" ? { opacity: 1, x: [24, 0] } : { opacity: 0, x: 0 }}
             transition={{ type: "spring", stiffness: 380, damping: 36 }}
           >
             <StatsView />
           </motion.div>
         </div>
       ) : null}
-      {mainMode === "plugins" ? (
-        <div className="absolute inset-0 z-[3] flex overflow-hidden">{pluginsPage}</div>
+      {visitedMainModes.has("plugins") && sidebarLayoutSettled ? (
+        <div
+          className={cn("absolute inset-0 z-[3] flex", mainMode !== "plugins" && "pointer-events-none")}
+          aria-hidden={mainMode !== "plugins"}
+          inert={mainMode !== "plugins" ? true : undefined}
+        >
+          {pluginsPage}
+        </div>
       ) : null}
-      {mainMode === "settings" ? (
-        <div className="absolute inset-0 z-[3] flex overflow-hidden">{settingsPage}</div>
+      {mainMode === "settings" && sidebarLayoutSettled ? (
+        <div className="absolute inset-0 z-[3] flex">{settingsPage}</div>
       ) : null}
     </div>
   );
@@ -13287,26 +16471,78 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     return "";
   }
 
+  /**
+   * onboarding 首页专用连接提交：与设置页共享底层写入链路，但有三点差异——
+   * ① 错误通过回调导向组件内展示（不依赖设置页全局横幅）；
+   * ② 未选工作区时临时指向首个仓库（refreshAgentConnectedProvidersOnly 不需要 repo，
+   *    但链路内 ensureRepoSelected 的分支不能阻断首次配置）；
+   * ③ 不读/不写 agentInlineAuthOpenFor，与设置页状态解耦。
+   */
+  /** onboarding 首页专用：把连接结果（实际实例 id）回传给面板推进状态机。 */
+  async function submitOnboardingProviderAuthKey(
+    providerId: string,
+    onError: (message: string) => void
+  ): Promise<{ providerId: string } | null> {
+    const authPid = providerId.trim();
+    const key = agentConnectApiKey.trim();
+    const endpoint = agentConnectBaseUrl.trim();
+    if (!authPid || !key) return null;
+    const isOpenAICompatible = isOpenAICompatibleProviderId(authPid);
+    const customName = agentConnectCustomName.trim();
+    if (isOpenAICompatible && !endpoint) {
+      onError("自定义服务需要填写 Base URL");
+      return null;
+    }
+    if (isOpenAICompatible && !customName) {
+      onError("请填写服务名称，便于区分多个自定义服务");
+      return null;
+    }
+    // 首次配置时通常还没有选中工作区：临时借用列表首个仓库，
+    // 保证 submitAgentProviderAuthKey 内部的 repo 校验不早退（连接后保留选中）。
+    const previousRepo = selectedRepo;
+    if (!previousRepo) {
+      const fallbackRepo = repos.find((repo) => repo.path === onboardingFlow.read().homePath) || repos[0];
+      if (fallbackRepo) setSelectedRepo(fallbackRepo);
+    }
+    setAgentConnectBusy(true);
+    try {
+      const result = await submitAgentProviderAuthKey(authPid, false, { closeInlineAuth: true });
+      onError("");
+      return result;
+    } catch (submitError) {
+      onError(String(submitError).replace(/^Error:\s*/, ""));
+      return null;
+    } finally {
+      setAgentConnectBusy(false);
+    }
+  }
+
+  /**
+   * 连接/更新供应商凭据。返回实际写入的 provider 实例 id（openai-compatible
+   * 重连同名端点时后端可能复用已有实例，与传入 id 不同）；取消/校验失败返回 null。
+   * 返回值供 onboarding 首页在「重连旧实例」场景直接推进到模型列表——该场景下
+   * 连接列表快照 diff 永远不触发（实例本来就已连接），必须显式推进。
+   */
   async function submitAgentProviderAuthKey(
     providerId: string,
     connected: boolean,
     options?: { closeDialog?: boolean; closeInlineAuth?: boolean }
-  ) {
+  ): Promise<{ providerId: string } | null> {
     const authPid = providerId.trim();
     const key = agentConnectApiKey.trim();
     const endpoint = agentConnectBaseUrl.trim();
-    if (!authPid || !key) return;
+    if (!authPid || !key) return null;
     const isOpenAICompatible = isOpenAICompatibleProviderId(authPid);
     const customName = agentConnectCustomName.trim();
     if (isOpenAICompatible && !endpoint) {
       setError("自定义端点需要填写 Base URL");
       setMessage("请填写 Base URL");
-      return;
+      return null;
     }
     if (isOpenAICompatible && !customName) {
       setError("请填写供应商名称，便于在已配置模型列表中区分");
       setMessage("请填写供应商名称");
-      return;
+      return null;
     }
     setAgentConnectBusy(true);
     setError("");
@@ -13346,7 +16582,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         await refreshAgentConnectedProvidersOnly();
         await fetchAgentModels(instanceId).catch(() => [] as string[]);
         setAgentProviderPickerProvider(instanceId);
-        return;
+        return { providerId: instanceId };
       }
 
       // 内置供应商（含 openai-codex）：原地保存 key / 更新端点，不另存为自定义供应商。
@@ -13401,9 +16637,11 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         }
       }
       setAgentProviderPickerProvider(authPid);
+      return { providerId: authPid };
     } catch (e) {
       setError(String(e));
       setMessage(connected ? "更新连接失败" : "连接失败");
+      return null;
     } finally {
       setAgentConnectBusy(false);
     }
@@ -13415,26 +16653,47 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
 
   const panel = rightSidebarPanel;
 
+  // 左右栏开关 fixed 挂窗口左上（左栏开关右边紧跟右栏开关，右上角不再占用）。
+  // 内容滚过时被按钮层自然遮挡（z-1001 在内容之上），点击左栏开关重新弹出侧栏——
+  // 胶囊/整行让位/渐变遮罩/住进布局流四轮方案均已尝试并被否，用户裁决：自然遮挡即可。
   const shellToggles = conversationChrome ? (
     <div className="pointer-events-none fixed inset-0 z-[1001]" aria-label="布局显隐控制">
-      <ShellPanelToggle
-        side="left"
-        className="pointer-events-auto fixed top-2.5 z-[1001]"
+      <div
+        className="pointer-events-auto fixed top-2.5 z-[1001] flex items-center gap-2"
         style={{ left: TITLEBAR_LEFT_TOGGLE_X }}
-        title={leftDrawerOpen ? appText.collapseSidebar : appText.expandSidebar}
-        onClick={() => setLeftDrawerOpen((open) => !open)}
-      />
-      <ShellPanelToggle
-        side="right"
-        className="pointer-events-auto fixed top-2.5 right-3 z-[1001]"
-        title={rightDrawerOpen ? appText.collapseRightSidebar : appText.expandRightSidebar}
-        onClick={toggleRightDrawer}
-      />
+      >
+        <ShellPanelToggle
+          side="left"
+          title={leftDrawerOpen ? appText.collapseSidebar : appText.expandSidebar}
+          onClick={() => setLeftDrawerOpen((open) => !open)}
+        />
+        <ShellPanelToggle
+          side="right"
+          title={rightDrawerOpen ? appText.collapseRightSidebar : appText.expandRightSidebar}
+          onClick={toggleRightDrawer}
+        />
+      </div>
     </div>
   ) : null;
 
+  // render body 计时收口：hook 链 + useMemo 重算 + 全量 JSX 构造的直接成本。
+  const renderBodyMs = performance.now() - renderBodyT0;
+  if (renderBodyMs > 120) {
+    reactCommitBufferRef.current.push(`react.body ${Math.round(renderBodyMs)}ms`);
+    if (!reactCommitFlushAtRef.current) {
+      reactCommitFlushAtRef.current = performance.now();
+      window.setTimeout(() => {
+        reactCommitFlushAtRef.current = 0;
+        const batch = reactCommitBufferRef.current;
+        reactCommitBufferRef.current = [];
+        for (const line of batch) appendAgentDebugLog(line, true);
+      }, 500);
+    }
+  }
+
   return (
     <AppErrorBoundary>
+      <Profiler id="app-root" onRender={onAppRootRender}>
       <IdleDroplets
         enabled={generalSettings.contentProtectEnabled !== false}
         idleMs={Math.max(1000, (generalSettings.contentProtectIdleSec || 5) * 1000)}
@@ -13460,8 +16719,10 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
             panel={panel}
             sidebarWidth={sidebarWidth}
             rightPanelWidth={rightPaneWidth}
-            sidebarCollapsed={!conversationChrome || !leftDrawerOpen}
+            sidebarCollapsed={sidebarLayoutCollapsed}
+            sidebarVisible={conversationChrome && !sidebarLayoutCollapsed}
             sidebarInstant={sidebarInstant}
+            sidebarSweepInstant={displayAgentPanels.length > 1}
             sidebarResizing={draggingSplit?.kind === "sidebar"}
             rightPanelResizing={draggingSplit?.kind === "right"}
             onSidebarWidthChange={setSidebarWidth}
@@ -14641,6 +17902,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
 
       </>
       </IdleDroplets>
+      </Profiler>
     </AppErrorBoundary>
   );
 }

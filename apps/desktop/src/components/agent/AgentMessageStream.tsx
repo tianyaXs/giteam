@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   FilePen,
   ChevronDownIcon,
@@ -91,6 +91,27 @@ import {
   TraceTitle,
 } from "../ui/trace";
 import { CodeBlock, CodeBlockContent } from "../ai-elements/code-block";
+
+/**
+ * 「进行中自动展开 → 完成收起一次 → 落定锁定」的派生开关。
+ *
+ * 背景：上游 running/active 信号在轮询快照间会抖动（busy 会话每 1.5s refresh，
+ * isStreaming 派生短暂翻转），派生 open 若直接跟随，radix Collapsible 的 Presence
+ * 会挂载/卸载抖动，叠加 CollapsibleContent layout effect 内的同步 setState
+ * （setIsPresent + presence setNode），同 tick 嵌套更新爆 50 → Maximum update
+ * depth exceeded；表现还有周期性整列收起/展开闪动与窗口抖动。
+ *
+ * 锁定语义：active 从 true 落到 false 后，后续 true 抖动不再自动重开；
+ * 用户手动开合（userOpen 非 undefined）永远优先。水合打开历史会话
+ * （首帧即 active=false）零翻转、CollapsibleContent 不挂载。
+ */
+function useSettledAutoOpen(active: boolean, userOpen: boolean | undefined): boolean {
+  const settledRef = useRef(false);
+  const prevActiveRef = useRef(false);
+  if (!active && prevActiveRef.current) settledRef.current = true;
+  prevActiveRef.current = active;
+  return userOpen !== undefined ? userOpen : active && !settledRef.current;
+}
 
 function isTaskToolPart(part: AgentDetailedPart | undefined | null): boolean {
   return String((part as { type?: string } | null)?.type || "") === "toolCall"
@@ -192,8 +213,6 @@ const TIMELINE_STATUS_WIDTH_ANCHORS = [
   "已探索",
   "回忆中",
   "已回忆",
-  "思考中",
-  "已思考",
   "运行中",
   "已运行",
   "编辑中",
@@ -256,20 +275,22 @@ function ThinkingPlaceholder({ todoItems }: { todoItems?: AgentTodoItem[] }) {
     || (todoItems || []).find((item) => item.status === "pending")
     || null;
   const hasTodos = (todoItems || []).length > 0;
-  const label = hasTodos ? "执行中" : "思考中";
-  const doneLabel = hasTodos ? "已执行" : "已思考";
+  // 与思考行同一语言：状态由 orb 动效表达（思考 solving / 推进 working），不写文字标签；
+  // 进度内容紧贴图标，缩短与标签位的距离感。
   // 高度对齐首组首帧（h-6 = Trace 折叠头行高；流式正文块经
-  // min-h-6 预留同高）——占位被首组同帧替换时高度不变，「思考中→内容」零跳动。
+  // min-h-6 预留同高）——占位被首组同帧替换时高度不变，首帧到内容零跳动。
   return (
-    <div className="flex h-6 w-full min-w-0 items-center justify-start gap-2" aria-live="polite" aria-label={label}>
-      {/* 与段头/独立思考行统一：运行态一律 thinking-orbs（思考 solving=官方「推理中」、推进 working）。 */}
+    <div
+      className="flex h-6 w-full min-w-0 items-center justify-start gap-2"
+      aria-live="polite"
+      aria-label={hasTodos ? "执行中" : "思考中"}
+    >
       <ThinkingOrb
         state={hasTodos ? "working" : "solving"}
         size={20}
         theme="auto"
         className="size-4 shrink-0"
       />
-      <ActivityStatus active activeLabel={label} doneLabel={doneLabel} className="text-sm" />
       {activeTodo ? (
         <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
           {activeTodo.content}
@@ -782,6 +803,11 @@ type AgentMessageStreamProps = {
   navigatorScope?: "sent" | "all";
   /** 概览标尺样式：经典尺标或帆船航线。 */
   navigatorStyle?: "rail" | "sailing";
+  /** 紧凑密度（多面板窄栏）：内容列水平 padding 收窄，与 Frame 的 compact contentLeft 配套。 */
+  compact?: boolean;
+  /** 是否挂 Lenis 惯性滚动。多面板时只给聚焦面板挂——N 个实例 = N 个 rAF 循环互相
+   * 争帧，lerp 动画掉帧后惯性感全无；非聚焦面板走原生滚动（位置无损，聚焦即迁移）。 */
+  smoothScroll?: boolean;
   /** 外部强制恢复贴底跟随（发送/拉到最新时递增）；驱动内部 stick ref + 持续 rAF 钉底。 */
   stickResetSignal?: number;
 };
@@ -790,7 +816,16 @@ type RenderMarkdown = (source: string, streaming?: boolean) => ReactNode;
 
 // 普通列表列：左缘由 AgentChatFrame 下发的 --chat-content-left 决定。
 function AgentMessageRowFrame({ children }: { children: ReactNode }) {
-  return <div className="min-w-0 overflow-x-clip pb-3">{children}</div>;
+  // content-visibility:auto（浏览器原生长列表方案，WKWebView 16.4+）：离屏行跳过布局与
+  // 绘制，只以 contain-intrinsic-size 占位（auto 前缀=记住上次真实高度）。收起侧栏/分栏
+  // 拖宽时宽度重算只处理视口附近的行，多面板长会话的全量 reflow 从上百毫秒降一个数量级；
+  // 估高偏差由既有「贴底容差 + 定位多帧 DOM 校正」机制兜底。不支持的内核忽略此声明，
+  // 渐进增强回退现状。
+  return (
+    <div className="min-w-0 overflow-x-clip pb-3 [content-visibility:auto] [contain-intrinsic-size:auto_120px]">
+      {children}
+    </div>
+  );
 }
 
 function StreamLoadingState() {
@@ -990,7 +1025,9 @@ function AgentTestResultsRow({
   failed: boolean;
 }) {
   const [userOpen, setUserOpen] = useState<boolean | undefined>(undefined);
-  const open = userOpen ?? (failed || running);
+  // failed 保持直通（失败信息应保持展开）；running 抖动经落定锁吞掉。
+  const autoOpen = useSettledAutoOpen(running, userOpen);
+  const open = userOpen ?? (failed || autoOpen);
   if (!result) {
     return (
       <TraceLine status={running ? "running" : failed ? "error" : undefined}>
@@ -1128,6 +1165,7 @@ function ActivitySegment({
   forceInactive,
   timelineOpenState,
   setTimelineOpenState,
+  reasoningShowIcon = true,
   shellToolPartsExpanded,
   editToolPartsExpanded,
   onOpenTaskSession,
@@ -1140,6 +1178,8 @@ function ActivitySegment({
   forceInactive: boolean;
   timelineOpenState: Record<string, boolean>;
   setTimelineOpenState: (value: (prev: Record<string, boolean>) => Record<string, boolean>) => void;
+  /** 子会话隐藏思考行图标；主会话默认渲染 orb。 */
+  reasoningShowIcon?: boolean;
   shellToolPartsExpanded: boolean;
   editToolPartsExpanded: boolean;
   onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
@@ -1175,7 +1215,8 @@ function ActivitySegment({
   // 子任务默认展开；重试只留外层闪动「重试中」，错误摘要已在段头，不默认展开。
   const autoOpenRunning = hasTask;
   const [userOpen, setUserOpen] = useState<boolean | undefined>(undefined);
-  const resolvedOpen = userOpen ?? (anyRunning && autoOpenRunning);
+  // anyRunning 轮询抖动经落定锁吞掉（见 useSettledAutoOpen）；autoOpenRunning 语义不变。
+  const resolvedOpen = useSettledAutoOpen(anyRunning && autoOpenRunning, userOpen);
   const setError =
     !retryRunning
     && steps.some((step) =>
@@ -1440,6 +1481,7 @@ function ActivitySegment({
                         [`${timelineKey}:reasoning:${step.key}`]: open
                       }))
                     }
+                    showIcon={reasoningShowIcon}
                     renderMarkdown={renderMarkdown}
                   />
                 );
@@ -1488,27 +1530,29 @@ function SegmentReasoningStep({
   active,
   open,
   onOpenChange,
+  showIcon = true,
   renderMarkdown
 }: {
   step: Extract<AgentDisplayTimelineGroup, { kind: "reasoning" }>;
   active: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** 子会话隐藏图标，只留文字内容；动效由外层段卡头部 orb 表达。 */
+  showIcon?: boolean;
   renderMarkdown: RenderMarkdown;
 }) {
   const rawText = step.parts
     .map((part) => String((part as { text?: string }).text || "").trim())
     .filter(Boolean)
     .join("\n\n");
-  // 标签摘要节流；展开正文保持 rawText 实时。
-  const text = useSmoothedReasoningPreview(rawText, active);
+  // 触发行生命周期：流式=末段滚动最新内容 → 结束=定格到首段（与展开区首行同源）→
+  // 展开区只渲染首段之后的剩余内容，触发行是完整输出的第一行，向下延续无重复。
+  const previewText = useReasoningLastLinePreview(rawText, active);
+  const firstChunk = reasoningFirstChunk(rawText);
+  const restText = reasoningRestChunks(rawText);
   if (!rawText) return null;
 
-  const preview = text
-    .split(/\r?\n+/)
-    .map((line) => line.replace(/^[-*•\d.\s]+/, "").trim())
-    .filter(Boolean)
-    .slice(-1)[0] || "整理推理摘要";
+  const preview = open ? (firstChunk || "整理推理摘要") : (previewText || firstChunk || "整理推理摘要");
 
   return (
     <Reasoning
@@ -1519,30 +1563,33 @@ function SegmentReasoningStep({
       className="mb-0"
     >
       <ReasoningTrigger className="h-6 appearance-none justify-start gap-2 border-0 bg-transparent px-0 text-left hover:bg-transparent">
-        {active ? (
-          <ThinkingOrb state="solving" size={20} theme="auto" className="size-4 shrink-0" />
-        ) : (
-          <CircleDashedIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-        )}
-        <ActivityStatus active={active} activeLabel="思考中" doneLabel="思考" className="text-sm" />
+        {/* 状态由 orb 自身表达：活动=动画，结束=paused 冻结在当前帧，不再写「思考中/已思考」文字 */}
+        {showIcon ? (
+          <ThinkingOrb
+            state="solving"
+            size={20}
+            theme="auto"
+            paused={!active}
+            className={cn("size-4 shrink-0", !active && "opacity-70")}
+          />
+        ) : null}
+        {/* 触发行始终渲染（固定行高）：展开时即全文首行，展开区只续排剩余内容，零重排。
+            字号/颜色与展开区一致（text-sm），耗时挪到行尾，首行读起来就是正文的第一行。 */}
+        <span className="min-w-0 flex-1 truncate text-sm leading-6 text-muted-foreground">{preview}</span>
         <ReasoningDuration />
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate text-xs text-muted-foreground transition-opacity duration-150",
-            open ? "opacity-0" : "opacity-100"
-          )}
-          aria-hidden={open || undefined}
-        >
-          {preview}
-        </span>
       </ReasoningTrigger>
-      <AnimatedCollapsibleContent open={open} className="pb-2 pl-3 text-sm text-muted-foreground">
-        <StreamingMarkdownBlock
-          text={text}
-          streaming={active}
-          renderMarkdown={renderMarkdown}
-          className="min-w-0 max-w-full select-text break-words [overflow-wrap:anywhere]"
-        />
+      <AnimatedCollapsibleContent
+        open={open}
+        className={cn("pb-2 text-sm leading-relaxed text-muted-foreground", showIcon ? "pl-6" : "pl-0")}
+      >
+        {restText ? (
+          <StreamingMarkdownBlock
+            text={restText}
+            streaming={active}
+            renderMarkdown={renderMarkdown}
+            className="min-w-0 max-w-full select-text break-words [overflow-wrap:anywhere] [&>*:first-child]:mt-0"
+          />
+        ) : null}
       </AnimatedCollapsibleContent>
     </Reasoning>
   );
@@ -1586,7 +1633,9 @@ function ContextGroup({
   // 已探索绿勾;detail 经 lastDetailRef 在工具切换空窗间保持连续。
   // 官方 Task 语义(同 ToolBatchGroup):探索中自动展开,完成后收起。
   const [userOpen, setUserOpen] = useState<boolean | undefined>(undefined);
-  const resolvedOpen = userOpen ?? active;
+  // active（= !forceInactive）随 isStreaming 轮询抖动会反复翻转 open → Presence
+  // 挂载/卸载抖动（详见 useSettledAutoOpen 注释）；落定后不再自动重开。
+  const resolvedOpen = useSettledAutoOpen(active, userOpen);
   return (
     <Trace>
       <TraceCollapsible open={resolvedOpen} onOpenChange={setUserOpen}>
@@ -1654,8 +1703,13 @@ function CopyReplyAction({ text }: { text: string }) {
  * 只让截断摘要按固定间隔推进，避免整行持续跳字；结束后立即同步最终摘要。
  * 展开正文不走这里，始终用实时全文。
  */
-function useSmoothedReasoningPreview(text: string, active: boolean, intervalMs = 180): string {
-  const [smoothed, setSmoothed] = useState(text);
+/**
+ * 思考触发行「最新一行」滚动视图：
+ * - 流式中：取末段非空行，让最新内容固定在触发行位置滚动（标签行不动、不重排）。
+ * - 结束后：冻结为最后一行，与流式最后一帧完全同一文本，收口零跳变。
+ */
+function useReasoningLastLinePreview(text: string, active: boolean, intervalMs = 180): string {
+  const [smoothed, setSmoothed] = useState(() => reasoningLastLine(text));
   const latestRef = useRef(text);
   const timerRef = useRef<number | null>(null);
 
@@ -1666,14 +1720,18 @@ function useSmoothedReasoningPreview(text: string, active: boolean, intervalMs =
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
       }
-      setSmoothed((prev) => (prev === text ? prev : text));
+      // 结束定格 = 首段（与展开区首行同源）：收口时触发行从「最新段」回到「首段」，零额外跳变源。
+      setSmoothed((prev) => (prev === reasoningFirstChunk(text) ? prev : reasoningFirstChunk(text)));
       return;
     }
     if (timerRef.current !== null) return;
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       const next = latestRef.current;
-      setSmoothed((prev) => (prev === next ? prev : next));
+      setSmoothed((prev) => {
+        const nextLine = reasoningLastLine(next);
+        return prev === nextLine ? prev : nextLine;
+      });
     }, intervalMs);
   }, [text, active, intervalMs]);
 
@@ -1681,7 +1739,37 @@ function useSmoothedReasoningPreview(text: string, active: boolean, intervalMs =
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
   }, []);
 
-  return active ? smoothed : text;
+  return active ? smoothed : reasoningFirstChunk(text);
+}
+
+/** 首个非空段落：结束后触发行回定到它，展开区从它的下一段继续。 */
+function reasoningFirstChunk(text: string): string {
+  const chunks = String(text || "").split(/\r?\n+/);
+  for (const chunk of chunks) {
+    const trimmed = chunk.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+/** 首段之后的剩余内容：展开区只渲染它，避免与触发行重复。 */
+function reasoningRestChunks(text: string): string {
+  const normalized = String(text || "");
+  const first = reasoningFirstChunk(normalized);
+  if (!first) return "";
+  const idx = normalized.indexOf(first);
+  const after = idx >= 0 ? normalized.slice(idx + first.length) : "";
+  return after.trim();
+}
+
+/** 末个非空段落：流式中触发行固定高度（h-6）滚动最新内容，长段截断为单行。 */
+function reasoningLastLine(text: string): string {
+  const lines = String(text || "").split(/\r?\n+/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (line) return line;
+  }
+  return "";
 }
 
 /** 思考耗时（vendored Reasoning 根组件在流式结束后计算秒数）。 */
@@ -1708,15 +1796,11 @@ function ReasoningGroup({
     .map((part) => String((part as { text?: string }).text || "").trim())
     .filter(Boolean)
     .join("\n\n");
-  // 标签摘要节流；展开正文保持 rawText 实时。
-  const text = useSmoothedReasoningPreview(rawText, active);
+  // 与 SegmentReasoningStep 同款：触发行取末段非空行，结束冻结为末行，展开零重排。
+  const text = useReasoningLastLinePreview(rawText, active);
   if (!rawText) return null;
 
-  const preview = text
-    .split(/\r?\n+/)
-    .map((line) => line.replace(/^[-*•\d.\s]+/, "").trim())
-    .filter(Boolean)
-    .slice(-1)[0] || "整理推理摘要";
+  const preview = text || "整理推理摘要";
 
   // 默认始终收起：过程中与结束后都不自动展开，避免高度变化抖动；仅手动点击展开。
   // defaultOpen={false} 同时关掉 vendored Reasoning 的流式自动展开/自动收起
@@ -1730,26 +1814,20 @@ function ReasoningGroup({
       className="mb-0"
     >
       <ReasoningTrigger className="h-6 appearance-none justify-start gap-2 border-0 bg-transparent px-0 text-left hover:bg-transparent">
-        {active ? (
-          <ThinkingOrb state="solving" size={20} theme="auto" className="size-4 shrink-0" />
-        ) : (
-          <CircleDashedIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-        )}
-        <ActivityStatus active={active} activeLabel="思考中" doneLabel="思考" className="text-sm" />
+        {/* 状态由 orb 自身表达：活动=动画，结束=paused 冻结在当前帧，不再写「思考中/已思考」文字 */}
+        <ThinkingOrb
+          state="solving"
+          size={20}
+          theme="auto"
+          paused={!active}
+          className={cn("size-4 shrink-0", !active && "opacity-70")}
+        />
         <ReasoningDuration />
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate text-xs text-muted-foreground transition-opacity duration-150",
-            open ? "opacity-0" : "opacity-100"
-          )}
-          aria-hidden={open || undefined}
-        >
-          {preview}
-        </span>
+        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{preview}</span>
       </ReasoningTrigger>
       <CollapsibleContent className="min-w-0 max-w-full pb-2 pl-3 text-sm text-muted-foreground">
         <StreamingMarkdownBlock
-          text={text}
+          text={rawText}
           streaming={active}
           renderMarkdown={renderMarkdown}
           className="min-w-0 max-w-full select-text break-words [overflow-wrap:anywhere]"
@@ -1822,6 +1900,7 @@ export function AssistantTimeline({
   timelineOpenState,
   setTimelineOpenState,
   showReasoningSummaries,
+  reasoningShowIcon = true,
   shellToolPartsExpanded,
   editToolPartsExpanded,
   onOpenTaskSession,
@@ -1835,6 +1914,8 @@ export function AssistantTimeline({
   timelineOpenState: Record<string, boolean>;
   setTimelineOpenState: (value: (prev: Record<string, boolean>) => Record<string, boolean>) => void;
   showReasoningSummaries: boolean;
+  /** 子会话隐藏思考行图标；主会话默认渲染 orb（活动=动画，结束=paused 冻帧）。 */
+  reasoningShowIcon?: boolean;
   shellToolPartsExpanded: boolean;
   editToolPartsExpanded: boolean;
   onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
@@ -1891,6 +1972,7 @@ export function AssistantTimeline({
               forceInactive={!isStreaming || rowIndex !== lastRowIndex}
               timelineOpenState={timelineOpenState}
               setTimelineOpenState={setTimelineOpenState}
+              reasoningShowIcon={reasoningShowIcon}
               shellToolPartsExpanded={shellToolPartsExpanded}
               editToolPartsExpanded={editToolPartsExpanded}
               onOpenTaskSession={onOpenTaskSession}
@@ -2630,7 +2712,9 @@ function MessageAttachments({
   );
 }
 
-export function AgentMessageStream({
+/** memo 边界：App 侧保证全部 props 引用稳定（view 快照/EMPTY manifest/streamActions stub/
+ * per-pane 回调 latest-ref），无关渲染与多面板流式时未变面板整体 bail out。 */
+export const AgentMessageStream = memo(function AgentMessageStream({
   sessionLoading,
   messages,
   renderedMessages,
@@ -2672,13 +2756,28 @@ export function AgentMessageStream({
   navigatorSide = "right",
   navigatorScope = "all",
   navigatorStyle = "rail",
+  compact = false,
+  smoothScroll = true,
   stickResetSignal = 0
 }: AgentMessageStreamProps) {
+  // 这些回调由 App 侧 inline 箭头传入（每渲染新引用）。ref 锁存让消费它们的
+  // useCallback/effect deps 保持稳定——否则 Lenis 挂载 effect 会随任意 App 渲染
+  // （打字每字符、流式每 delta）destroy+重建 Lenis 实例 ×面板数，纯多余消耗。
+  const onStartReachedRef = useRef(onStartReached);
+  onStartReachedRef.current = onStartReached;
+  const onAtBottomChangeRef = useRef(onAtBottomChange);
+  onAtBottomChangeRef.current = onAtBottomChange;
+  const scrollerRefRef = useRef(scrollerRef);
+  scrollerRefRef.current = scrollerRef;
+  const onRangeChangedRef = useRef(onRangeChanged);
+  onRangeChangedRef.current = onRangeChanged;
   const [timelineOpenState, setTimelineOpenState] = useState<Record<string, boolean>>({});
   const [messageOpenState, setMessageOpenState] = useState<Record<string, boolean>>({});
   const [highlightMessageId, setHighlightMessageId] = useState("");
-  /** 概览标尺高亮下标；由滚动进度推导，仅下标变化时 setState。 */
-  const [navigatorActiveIndex, setNavigatorActiveIndex] = useState<number | null>(null);
+  /** 概览标尺高亮下标：滚动热路径只写 ref（蓝点由 navigator 组件自行消费），不经 React state。 */
+  const navigatorActiveIndexRef = useRef(0);
+  /** atBottom 上次上报值：滚动热路径去重，值不变不上报。 */
+  const lastEmittedAtBottomRef = useRef(true);
   /** 本会话已完成过搜索定位：禁止随后的「滚到底唤醒」抢走视口。 */
   const locatedThisSessionRef = useRef(false);
   const scrollerElRef = useRef<HTMLElement | null>(null);
@@ -2705,6 +2804,8 @@ export function AgentMessageStream({
   const prependAnchorRef = useRef<{ key: string; top: number } | null>(null);
   const firstRowKeyRef = useRef<string | null>(null);
   const loadingOlderRef = useRef(false);
+  /** 上一次可滚动下限（scrollHeight-clientHeight）；贴底保持用：区分内容增长 vs 回缩。 */
+  const lastFloorRef = useRef(0);
   /**
    * 概览标尺进度：scrollTop / maxScroll ∈ [0,1]，存在 ref 里。
    * 帆船 Y 与蓝点高亮共用这一轴：船每帧读 ref，蓝点 = progress 映射到消息下标。
@@ -2713,6 +2814,13 @@ export function AgentMessageStream({
   const navigatorMaxIndexRef = useRef(0);
   const syncNavigatorFromScrollRef = useRef<() => void>(() => {});
   const pendingLocateIdRef = useRef("");
+  /**
+   * turnId → 流式期渲染 key 锚。乐观占位 id（assistant-*）在首个 message.started
+   * 会被 remap 成服务端 messageId；直接用 msg.id 当 React key 会让「思考中」整行
+   * （含 canvas 球）卸载重挂载，视觉上就是「首帧一版、建连又一版」的重绘。
+   * 同一回合内首锚一次固定，remap 前后 key 不变，占位原地过渡；回合收尾清账。
+   */
+  const streamKeyByTurnRef = useRef(new Map<string, string>());
   const FOLLOW_THRESHOLD = 24;
 
   const canStickPin = () =>
@@ -2722,6 +2830,17 @@ export function AgentMessageStream({
 
   const flowTop = (row: HTMLElement, scrollport: HTMLElement) =>
     row.getBoundingClientRect().top - scrollport.getBoundingClientRect().top;
+
+  // atBottom 上报去重：滚动中连续多帧值不变（中间区域恒 false），重复上报会让 App 侧
+  // 每帧跑两趟 setState（引用稳定后虽会 bail，但函数调用仍每帧发生）。
+  const emitAtBottom = useCallback(
+    (next: boolean) => {
+      if (lastEmittedAtBottomRef.current === next) return;
+      lastEmittedAtBottomRef.current = next;
+      onAtBottomChangeRef.current(next);
+    },
+    []
+  );
 
   /** 程序化滚动：一律走 Lenis（有实例）或原生 scrollTop，并记账 observedTop。 */
   const writeScrollTop = useCallback((top: number, immediate = true) => {
@@ -2756,14 +2875,16 @@ export function AgentMessageStream({
     atBottomRef.current = true;
     // 尺标进度/蓝点一律走 sync（progress 同轴），避免贴底时另写一套下标。
     syncNavigatorFromScrollRef.current();
-    onAtBottomChange(true);
-  }, [writeScrollTop, onAtBottomChange]);
+    emitAtBottom(true);
+  }, [writeScrollTop, emitAtBottom]);
 
   const adjustToMessage = useCallback((stableKey: string, align: "start" | "center" | "end") => {
     const sel = `[data-message-id="${CSS.escape(stableKey)}"]`;
     return () => {
-      const el = document.querySelector<HTMLElement>(sel);
       const sc = scrollerElRef.current;
+      // 作用域内查询：同屏多面板各渲染一份消息流，data-message-id 会跨面板重名，
+      // 全局 querySelector 会跳到别的面板；一律限定在自身滚动容器内。
+      const el = sc?.querySelector<HTMLElement>(sel);
       if (!el || !sc) return;
       const e = el.getBoundingClientRect();
       const s = sc.getBoundingClientRect();
@@ -2779,10 +2900,10 @@ export function AgentMessageStream({
     };
   }, [writeScrollTop]);
 
-  const latestAssistantId = [...messages].reverse().find((row) => row.role === "assistant")?.id || "";
-  const openLocalFile = (absolutePath: string) => {
+  // MarkdownLite memo 生效前提：回调引用恒稳定。onOpenAttachment 由 App 侧稳定 wrapper 保证。
+  const openLocalFile = useCallback((absolutePath: string) => {
     onOpenAttachment(localPathToFileUrl(absolutePath), filenameFromPath(absolutePath));
-  };
+  }, [onOpenAttachment]);
   const renderMarkdown = (source: string, streaming = false) => (
     <MarkdownLite
       source={source}
@@ -2796,6 +2917,12 @@ export function AgentMessageStream({
       onOpenLocalFile={openLocalFile}
     />
   );
+  // 派生链 memo 化：renderRows→mergedRenderRows→visibleRenderRows 每步都是 O(消息数) 的
+  // 对象构造/去重/归并/时间线分组，几百条消息×多面板在每次 App 渲染全量重跑，是多面板
+  // 切会话卡顿的主源。锚定 renderedMessages（deps 全为 props，未变面板引用稳定→整链跳过）；
+  // App 层 filterAgentRenderedMessagesCached 保证 renderedMessages 引用稳定是本 memo 生效前提。
+  const { visibleRenderRows } = useMemo(() => {
+  const latestAssistantId = [...messages].reverse().find((row) => row.role === "assistant")?.id || "";
   const renderRows: AgentMessageRenderRow[] = renderedMessages.map((msg) => {
     const isAssistant = msg.role === "assistant";
     const isSystem = !isAssistant && msg.content.trimStart().startsWith("[runtime]");
@@ -3023,20 +3150,63 @@ export function AgentMessageStream({
     }),
     showReasoningSummaries
   );
+  return { visibleRenderRows };
+  }, [renderedMessages, messages, activeStreamingAssistantId, activeSessionBusy, serverMessageIdByLocalId, detailsByMessageId, livePartsByServerMessageId, detailsLoadingByMessageId, detailsErrorByMessageId, showReasoningSummaries]);
+
+  // 流式回合的渲染 key 用「turnId 首锚」稳定化：占位 remap（assistant-* → 服务端 id）
+  // 时 key 不变，思考中占位与后续时间线在同一 React 行内原地过渡，不再整行重挂载。
+  // 非流式行/历史行仍用 msg.id；行离开列表（切会话/整回合消失）时同步清账防泄漏。
+  const liveAssistantTurnIds = new Set<string>();
+  for (const row of visibleRenderRows) {
+    if (!row.isAssistant) continue;
+    const turnId = rowTurnId(row);
+    if (!turnId) continue;
+    if (row.isStreaming || streamKeyByTurnRef.current.has(turnId)) liveAssistantTurnIds.add(turnId);
+  }
+  for (const row of visibleRenderRows) {
+    if (!row.isAssistant) continue;
+    const turnId = rowTurnId(row);
+    if (!turnId || !row.isStreaming) continue;
+    let anchor = streamKeyByTurnRef.current.get(turnId);
+    if (!anchor) {
+      anchor = row.stableKey;
+      streamKeyByTurnRef.current.set(turnId, anchor);
+    }
+  }
+  if (streamKeyByTurnRef.current.size !== liveAssistantTurnIds.size) {
+    for (const turnId of Array.from(streamKeyByTurnRef.current.keys())) {
+      if (!liveAssistantTurnIds.has(turnId)) streamKeyByTurnRef.current.delete(turnId);
+    }
+  }
+  // 锚 remap + 导航 markers 也 memo 化。deps 只挂 visibleRenderRows 是安全的：上游
+  // streamKeyByTurnRef 账本（渲染期同步）只伴随 visibleRenderRows 变化而写入，同一
+  // 引用期间 ref 内容不变，不会出现「deps 未变但 ref 变了要重算」的窗口。
+  const { rowsWithStreamKeys, allNavigatorMarkers } = useMemo(() => {
+  const rowsWithStreamKeys = visibleRenderRows.map((row) => {
+    if (!row.isAssistant) return row;
+    const turnId = rowTurnId(row);
+    if (!turnId) return row;
+    // 已锁锚的流式回合：key 用回合首锚；此行自己就是锚时不再造新对象，identity 不变。
+    const anchor = streamKeyByTurnRef.current.get(turnId);
+    if (!anchor || anchor === row.stableKey) return row;
+    return { ...row, stableKey: anchor };
+  });
 
   // 导航条数据：每行一个 marker（角色 + 首行预览），跳转沿用原始下标。
-  const allNavigatorMarkers: NavigatorMarker[] = visibleRenderRows.map((row, index) => ({
+  const allNavigatorMarkers: NavigatorMarker[] = rowsWithStreamKeys.map((row, index) => ({
     key: row.stableKey,
     originalIndex: index,
     role: row.isSystem ? "system" : row.isAssistant ? "assistant" : "user",
     preview: navigatorFirstLine(row.isAssistant ? row.fallbackReply || row.msg.content : row.msg.content)
   }));
+  return { rowsWithStreamKeys, allNavigatorMarkers };
+  }, [visibleRenderRows]);
   // 回合修改文件汇总：按「用户行边界」切回合（DSH 模式——汇总是回合的属性，不是某条
   // assistant 消息的内部零件）。每个回合从其所有 assistant 行的工具 parts 聚合，
   // 挂在回合最后一行；run manifest 差集（bash 写入）并入未闭合的当前回合。
   // 行结构无论怎么合并/分裂都不影响：只依赖 user/assistant 边界，稳定可预期。
   const rowsWithTurnSummary = useMemo(() => {
-    const result = visibleRenderRows.map((row) => ({ ...row, turnSummary: undefined as TurnModifiedFile[] | undefined }));
+    const result = rowsWithStreamKeys.map((row) => ({ ...row, turnSummary: undefined as TurnModifiedFile[] | undefined }));
     const mergeFile = (list: TurnModifiedFile[], incoming: TurnModifiedFile) => {
       const hit = list.find((file) => file.path === incoming.path);
       if (hit) {
@@ -3131,18 +3301,19 @@ export function AgentMessageStream({
       }
     }
     return result;
-  }, [visibleRenderRows, turnManifest]);
+    // rowsWithStreamKeys 保证流式占位 remap 前后 identity 引用仍会刷新，直接依赖它。
+  }, [rowsWithStreamKeys, turnManifest]);
 
   // 每段「连续 assistant 块」的末行（下一行是 user/列表尾）：只有这一行挂回复级操作行
   // （复制按钮）。中间过程行（工具轮拆出的 assistant）hover 不再浮出按钮；
   // system 行不打断回合判定。
   const turnLastAssistantKeys = new Set<string>();
-  for (let index = 0; index < visibleRenderRows.length; index += 1) {
-    const row = visibleRenderRows[index];
+  for (let index = 0; index < rowsWithTurnSummary.length; index += 1) {
+    const row = rowsWithTurnSummary[index];
     if (!row.isAssistant) continue;
     let probe = index + 1;
-    while (probe < visibleRenderRows.length && visibleRenderRows[probe].isSystem) probe += 1;
-    const next = visibleRenderRows[probe];
+    while (probe < rowsWithTurnSummary.length && rowsWithTurnSummary[probe].isSystem) probe += 1;
+    const next = rowsWithTurnSummary[probe];
     if (!next || !next.isAssistant) turnLastAssistantKeys.add(row.stableKey);
   }
   // scope=sent 只保留「我发送」的 user 消息；originalIndex 仍指向 visibleRenderRows 真实下标，跳转/active 匹配正确。
@@ -3165,10 +3336,11 @@ export function AgentMessageStream({
     }
     // 船与蓝点同一轴：progress → 船 Y；round(progress×maxIdx) → 蓝点（再取最近 marker）。
     // 勿再用视口中心命中：消息高度不均时蓝点会漂到船外很远。
+    // 只写 ref 不 setState：滚动热路径（Lenis 每帧写 scrollTop → 每帧 scroll 事件）里
+    // setState 会重渲染整条消息流；蓝点 index 由 navigator 组件自己从 ref 消费。
     navigatorProgressRef.current = progress;
     const maxIdx = navigatorMaxIndexRef.current;
-    const nextIndex = maxIdx <= 0 ? 0 : Math.round(progress * maxIdx);
-    setNavigatorActiveIndex((prev) => (prev === nextIndex ? prev : nextIndex));
+    navigatorActiveIndexRef.current = maxIdx <= 0 ? 0 : Math.round(progress * maxIdx);
   }, []);
   syncNavigatorFromScrollRef.current = syncNavigatorFromScroll;
 
@@ -3183,10 +3355,11 @@ export function AgentMessageStream({
         index <= 0 ? "start" : index >= total - 1 ? "end" : "center";
       const adjust = adjustToMessage(stableKey, target);
       // 全部已挂 DOM：直接实测校正；smooth 走 Lenis 非 immediate。
-      const el = document.querySelector<HTMLElement>(
+      // 限定本面板滚动容器（多面板同屏时 data-message-id 跨面板重名）。
+      const sc = scrollerElRef.current;
+      const el = sc?.querySelector<HTMLElement>(
         `[data-message-id="${CSS.escape(stableKey)}"]`
       );
-      const sc = scrollerElRef.current;
       if (el && sc) {
         const e = el.getBoundingClientRect();
         const s = sc.getBoundingClientRect();
@@ -3200,7 +3373,7 @@ export function AgentMessageStream({
           writeScrollTop(sc.scrollTop + delta, behavior === "auto");
         }
         syncNavigatorFromScrollRef.current();
-        onAtBottomChange(false);
+        emitAtBottom(false);
         return;
       }
       adjust();
@@ -3211,17 +3384,17 @@ export function AgentMessageStream({
         else syncNavigatorFromScrollRef.current();
       };
       requestAnimationFrame(step);
-      onAtBottomChange(false);
+      emitAtBottom(false);
     },
-    [rowsWithTurnSummary, adjustToMessage, writeScrollTop, onAtBottomChange]
+    [rowsWithTurnSummary, adjustToMessage, writeScrollTop, emitAtBottom]
   );
 
   const handleScrollerNode = useCallback(
     (node: HTMLDivElement | null) => {
       scrollerElRef.current = node;
-      scrollerRef(node);
+      scrollerRefRef.current(node);
     },
-    [scrollerRef]
+    []
   );
 
   // 侧栏同款：wrapper+content 都就绪后再挂 Lenis；layout 阶段装，避免微任务时序装不上。
@@ -3238,7 +3411,7 @@ export function AgentMessageStream({
       lenis?.destroy();
       lenis = null;
       lenisRef.current = null;
-      if (reduceMotionQuery?.matches) return;
+      if (reduceMotionQuery?.matches || !smoothScroll) return;
       lenis = new Lenis({
         wrapper,
         content,
@@ -3250,7 +3423,9 @@ export function AgentMessageStream({
         wheelMultiplier: 1.35,
         orientation: "vertical",
         gestureOrientation: "vertical",
-        allowNestedScroll: true,
+        // 官方文档（Nested scroll）：allowNestedScroll 每次手势都要遍历 DOM 树检测嵌套
+        // 滚动容器，「can create performance issues…use data-lenis-prevent instead」。
+        // 消息流内的工具正文（ToolScrollBody）已改用 data-lenis-prevent 声明原生滚动。
         autoRaf: true,
         overscroll: false
       });
@@ -3275,7 +3450,7 @@ export function AgentMessageStream({
       if (movedByReader) {
         stickToBottomRef.current = isAtBottom;
         atBottomRef.current = isAtBottom;
-        onAtBottomChange(isAtBottom);
+        emitAtBottom(isAtBottom);
         if (!isAtBottom && sc.scrollTop <= 80 && !loadingOlderRef.current) {
           loadingOlderRef.current = true;
           const rows = contentElRef.current?.querySelectorAll<HTMLElement>("[data-message-id]");
@@ -3296,12 +3471,12 @@ export function AgentMessageStream({
               };
             }
           }
-          onStartReached();
+          onStartReachedRef.current();
         }
       }
       observedTopRef.current = sc.scrollTop;
       syncNavigatorFromScrollRef.current();
-      onRangeChanged();
+      onRangeChangedRef.current();
     };
 
     setupLenis();
@@ -3312,6 +3487,10 @@ export function AgentMessageStream({
 
     const onResize = () => {
       lenisRef.current?.resize();
+      const sc = scrollerElRef.current;
+      const floor = sc ? Math.max(0, sc.scrollHeight - sc.clientHeight) : 0;
+      const grew = floor > lastFloorRef.current + 1;
+      lastFloorRef.current = floor;
       // 仅 busy 追高；收口后的 Resize（思考/工具收起）再 pin 会跳回 user 贴底。
       if (
         activeSessionBusyRef.current
@@ -3320,6 +3499,12 @@ export function AgentMessageStream({
         && !locatedThisSessionRef.current
       ) {
         pinToBottom(true);
+      } else if (grew && atBottomRef.current && !pendingLocateIdRef.current && !locatedThisSessionRef.current) {
+        // 贴底保持：非 busy 下内容增高（图片/代码高亮/收口渲染）把底部推远时，WebKit
+        // 没有 Chrome 的贴底 anchoring，视口留在原地——视觉上最后一条消息还在，距底却
+        // 超过阈值，一次滚动事件就上报 atBottom=false，「拉到最新」按钮误显。此刻读者
+        // 仍贴底（atBottomRef），跟着增长贴底即可。只认增长：回缩绝不 pin（历史教训）。
+        writeScrollTop(floor, true);
       } else {
         syncNavigatorFromScrollRef.current();
       }
@@ -3334,7 +3519,19 @@ export function AgentMessageStream({
       lenis?.destroy();
       if (lenisRef.current === lenis) lenisRef.current = null;
     };
-  }, [sessionLoading, messages.length, activeSessionId, onAtBottomChange, onStartReached, onRangeChanged, pinToBottom]);
+  // deps 只留「滚动语义真变化」的项；回调类经 ref 锁存稳定，不再随 App 渲染触发重建。
+  }, [sessionLoading, messages.length, activeSessionId, smoothScroll, emitAtBottom, pinToBottom]);
+
+  // 槽位键下面板实例跨会话复用：activeSessionId 变化即会话级状态重置并拉底。
+  // 不依赖 stickResetSignal bump——跨会话计数可能同值，prev 比较会漏。
+  const prevActiveSessionRef = useRef(activeSessionId);
+  useEffect(() => {
+    if (prevActiveSessionRef.current === activeSessionId) return;
+    prevActiveSessionRef.current = activeSessionId;
+    stickToBottomRef.current = true;
+    locatedThisSessionRef.current = false;
+    pinToBottom(true);
+  }, [activeSessionId, pinToBottom]);
 
   // 发送 / 拉到最新：恢复贴底。
   const prevStickResetRef = useRef(stickResetSignal);
@@ -3383,6 +3580,9 @@ export function AgentMessageStream({
     prependAnchorRef.current = null;
     stickToBottomRef.current = true;
     atBottomRef.current = true;
+    // 上报账本与新会话的贴底初值（true）对齐：否则旧会话的 false 会让新会话第一次
+    // 上滚被去重跳过，App 侧追底状态关不掉（流式时被强制拉底）。
+    lastEmittedAtBottomRef.current = true;
   }
 
   useEffect(() => {
@@ -3458,16 +3658,17 @@ export function AgentMessageStream({
 
     const centerKeyword = (): boolean => {
       if (cancelled || finished) return false;
+      // 限定本面板滚动容器：多面板同屏时 data-locate-hit / data-message-id 跨面板重名。
+      const sc = scrollerElRef.current;
+      if (!sc) return false;
       const root =
-        document.querySelector<HTMLElement>(`[data-locate-hit="1"]`) ||
-        document.querySelector<HTMLElement>(msgSel);
+        sc.querySelector<HTMLElement>(`[data-locate-hit="1"]`) ||
+        sc.querySelector<HTMLElement>(msgSel);
       if (!root) return false;
       const query = (highlightKeyword || "").trim();
       if (!query) return true;
       const target = findKeywordEl(root);
       if (!target) return false;
-      const sc = scrollerElRef.current;
-      if (!sc) return false;
       const markRect = target.getBoundingClientRect();
       const scrollerRect = sc.getBoundingClientRect();
       const fullyVisible =
@@ -3574,7 +3775,10 @@ export function AgentMessageStream({
 
   if (sessionLoading) {
     return (
-      <div className="ml-[var(--chat-content-left,auto)] mr-auto max-w-[860px] px-10 pt-12">
+      <div className={cn(
+        "ml-[var(--chat-content-left,auto)] mr-auto max-w-[min(860px,calc(100cqw-var(--chat-content-left,0px)-20px))] pt-12",
+        compact ? "px-3" : "px-10"
+      )}>
         <StreamLoadingState />
       </div>
     );
@@ -3587,7 +3791,7 @@ export function AgentMessageStream({
         <AgentSailingNavigator
           markers={navigatorMarkers}
           totalCount={rowsWithTurnSummary.length}
-          activeIndex={navigatorActiveIndex}
+          activeIndexRef={navigatorActiveIndexRef}
           progressRef={navigatorProgressRef}
           onNavigate={handleNavigatorJump}
           text={text}
@@ -3598,7 +3802,7 @@ export function AgentMessageStream({
         <AgentMessageNavigator
           markers={navigatorMarkers}
           totalCount={rowsWithTurnSummary.length}
-          activeIndex={navigatorActiveIndex}
+          activeIndexRef={navigatorActiveIndexRef}
           onNavigate={handleNavigatorJump}
           text={text}
           hidden={navigatorHidden}
@@ -3612,7 +3816,10 @@ export function AgentMessageStream({
       >
         <div
           ref={contentElRef}
-          className="ml-[var(--chat-content-left,auto)] mr-auto max-w-[860px] select-none px-10"
+          className={cn(
+            "ml-[var(--chat-content-left,auto)] mr-auto max-w-[min(860px,calc(100cqw-var(--chat-content-left,0px)-20px))] select-none",
+            compact ? "px-3" : "px-10"
+          )}
         >
           <div className="h-12" aria-hidden="true" />
           {rowsWithTurnSummary.map((row) =>
@@ -3664,4 +3871,4 @@ export function AgentMessageStream({
       </div>
     </>
   );
-}
+});

@@ -197,6 +197,8 @@ export function BranchPickerNavItem(props: BranchPickerNavItemProps) {
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => {
+                  // IME 组合中的回车是选词，不触发选中/创建。
+                  if (event.nativeEvent.isComposing) return;
                   if (event.key === "Enter") {
                     event.preventDefault();
                     if (orderedBranches.length > 0) {

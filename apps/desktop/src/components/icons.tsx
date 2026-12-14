@@ -417,6 +417,20 @@ export function PanelLeftIcon(props: React.SVGProps<SVGSVGElement>): React.React
   );
 }
 
+/** 对话导航图标：圆气泡 + 左下尾巴（与轨条图标同风格 stroke 1.4） */
+export function ChatBubbleIcon(props: React.SVGProps<SVGSVGElement>): React.ReactElement {
+  return (
+    <svg aria-hidden="true" fill="none" height="20" viewBox="0 0 20 20" width="20" xmlns="http://www.w3.org/2000/svg" {...props}>
+      <path
+        d="M6.58 16.67A7.5 7.5 0 1 0 3.33 13.42L1.67 18.33Z"
+        stroke="currentColor"
+        strokeLinejoin="round"
+        strokeWidth="1.4"
+      />
+    </svg>
+  );
+}
+
 /** 统计导航图标：三根递增圆角柱（与轨条图标同风格 stroke 1.4） */
 export function StatsBarsIcon(props: React.SVGProps<SVGSVGElement>): React.ReactElement {
   return (

@@ -129,7 +129,10 @@ pub fn automation_get_task(id: String) -> Result<TaskWithRuns, String> {
 }
 
 #[tauri::command]
-pub fn automation_create_task(request: CreateTaskRequest) -> Result<AutomationTask, String> {
+pub fn automation_create_task(
+    app: AppHandle,
+    request: CreateTaskRequest,
+) -> Result<AutomationTask, String> {
     let input = CreateTaskInput {
         title: request.title,
         goal_prompt: request.goal_prompt,
@@ -151,11 +154,20 @@ pub fn automation_create_task(request: CreateTaskRequest) -> Result<AutomationTa
         dingtalk_sign_secret: request.dingtalk_sign_secret,
         enabled: request.enabled,
     };
-    automation::with_store(|s| s.create_task(input)).map_err(map_err)
+    let task = automation::with_store(|s| s.create_task(input)).map_err(map_err)?;
+    // 任务数据变更即推送，首页看板等订阅方即时重拉（勿与 automation-notify 混用，那是运行通知）。
+    let _ = app.emit(
+        "giteam://automation-changed",
+        serde_json::json!({ "action": "create", "id": task.id }),
+    );
+    Ok(task)
 }
 
 #[tauri::command]
-pub fn automation_update_task(request: UpdateTaskRequest) -> Result<AutomationTask, String> {
+pub fn automation_update_task(
+    app: AppHandle,
+    request: UpdateTaskRequest,
+) -> Result<AutomationTask, String> {
     let input = UpdateTaskInput {
         title: request.title,
         goal_prompt: request.goal_prompt,
@@ -183,17 +195,36 @@ pub fn automation_update_task(request: UpdateTaskRequest) -> Result<AutomationTa
         dingtalk_webhook_url: request.dingtalk_webhook_url,
         dingtalk_sign_secret: request.dingtalk_sign_secret,
     };
-    automation::with_store(|s| s.update_task(&request.id, input)).map_err(map_err)
+    let task = automation::with_store(|s| s.update_task(&request.id, input)).map_err(map_err)?;
+    let _ = app.emit(
+        "giteam://automation-changed",
+        serde_json::json!({ "action": "update", "id": task.id }),
+    );
+    Ok(task)
 }
 
 #[tauri::command]
-pub fn automation_set_enabled(id: String, enabled: bool) -> Result<AutomationTask, String> {
-    automation::with_store(|s| s.set_enabled(&id, enabled)).map_err(map_err)
+pub fn automation_set_enabled(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<AutomationTask, String> {
+    let task = automation::with_store(|s| s.set_enabled(&id, enabled)).map_err(map_err)?;
+    let _ = app.emit(
+        "giteam://automation-changed",
+        serde_json::json!({ "action": "update", "id": task.id }),
+    );
+    Ok(task)
 }
 
 #[tauri::command]
-pub fn automation_delete_task(id: String) -> Result<(), String> {
-    automation::with_store(|s| s.delete_task(&id)).map_err(map_err)
+pub fn automation_delete_task(app: AppHandle, id: String) -> Result<(), String> {
+    automation::with_store(|s| s.delete_task(&id)).map_err(map_err)?;
+    let _ = app.emit(
+        "giteam://automation-changed",
+        serde_json::json!({ "action": "delete", "id": id }),
+    );
+    Ok(())
 }
 
 #[tauri::command]

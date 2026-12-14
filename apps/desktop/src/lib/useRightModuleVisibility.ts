@@ -27,10 +27,12 @@ const DEFAULT_RIGHT_MODULE_VISIBILITY: Record<RightPaneTab, boolean> = {
   assetGraph: false,
   // 子会话页签由任务事件驱动，不属于右侧模块可见性开关。
   childSession: true,
+  // 审查=变更模块的钉定形态（点击展开时锚定当前项目），不是独立模块。
+  review: true,
 };
 
 export function useRightModuleVisibility(
-  activeTab: RightPaneTab,
+  activeTab: RightPaneTab | "",
   setActiveTab: (tab: RightPaneTab) => void
 ) {
   const [visibility, setVisibility] = useState<Record<RightPaneTab, boolean>>(() => {
@@ -49,7 +51,8 @@ export function useRightModuleVisibility(
 
   useEffect(() => {
     saveLocalJson(RIGHT_MODULE_VISIBILITY_KEY, visibility);
-    if (visibility[activeTab]) return;
+    // 初始无激活页签（""）时不抢占：等用户真正打开右栏再落到锚定页签。
+    if (!activeTab || visibility[activeTab]) return;
     const next = RIGHT_PANE_TABS.find((tab) => visibility[tab]);
     if (next) setActiveTab(next);
   }, [activeTab, setActiveTab, visibility]);

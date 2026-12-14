@@ -112,6 +112,7 @@ fn main() {
         parent_tool_call_id: None,
         parent_event_sink: None,
         session_kind: "primary".to_string(),
+        display_title: None,
     };
     let summary = match block_on(service.create_session(config)) {
         Ok(summary) => summary,

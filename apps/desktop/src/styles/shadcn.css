@@ -8,6 +8,10 @@
    (slide-in-from-top-2, fade-out-0, animate-in/out, ...) */
 @import "tw-animate-css";
 
+/* dark: 变体跟应用主题（html[data-theme]）走，而非系统偏好：
+   liquid-glass 组件的 FALLBACK/网格线依赖 dark: 类，应用深色时必须生效。 */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 @source "../**/*.{ts,tsx}";
 @source "../../node_modules/streamdown/dist/*.js";
 @source "../../node_modules/@streamdown/code/dist/*.js";

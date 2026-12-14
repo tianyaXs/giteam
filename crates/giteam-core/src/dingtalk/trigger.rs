@@ -182,6 +182,7 @@ async fn resolve_session(
                 parent_tool_call_id: None,
                 session_kind: "primary".to_string(),
                 parent_event_sink: None,
+                display_title: None,
             };
             let summary = service
                 .create_session(config)

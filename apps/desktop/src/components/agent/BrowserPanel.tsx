@@ -50,11 +50,11 @@ function newTabState(url = ""): BrowserTab {
   return { id: makeId(), url, title: "", loading: false };
 }
 
-export function BrowserPanel({ url }: { url: string }) {
+export function BrowserPanel({ url, active = true }: { url: string; /** 右侧面板当前是否在本 tab（保活模式下切走为 false：隐藏 webview 保留会话）。 */ active?: boolean }) {
   const [tabs, setTabs] = useState<BrowserTab[]>(() => [newTabState(url)]);
   const [activeId, setActiveId] = useState(() => tabs[0]?.id ?? "");
-  const active = tabs.find((t) => t.id === activeId);
-  const activeUrl = active?.url ?? "";
+  const activeTab = tabs.find((t) => t.id === activeId);
+  const activeUrl = activeTab?.url ?? "";
   const [input, setInput] = useState(activeUrl);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -68,8 +68,8 @@ export function BrowserPanel({ url }: { url: string }) {
 
   // 地址栏跟随 active tab 的 url（切 tab / 外部导航后）。
   useEffect(() => {
-    setInput(active?.url ?? "");
-  }, [activeId, active?.url]);
+    setInput(activeTab?.url ?? "");
+  }, [activeId, activeTab?.url]);
 
   // prop url 变化（点 web 工具「打开」等）→ 新建 tab 打开。
   useEffect(() => {
@@ -155,13 +155,30 @@ export function BrowserPanel({ url }: { url: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 卸载（切到其他右侧 tab）：隐藏所有 tab 的子 webview，保留会话不销毁。
+  // 卸载（面板整体关闭）：隐藏所有 tab 的子 webview，保留会话不销毁。
   useEffect(() => {
     if (!IS_TAURI) return;
     return () => {
       void invoke("hide_all_browser").catch(() => {});
     };
   }, []);
+
+  // 右侧 tab 保活：组件不再随 tab 切换卸载，改为显式 active 开关——
+  // 切走隐藏全部 webview（会话保留），切回恢复 active tab 显示（不 reload）。
+  const prevActiveRef = useRef(active);
+  useEffect(() => {
+    if (!IS_TAURI || prevActiveRef.current === active) return;
+    prevActiveRef.current = active;
+    if (!active) {
+      void invoke("hide_all_browser").catch(() => {});
+      return;
+    }
+    const currentId = activeIdRef.current;
+    // 仅恢复已打开过 webview 的 tab；空白 tab 无 webview 可显示。
+    if (currentId && openedUrlRef.current.has(currentId)) {
+      void invoke("select_browser_tab", { tabId: currentId, ...readBounds() }).catch(() => {});
+    }
+  }, [active]);
 
   const selectTab = (id: string) => {
     if (id === activeId) return;
@@ -188,25 +205,25 @@ export function BrowserPanel({ url }: { url: string }) {
   };
 
   const closeTab = (id: string) => {
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === id);
-      if (idx < 0) return prev;
-      if (IS_TAURI) {
-        void invoke("close_browser", { tabId: id }).catch(() => {});
-        openedUrlRef.current.delete(id);
+    // updater 必须纯函数：原实现在 updater 内 setActiveId + invoke + ref 写，并发渲染
+    // 重试会放大成 render-phase setState 与重复 IPC。改为事件期独立 setState（自动合批）。
+    const idx = tabs.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    if (IS_TAURI) {
+      void invoke("close_browser", { tabId: id }).catch(() => {});
+      openedUrlRef.current.delete(id);
+    }
+    const next = tabs.filter((t) => t.id !== id);
+    const fallback = next.length ? next : [newTabState()];
+    if (id === activeId) {
+      const replacement = next[idx] ?? next[idx - 1] ?? fallback[0];
+      setActiveId(replacement.id);
+      if (IS_TAURI && replacement.url) {
+        openedUrlRef.current.set(replacement.id, replacement.url);
+        void invoke("select_browser_tab", { tabId: replacement.id, ...readBounds() }).catch(() => {});
       }
-      const next = prev.filter((t) => t.id !== id);
-      const fallback = next.length ? next : [newTabState()];
-      if (id === activeId) {
-        const replacement = next[idx] ?? next[idx - 1] ?? fallback[0];
-        setActiveId(replacement.id);
-        if (IS_TAURI && replacement.url) {
-          openedUrlRef.current.set(replacement.id, replacement.url);
-          void invoke("select_browser_tab", { tabId: replacement.id, ...readBounds() }).catch(() => {});
-        }
-      }
-      return fallback;
-    });
+    }
+    setTabs(fallback);
   };
 
   const navigate = (target: string) => {
@@ -294,7 +311,7 @@ export function BrowserPanel({ url }: { url: string }) {
             placeholder="输入网址，如 https://example.com"
             className="min-w-0 flex-1 rounded-md border bg-background px-2 py-1 pr-7 text-xs outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
-          {active?.loading ? (
+          {activeTab?.loading ? (
             <Loader2 className="pointer-events-none absolute right-2 size-3.5 animate-spin text-muted-foreground" />
           ) : null}
         </form>
@@ -311,15 +328,15 @@ export function BrowserPanel({ url }: { url: string }) {
 
       {/* 标题/状态条：loading 时显示加载指示，否则显示 active tab 的 title（缺省 hostname）。 */}
       <div className="flex shrink-0 items-center gap-1.5 border-b border-border/60 bg-background px-2 py-1 text-[10px] text-muted-foreground">
-        {active?.loading ? (
+        {activeTab?.loading ? (
           <Loader2 className="size-3 shrink-0 animate-spin" />
         ) : (
           <Globe className="size-3 shrink-0 opacity-60" />
         )}
         <span className="min-w-0 flex-1 truncate">
-          {active?.loading
+          {activeTab?.loading
             ? "加载中…"
-            : active?.title || (activeUrl ? hostnameOf(activeUrl) : "输入网址开始浏览")}
+            : activeTab?.title || (activeUrl ? hostnameOf(activeUrl) : "输入网址开始浏览")}
         </span>
       </div>
 

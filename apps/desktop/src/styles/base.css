@@ -3,16 +3,42 @@
   box-sizing: border-box;
 }
 
+/*
+ * macOS WKWebView 弹性滚动（rubber-band）唯一禁法是 overscroll-behavior：
+ * overflow:hidden 禁不掉 bounce，且 macOS WKWebView 没有 scrollView 可设
+ * bounces=NO（wry#557 / tauri#4309 官方结论）。不设这条时触控板惯性/聚焦滚动
+ * 会把整页拉起且可能滞留不回弹——「开启会话整页上移、标题顶出、底部漏边」。
+ */
+html {
+  overscroll-behavior: none;
+}
+
 html,
 body,
 #root {
   width: 100%;
-  min-height: 100%;
   height: 100%;
   background: var(--bg);
+  /* 文档级滚动锁死：全 app 滚动均收口在容器级（Lenis/virtuoso/overflow-auto）。 */
+  overflow: hidden;
 }
 
 body {
+  /*
+   * tauri#4309 官方终极方案：body 脱离文档流固定铺满视口 → html 恒零溢出
+   * （scrollHeight == clientHeight），WKWebView 聚焦 composer / 输入时的
+   * 原生 scroll-into-view 就无处可推。该滚动完全绕过 JS 事件（tauri#16512
+   * 证实，preventScroll 与 scroll 监听都拦不住），overflow:hidden 的 html
+   * 只要存在溢出内容仍可被它推动——必须让溢出本身不存在。
+   * body 铺满视口，内部 fixed 浮层（radix portal）的视口坐标不变，安全。
+   */
+  position: fixed;
+  inset: 0;
+  /* clip 而非 hidden：clip 的盒子不是滚动容器（MDN：no scrolling allowed,
+   * including programmatic）——即使未来再有溢出冒到 body，原生 scroll-into-view
+   * 也无从推动。hidden 是可滚容器（scrollTop 可被 native 强设），挡不住推页。
+   * 视觉裁剪行为与 hidden 完全一致。 */
+  overflow: clip;
   margin: 0;
   background: var(--bg);
   color: var(--text);

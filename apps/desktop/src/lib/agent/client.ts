@@ -193,6 +193,14 @@ export type AgentMessage = {
   contextBreakdown?: ContextBreakdown;
 };
 
+/** 真分页（DSH 控基数语义）：messages 旧→新的一页；nextCursor=本页最旧一条的
+ *  id（作为下一页 before 游标）；hasMore=false 时游标收口，停止上翻。 */
+export type AgentMessagePage = {
+  messages: AgentMessage[];
+  nextCursor?: string;
+  hasMore: boolean;
+};
+
 export type AgentEvent = {
   schemaVersion: number;
   eventId: string;
@@ -369,6 +377,8 @@ export type AgentClient = {
   listChildSessions(parentSessionId: string): Promise<AgentSessionSummary[]>;
   getSession(sessionId: string): Promise<AgentSessionSummary>;
   getMessages(sessionId: string): Promise<AgentMessage[]>;
+  /** 真分页读取：before=已载最旧一条的 id（""=取尾页）。 */
+  getSessionMessagePage(sessionId: string, before: string, limit: number): Promise<AgentMessagePage>;
   prompt(input: PromptAgentInput): Promise<AgentPromptResult>;
   /** run 进行中排队转向（当前 turn 完成后自动续跑）；idle 表示无活跃 run。 */
   steer(sessionId: string, message: string): Promise<AgentSteerOutcome>;
@@ -448,6 +458,8 @@ function createTauriAgentClient(): AgentClient {
       invoke<AgentSessionSummary[]>("agent_list_child_sessions", { parentSessionId }),
     getSession: (sessionId) => invoke<AgentSessionSummary>("agent_get_session", { sessionId }),
     getMessages: (sessionId) => invoke<AgentMessage[]>("agent_get_session_messages", { sessionId }),
+    getSessionMessagePage: (sessionId, before, limit) =>
+      invoke<AgentMessagePage>("agent_get_session_message_page", { sessionId, before, limit }),
     prompt: (input) => invoke<AgentPromptResult>("agent_prompt", { request: withRunId(input) }),
     steer: (sessionId, message) => invoke<AgentSteerOutcome>("agent_steer", { sessionId, message }),
     abort: (runId) => invoke<boolean>("agent_abort", { runId }),
@@ -544,6 +556,10 @@ function createHttpAgentClient(baseUrl: string, token?: string): AgentClient {
       ),
     getSession: (sessionId) => request<AgentSessionSummary>(`/api/v1/agent/session?sessionId=${encodeURIComponent(sessionId)}`),
     getMessages: (sessionId) => request<AgentMessage[]>(`/api/v1/agent/messages?sessionId=${encodeURIComponent(sessionId)}`),
+    getSessionMessagePage: (sessionId, before, limit) =>
+      request<AgentMessagePage>(
+        `/api/v1/agent/messages?sessionId=${encodeURIComponent(sessionId)}&before=${encodeURIComponent(before)}&limit=${limit}`
+      ),
     prompt: (input) => request<AgentPromptResult>("/api/v1/agent/prompt", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

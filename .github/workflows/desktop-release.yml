@@ -45,17 +45,22 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const name = `Giteam ${tag}`;
-            const body = `## 本版重点（0.3.11）
+            const body = `## 本版重点（0.3.12）
 
-            - 统计模块上线：导航新增统计页，汇总 token 消耗与会话数据，Lenis 惯性滚动；费用暂不展示（计费标准待定）
-            - 子会话查看重设计：运行中实时查看事件流；「查看」与自动展开同一进程视图；步骤计数只数工具、思考不计入；自动贴底跟随；隐藏滚动条防内容变形
-            - 修复段头标题误叫「已思考」：段名投票与步骤计数同口径
+            - 全新首页与新手引导：访谈式模型配置，首页 AI 策展仪表盘（问候、建议卡、报告随手读），系统检查 agent 巡检，主动巡检可配置
+            - 插件系统上线：插件市场一键安装，技能自动接入，管理面板可视化
+            - 内嵌浏览器：右栏浏览器标签页，agent 可用 browser_use 工具自主浏览网页
+            - Computer Use：agent 可在授权后操作电脑，引导挡逐步确认
+            - 同屏多会话：工作区支持多会话面板并列，单击侧栏开新面板，拖拽分屏与交换
+            - 中途插话（steer）：agent 运行中发消息即时注入当前轮
+            - 性能根治：切会话与消息加载卡顿系列修复；自动化调度线程瘫痪与错过任务补跑修复
+            - 稳定性：Windows HTTPS 连接修复、control server web_search 卡死修复、bash 前台命令自实现（cmd/pwsh 兼容）、启动屏掉帧修复
 
             ## 说明
 
             - 打开 **设置 → 关于** 即可安装，或在下方下载对应平台安装包
             - Windows 建议安装 Git for Windows
-            - 详细说明见 \`docs/releases/desktop-v0.3.11.md\``;
+            - 详细说明见 \`docs/releases/desktop-v0.3.12.md\``;
 
             let release;
             try {
@@ -281,9 +286,13 @@ jobs:
 
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work/assets" --pattern '*.sig' --clobber
 
+          # notes 透传 release body：更新向导按章节切 notes（## 计数 ≥2 才给大更新
+          # 向导），此处留空会导致安装更新后「更新内容」为空。body 由 create-release
+          # 写入，此处拉取即单一真相源。
+          notes="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
           latest="$work/latest.json"
-          jq -n --arg version "$version" --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            '{version:$version,notes:"",pub_date:$pub_date,platforms:{}}' > "$latest"
+          jq -n --arg version "$version" --arg notes "$notes" --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{version:$version,notes:$notes,pub_date:$pub_date,platforms:{}}' > "$latest"
 
           add_platform() {
             local key="$1"

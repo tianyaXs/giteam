@@ -40,10 +40,6 @@
   --nav-tooltip-bg: #141414;
   --nav-tooltip-fg: #f2f2f3;
   --nav-tooltip-muted: #89898e;
-  /* 对齐 composer 旋转白标：透明底 + invert，非白盘黑标 */
-  --nav-logo-bg: transparent;
-  --nav-logo-border: rgba(255, 255, 255, 0.14);
-  --nav-logo-filter: invert(1);
   --sidebar-hover: rgba(255, 255, 255, 0.045);
   --sidebar-active: rgba(255, 255, 255, 0.08);
   --sidebar-selected: var(--selection-sidebar-bg);
@@ -131,10 +127,15 @@
   --gt-shadow-3: 0 4px 14px rgba(0, 0, 0, 0.26);
   --gt-shadow-4: 0 8px 24px rgba(0, 0, 0, 0.3);
   --gt-elev-rail: none;
-  /* 略加强：内容区与左侧栏交界更清晰，仍保持轻软不糊 */
+  /* 与浅色同一双层软影几何（8px 中距 + 16px 远距），只调墨色 */
   --gt-elev-sidebar:
-    -4px 0 12px rgba(0, 0, 0, 0.3),
-    4px 0 12px rgba(0, 0, 0, 0.3);
+    -1px 0 8px rgba(0, 0, 0, 0.26),
+    -4px 0 16px rgba(0, 0, 0, 0.32),
+    1px 0 8px rgba(0, 0, 0, 0.22),
+    4px 0 16px rgba(0, 0, 0, 0.32);
+  --gt-elev-drawer:
+    -1px 0 8px rgba(0, 0, 0, 0.26),
+    -4px 0 16px rgba(0, 0, 0, 0.32);
   --gt-elev-card: 0 1px 2px rgba(0, 0, 0, 0.16), 0 4px 12px rgba(0, 0, 0, 0.18);
 }
 
@@ -161,7 +162,8 @@
   --interactive-active: rgba(0, 102, 184, 0.12);
   --interactive-active-strong: rgba(0, 102, 184, 0.18);
   --chrome-warm: #8a8a90;
-  --activity-bg: #ebebef;
+  /* 导航画布：中性浅灰，仅比纯白深一档承托浮层（按用户目标色 #f0f0f1 渲染反推） */
+  --activity-bg: #f6f6f7;
   --sidebar-bg: #ffffff;
   --chrome-line: rgba(0, 0, 0, 0.06);
   --nav-icon: rgba(30, 30, 30, 0.72);
@@ -179,10 +181,6 @@
   --nav-tooltip-bg: #ffffff;
   --nav-tooltip-fg: var(--text);
   --nav-tooltip-muted: var(--muted);
-  /* 浅色：无圆盘/描边，黑标直接落在轨条与选中面上 */
-  --nav-logo-bg: transparent;
-  --nav-logo-border: transparent;
-  --nav-logo-filter: none;
   --sidebar-hover: rgba(0, 0, 0, 0.04);
   --sidebar-active: rgba(0, 0, 0, 0.07);
   --sidebar-selected: var(--selection-sidebar-bg);
@@ -193,7 +191,7 @@
   --selection-border: rgba(0, 0, 0, 0.08);
   --selection-foreground: var(--text);
   /* Codex：选中是浅灰圆角块，不是白底描边 */
-  --selection-sidebar-bg: rgba(0, 0, 0, 0.05);
+  --selection-sidebar-bg: rgba(0, 0, 0, 0.03);
   --selection-sidebar-bg-hover: rgba(0, 0, 0, 0.07);
   --selection-sidebar-border: transparent;
   --message-surface: rgba(0, 0, 0, 0.025);
@@ -214,8 +212,15 @@
   --gt-shadow-3: 0 4px 12px rgba(15, 18, 28, 0.06), 0 14px 28px rgba(15, 18, 28, 0.08);
   --gt-shadow-4: 0 8px 20px rgba(15, 18, 28, 0.07), 0 24px 48px rgba(15, 18, 28, 0.1);
   --gt-elev-rail: none;
+  /* 双层纯软影：8px 中距 + 16px 远距，无接触硬边；深浅色同几何只调墨色 */
   --gt-elev-sidebar:
-    -4px 0 10px rgba(15, 18, 28, 0.06),
-    4px 0 10px rgba(15, 18, 28, 0.06);
+    -1px 0 8px rgba(15, 18, 28, 0.08),
+    -4px 0 16px rgba(15, 18, 28, 0.10),
+    1px 0 8px rgba(15, 18, 28, 0.07),
+    4px 0 16px rgba(15, 18, 28, 0.10);
+  /* 抽屉（侧栏）专用：只向左落影。右缘压在内容区之下，右影会在扫动中悬空暴露 */
+  --gt-elev-drawer:
+    -1px 0 8px rgba(15, 18, 28, 0.08),
+    -4px 0 16px rgba(15, 18, 28, 0.10);
   --gt-elev-card: 0 1px 2px rgba(15, 18, 28, 0.04), 0 6px 16px rgba(15, 18, 28, 0.05);
 }

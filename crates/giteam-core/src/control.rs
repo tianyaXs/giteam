@@ -1,7 +1,7 @@
 use super::pi_agent::{
-    default_data_dir, AgentEvent, AgentEventEnvelope, AgentEventReceiver, AgentEventSink,
-    AgentInteractionReply, CustomProviderInput, PiAgentError, PiAgentService, PiSessionConfig,
-    SteerOutcome,
+    default_data_dir, paginate_agent_messages, AgentEvent, AgentEventEnvelope, AgentEventReceiver,
+    AgentEventSink, AgentInteractionReply, CustomProviderInput, PiAgentError, PiAgentService,
+    PiSessionConfig, SteerOutcome,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -1766,6 +1766,7 @@ fn handle_api_request(req: HttpRequest, remote_ip: Option<IpAddr>) -> (u16, Valu
             parent_tool_call_id: None,
             session_kind: "primary".to_string(),
             parent_event_sink: None,
+            display_title: None,
         };
         ensure_stable_process_cwd();
         return match pi_block_on(PiAgentService::global().create_session(config)) {
@@ -1846,6 +1847,24 @@ fn handle_api_request(req: HttpRequest, remote_ip: Option<IpAddr>) -> (u16, Valu
             .trim();
         if session_id.is_empty() {
             return (400, serde_json::json!({ "error": "sessionId is required" }));
+        }
+        // 分页形态：带 limit 才返回页对象（DSH 控基数语义）；不带参数继续返回
+        // 裸数组，移动端等旧客户端零改动。
+        let page_limit = req.query.get("limit").and_then(|value| value.parse::<usize>().ok());
+        if let Some(limit) = page_limit {
+            let before = req
+                .query
+                .get("before")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(String::from);
+            return match pi_block_on(PiAgentService::global().messages(session_id)) {
+                Ok(messages) => serde_json::to_value(paginate_agent_messages(messages, before.as_deref(), limit))
+                    .map(|value| (200, value))
+                    .unwrap_or_else(|error| (500, serde_json::json!({ "error": error.to_string() }))),
+                Err(error) => pi_error_response(error),
+            };
         }
         return match pi_block_on(PiAgentService::global().messages(session_id)) {
             Ok(messages) => serde_json::to_value(messages)

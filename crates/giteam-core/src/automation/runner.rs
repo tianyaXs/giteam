@@ -282,6 +282,8 @@ async fn resolve_session(
                 parent_tool_call_id: None,
                 session_kind: "primary".to_string(),
                 parent_event_sink: None,
+                // 会话标题沿用任务标题：否则侧栏裸显示 Session {id前8}，看不出是哪个任务产生的。
+                display_title: Some(task.title.clone()),
             };
             let summary = service
                 .create_session(config)

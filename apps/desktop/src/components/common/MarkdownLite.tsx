@@ -1,6 +1,7 @@
 import {
   cloneElement,
   isValidElement,
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -13,6 +14,11 @@ import {
   Streamdown,
   useIsCodeFenceIncomplete
 } from "streamdown";
+import { defaultUrlTransform } from "react-markdown";
+import rehypeRaw from "rehype-raw";
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import { harden as rehypeHarden } from "rehype-harden";
+import type { PluggableList } from "unified";
 import type { HighlightResult } from "@streamdown/code";
 import { cjk as streamdownCjk } from "@streamdown/cjk";
 import { createCodePlugin } from "@streamdown/code";
@@ -100,7 +106,50 @@ type MarkdownLiteProps = {
   onOpenWorkspaceDirectory?: (path: string) => void;
   onOpenLocalDirectory?: (absolutePath: string) => void;
   onOpenLocalFile?: (absolutePath: string, line?: number) => void;
+  /** `giteam://<kind>/<id>` 引用链接点击（报告阅读文档内跳会话 / 历史报告等）。
+      未提供时引用仅着色不可点（与普通链接区分的专属配色不变）。 */
+  onOpenRefLink?: (href: string) => void;
 };
+
+/** giteam:// 引用（报告文内的可跳转对象）：专属着色与普通链接 / 路径区分。 */
+const REF_LINK_CLASS =
+  "inline break-words text-cyan-700 underline decoration-cyan-700/40 decoration-dotted underline-offset-[3px] [overflow-wrap:anywhere] hover:decoration-solid dark:text-cyan-300 dark:decoration-cyan-300/40";
+
+/** react-markdown 默认 URI 白名单（http/mailto/tel…）会清掉 giteam:// 的 href，
+ *  引用渲染不出来；这里放行 giteam://，其余协议仍走默认安全过滤。 */
+function refAwareUrlTransform(url: string): string {
+  return url.startsWith("giteam://") ? url : defaultUrlTransform(url);
+}
+
+/** streamdown 默认 rehype 链的镜像（raw → sanitize → harden），sanitize schema
+ *  放行 giteam:// 引用协议——默认 schema 的 protocols.href 只允许 http/mailto(+tel)，
+ *  giteam:// 的 href 会被剥掉，引用退化成 blocked 指示器。harden 与官方默认一致
+ *  全放行（"*"），真正的协议闸门在 sanitize schema。 */
+const REF_SAFE_SCHEMA = {
+  ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    href: [...(defaultSchema.protocols?.href ?? []), "tel", "giteam"],
+  },
+  attributes: {
+    ...defaultSchema.attributes,
+    code: [...(defaultSchema.attributes?.code ?? []), "metastring"],
+  },
+};
+
+const REHYPE_PLUGINS: PluggableList = [
+  rehypeRaw,
+  [rehypeSanitize, REF_SAFE_SCHEMA],
+  [
+    rehypeHarden,
+    {
+      allowedImagePrefixes: ["*"],
+      allowedLinkPrefixes: ["*"],
+      allowedProtocols: ["*"],
+      allowDataImages: true,
+    },
+  ],
+];
 
 type NormalizeMarkdownOptions = {
   workspaceRoot?: string;
@@ -473,12 +522,14 @@ function FlatHighlightedBody({
   code,
   language,
   lineNumbers,
-  startLine
+  startLine,
+  incomplete
 }: {
   code: string;
   language: string;
   lineNumbers: boolean;
   startLine?: number;
+  incomplete?: boolean;
 }) {
   const trimmed = useMemo(() => trimTrailingNewline(code), [code]);
   const fallback = useMemo(() => buildPlainHighlightResult(trimmed), [trimmed]);
@@ -486,6 +537,11 @@ function FlatHighlightedBody({
 
   useEffect(() => {
     setResult(fallback);
+    // 流式尾块（围栏未闭合）不进 shiki：流式时每帧 code 都在变，@streamdown/code
+    // 的按内容键缓存必然 miss，逐帧全量 tokenize 大代码块是毫秒级热点，且其缓存
+    // 会为每帧前缀各存一份 token 只增不减；围栏闭合（isIncomplete 翻 false）后
+    // 本 effect 重跑，一次性高亮并写入缓存（DSH 双语法臂同款语义）。
+    if (incomplete) return;
     const sync = streamdownCode.highlight(
       {
         code: trimmed,
@@ -495,7 +551,7 @@ function FlatHighlightedBody({
       (next) => setResult(next)
     );
     if (sync) setResult(sync);
-  }, [trimmed, language, fallback]);
+  }, [trimmed, language, fallback, incomplete]);
 
   const rootStyle = useMemo(() => {
     const style: Record<string, string> = {};
@@ -509,6 +565,8 @@ function FlatHighlightedBody({
       className="overflow-x-auto p-4 text-sm"
       data-language={language}
       data-streamdown="code-block-body"
+      // 横向手势让给代码块（Lenis 官方属性）；纵向 wheel 不拦，照常滚外层消息流。
+      data-lenis-prevent-horizontal
     >
       <pre
         className="bg-[var(--sdm-bg,inherit)] dark:bg-[var(--shiki-dark-bg,var(--sdm-bg,inherit))]"
@@ -563,10 +621,16 @@ function FlatHighlightedBody({
   );
 }
 
-function FlatMermaidBody({ chart }: { chart: string }) {
+function FlatMermaidBody({ chart, incomplete }: { chart: string; incomplete?: boolean }) {
   const hostRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    // 围栏未闭合时不渲染：mermaid.render 单次几十 ms 且逐帧调用，半截图还会被
+    // 当成解析错误直接显示成红色文本；只保留占位，闭合后重跑本 effect 渲染成图。
+    if (incomplete) {
+      hostRef.current?.replaceChildren();
+      return;
+    }
     let cancelled = false;
     const host = hostRef.current;
     if (!host) return;
@@ -586,7 +650,7 @@ function FlatMermaidBody({ chart }: { chart: string }) {
     return () => {
       cancelled = true;
     };
-  }, [chart]);
+  }, [chart, incomplete]);
 
   return (
     <div
@@ -626,13 +690,14 @@ function FlatFenceBlock({
         </div>
       </div>
       {mermaid ? (
-        <FlatMermaidBody chart={code} />
+        <FlatMermaidBody chart={code} incomplete={isIncomplete} />
       ) : (
         <FlatHighlightedBody
           code={code}
           language={language || "text"}
           lineNumbers={lineNumbers}
           startLine={startLine}
+          incomplete={isIncomplete}
         />
       )}
     </CodeBlockContainer>
@@ -731,7 +796,10 @@ function renderPathButton(
   return null;
 }
 
-export function MarkdownLite(props: MarkdownLiteProps) {
+// memo 化：消息行内嵌 markdown 的解析/渲染是行渲染绝对大头，几百条消息在每次父渲染
+// 全部重新 diff 不可接受。props 中 source/workspace* 引用由上游保证稳定（候选冻结），
+// 回调由 App/stream 侧 useCallback 保证稳定——浅比较即可整组件跳过（含 Streamdown 树）。
+export const MarkdownLite = memo(function MarkdownLite(props: MarkdownLiteProps) {
   const propsRef = useRef(props);
   propsRef.current = props;
   const markdownOptions = useMemo(
@@ -802,6 +870,22 @@ export function MarkdownLite(props: MarkdownLiteProps) {
       pre: ({ children }: any) => renderPreBlock(children),
       a: ({ href, children, node: _node, ...anchorProps }: any) => {
         const rawHref = String(href || "").trim();
+        // 报告文内引用（giteam://<kind>/<id>）：专属配色，点击路由给宿主。
+        if (rawHref.startsWith("giteam://")) {
+          if (propsRef.current.onOpenRefLink) {
+            return (
+              <Button
+                className={REF_LINK_CLASS}
+                onClick={() => propsRef.current.onOpenRefLink?.(rawHref)}
+                variant="link"
+                size="inline"
+              >
+                {children}
+              </Button>
+            );
+          }
+          return <span className={REF_LINK_CLASS}>{children}</span>;
+        }
         const resolved = rawHref ? resolveMarkdownPath(rawHref, markdownOptions) : null;
         const pathButton = resolved ? renderPathButton(resolved, children, propsRef.current) : null;
         if (pathButton) return pathButton;
@@ -852,11 +936,13 @@ export function MarkdownLite(props: MarkdownLiteProps) {
         // 切到 static 会解析失败并拖垮整棵消息树，表现为「中断后所有内容都不渲染」。
         parseIncompleteMarkdown
         plugins={STREAMDOWN_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
         components={components}
         translations={STREAMDOWN_TRANSLATIONS}
+        urlTransform={refAwareUrlTransform}
       >
         {text}
       </Streamdown>
     </div>
   );
-}
+});

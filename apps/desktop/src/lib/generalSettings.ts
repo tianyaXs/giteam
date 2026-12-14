@@ -41,6 +41,7 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettingsDraft = {
   contentProtectEnabled: true,
   contentProtectIdleSec: 5,
   contentProtectEffect: "droplets",
+  multiWindowEnabled: false,
 };
 
 const CONTENT_PROTECT_IDLE_SECS = new Set([5, 10, 30, 60, 120, 300]);
@@ -227,6 +228,8 @@ export function loadGeneralSettings(
       navigatorStyle: parsed.navigatorStyle === "sailing" ? "sailing" : "rail",
       contentProtectEnabled: parsed.contentProtectEnabled !== false,
       autoOpenChildSessionPane: parsed.autoOpenChildSessionPane !== false,
+      // 默认关闭（旧单窗口模式）；只认显式 true，历史存储/缺省都不启用。
+      multiWindowEnabled: parsed.multiWindowEnabled === true,
       contentProtectIdleSec: normalizeContentProtectIdleSec(parsed.contentProtectIdleSec),
       contentProtectEffect: normalizeContentProtectEffect(parsed.contentProtectEffect),
       // 数值字段防御归一：手改 localStorage 产生的 NaN/负数/小数组值回退为 0（不限制）。

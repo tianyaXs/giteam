@@ -29,6 +29,9 @@ type AgentChatFrameProps = {
   navigatorStyle?: "rail" | "sailing";
   /** 标尺贴哪一侧；左侧时抬高 contentLeft 下限，避免窄边把船体压进正文。 */
   navigatorSide?: "left" | "right";
+  /** 紧凑密度（多面板窄栏）：内容列贴边、放弃标尺/进度轨保留区——90px 左下限会把
+   * 1/3 宽面板的正文挤到 300px 出头。标尺与进度轨由调用方同步隐藏。 */
+  compact?: boolean;
 };
 
 type SideRailMode = "expanded" | "hidden";
@@ -50,7 +53,7 @@ const SIDE_RAIL_OUTER_PADDING = 20;
 /** 内容列左缘的最小留白：极窄屏（available < 860）居中位会贴 0，钉到 8 保持呼吸感。 */
 const MIN_LEFT_GAP = 8;
 /** 经典尺标 / 帆船细轨占位宽（帆船略宽：航线绕船）。 */
-const NAVIGATOR_WIDTH_RAIL = 56;
+export const NAVIGATOR_WIDTH_RAIL = 56;
 const NAVIGATOR_WIDTH_SAILING = 64;
 /** 导航条与内容列间距；帆船再多留一点，避免船体/弯弧贴正文。 */
 const NAVIGATOR_GAP_FROM_CONTENT = 6;
@@ -140,7 +143,8 @@ export function AgentChatFrame({
   composer,
   jumpLatest,
   navigatorStyle = "rail",
-  navigatorSide = "right"
+  navigatorSide = "right",
+  compact = false
 }: AgentChatFrameProps) {
   const contentRef = useRef<HTMLDivElement | null>(null);
   const emptyHostRef = useRef<HTMLDivElement | null>(null);
@@ -175,7 +179,10 @@ export function AgentChatFrame({
    * 包含块，composer/消息流/navigator/aside 四处基准完全一致（连续函数，无跳变）。 */
   const contentStyle = {
     containerType: "inline-size",
-    "--chat-content-left": chatContentLeftCss(navWidth, minLeftGap),
+    // 紧凑密度：正文列贴边（左右仅留呼吸边距），不给标尺/进度轨留任何保留区。
+    "--chat-content-left": compact
+      ? `max(min((100cqw - ${THREAD_MAX_WIDTH}px) / 2, 100cqw - 20px), 12px)`
+      : chatContentLeftCss(navWidth, minLeftGap),
     "--chat-rail-left": `calc(var(--chat-content-left) + ${railOffset}px)`,
     "--chat-nav-left": `calc(var(--chat-content-left) + ${navOffset}px)`,
     // 标尺左侧模式：贴内容列左缘外侧；下限留出左边距，不贴会话列表。
@@ -232,14 +239,14 @@ export function AgentChatFrame({
 
   if (empty) {
     return (
-      <Card className="relative flex h-full min-h-0 w-full flex-col justify-center overflow-visible border-0 bg-transparent px-4 pb-[14vh] pt-6 shadow-none">
+      <Card className="relative flex h-full min-h-0 w-full flex-col justify-center overflow-hidden border-0 bg-transparent px-4 pb-[14vh] pt-6 shadow-none">
         <div ref={emptyHostRef} className="absolute inset-0 z-0 overflow-hidden">
           <AsciiSharks
             className="h-full w-full [&_[data-motion-surface]]:h-full [&_[data-motion-surface]]:min-h-full"
             options={emptyOceanOptions}
           />
         </div>
-        <CardContent className="relative z-40 mx-auto w-full max-w-[620px] overflow-visible p-0">
+        <CardContent className="relative z-40 mx-auto w-full max-w-[min(620px,calc(100cqw-32px))] overflow-visible p-0">
           {composer}
         </CardContent>
       </Card>
@@ -249,9 +256,11 @@ export function AgentChatFrame({
   return (
     // CSS 变量挂在根 Card：CardContent（消息流）与 CardFooter（输入框）是兄弟节点，
     // 变量必须覆盖两者，输入框才会跟着内容区一起滑动。
-    // overflow 只裁消息流；footer 必须 visible，否则 Deep Agent 模型/推理菜单会被裁切。
+    // 根必须 overflow-hidden + min-h-0：overflow:visible 时 flex 自动最小尺寸=内容高，
+    // 大会话（giteam 长线程）会把整条 flex 链撑破，顶穿标题栏、底栏漏出窗口。
+    // Deep Agent 模型/推理菜单走 Portal/fixed，不受此裁切。
     <Card
-      className="flex h-full min-h-0 w-full flex-col overflow-visible border-0 bg-transparent shadow-none"
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden border-0 bg-transparent shadow-none"
       style={contentStyle}
     >
       <CardContent
@@ -285,7 +294,10 @@ export function AgentChatFrame({
         {jumpLatest ? (
           // 按钮水平定位与输入框 composer 同源（left=--chat-content-left + max-w-860 + px-8），
           // 侧栏收放 contentLeft 变化时同帧对齐，不再钉在全宽中心而偏离输入框。
-          <div className="pointer-events-none absolute top-0 left-[var(--chat-content-left,0px)] z-50 flex w-full max-w-[860px] -translate-y-[calc(100%+8px)] justify-center px-8">
+          <div className={cn(
+            "pointer-events-none absolute top-0 left-[var(--chat-content-left,0px)] z-50 flex w-full max-w-[min(860px,calc(100cqw-var(--chat-content-left,0px)-20px))] -translate-y-[calc(100%+8px)] justify-center",
+            compact ? "px-3" : "px-8"
+          )}>
             <div className="pointer-events-auto">{jumpLatest}</div>
           </div>
         ) : null}
@@ -294,7 +306,10 @@ export function AgentChatFrame({
           footer 本身保持 overflow:visible，避免裁切 Deep Agent 向上展开的模型/推理菜单。
         */}
         <CardFooter className="min-w-0 flex-1 overflow-visible p-0">
-          <div className="ml-[var(--chat-content-left,auto)] mr-auto w-full max-w-[860px] px-8 pb-4 pt-3">
+          <div className={cn(
+            "ml-[var(--chat-content-left,auto)] mr-auto w-full max-w-[min(860px,calc(100cqw-var(--chat-content-left,0px)-20px))] pb-4 pt-3",
+            compact ? "px-3" : "px-8"
+          )}>
             {composer}
           </div>
         </CardFooter>

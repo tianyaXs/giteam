@@ -24,8 +24,8 @@ import type { NavigatorMarker, NavigatorRole } from "./AgentMessageNavigator";
 type AgentSailingNavigatorProps = {
   markers: NavigatorMarker[];
   totalCount: number;
-  /** 高亮最近节点用（与 progress 同轴：round(progress×count)，仅下标变化时才重渲染）。 */
-  activeIndex: number | null;
+  /** 高亮最近节点用：滚动热路径只写 ref，本组件在既有 rAF tick 里读并值变才 setState。 */
+  activeIndexRef: MutableRefObject<number>;
   /** 滚动进度 0..1 的 ref；船 Y 每帧读它，与蓝点共用同一进度轴。 */
   progressRef: MutableRefObject<number>;
   onNavigate: (index: number, behavior: "smooth" | "auto") => void;
@@ -122,7 +122,7 @@ const SHIP_PATHS = [
 export function AgentSailingNavigator({
   markers,
   totalCount,
-  activeIndex,
+  activeIndexRef,
   progressRef,
   onNavigate,
   text,
@@ -141,6 +141,10 @@ export function AgentSailingNavigator({
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
+  // 蓝点下标在本组件内管理：消息流滚动热路径只写 ref；macOS tick 每帧读、值变才 setState，
+  // Windows 休眠时由 scroll/wheel 唤醒（wakeIfAsleep）后第一帧同步。重渲染范围只有标尺自身。
+  const [activeIndex, setActiveIndex] = useState(() => activeIndexRef.current);
+  const activeIndexMirrorRef = useRef(activeIndexRef.current);
   const [railHeight, setRailHeight] = useState(520);
   const [preview, setPreview] = useState<{
     x: number;
@@ -182,7 +186,7 @@ export function AgentSailingNavigator({
   const onLeft = side === "left";
 
   const activeMarkerIndex = useMemo(() => {
-    if (activeIndex == null || count === 0) return -1;
+    if (count === 0) return -1;
     let best = -1;
     let bestDist = Infinity;
     for (let i = 0; i < count; i += 1) {
@@ -361,6 +365,11 @@ export function AgentSailingNavigator({
 
       // 每帧从滚动进度 ref 取目标，不依赖 React 重渲染。
       targetRef.current = shipTargetY(height);
+      // 蓝点下标同源：值变才 setState（bail），重渲染只有标尺自身。
+      if (activeIndexMirrorRef.current !== activeIndexRef.current) {
+        activeIndexMirrorRef.current = activeIndexRef.current;
+        setActiveIndex(activeIndexRef.current);
+      }
       if (!readyRef.current) {
         yRef.current = targetRef.current;
         readyRef.current = true;

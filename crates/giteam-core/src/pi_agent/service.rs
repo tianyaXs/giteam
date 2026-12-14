@@ -66,6 +66,10 @@ pub struct PiSessionConfig {
     /// 子会话专用：父 run 事件投影 sink。审批门禁用它把子会话的
     /// requested/resolved 事件镜像到父 stream，桌面端才能看到子 agent 权限卡。
     pub parent_event_sink: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    /// 固定显示名（如「系统检查」「首页策展」）。系统 agent 会话的首条
+    /// 用户消息是机器简报，不适合做标题；指定后跳过标题派生。
+    /// `None` = 维持首条用户消息摘要的默认派生。
+    pub display_title: Option<String>,
 }
 
 impl std::fmt::Debug for PiSessionConfig {
@@ -88,6 +92,7 @@ impl std::fmt::Debug for PiSessionConfig {
             .field("parent_session_id", &self.parent_session_id)
             .field("parent_tool_call_id", &self.parent_tool_call_id)
             .field("session_kind", &self.session_kind)
+            .field("display_title", &self.display_title)
             .field(
                 "parent_event_sink",
                 &self.parent_event_sink.as_ref().map(|_| "[sink]"),
@@ -119,6 +124,7 @@ impl PiSessionConfig {
             parent_tool_call_id: None,
             session_kind: "primary".to_string(),
             parent_event_sink: None,
+            display_title: None,
         }
     }
 
@@ -164,10 +170,12 @@ impl PiSessionConfig {
             can_execute,
         ));
         let append_system_prompt = (!append_parts.is_empty()).then(|| append_parts.join("\n\n"));
-        let skills_prompt = if self.session_kind != "subagent" {
-            super::skills::build_skills_prompt(&self.repo_path)
-        } else {
+        let skills_prompt = if matches!(self.session_kind.as_str(), "subagent" | "system") {
+            // 子 agent：ephemeral 任务不被 skill 清单淹没；系统巡检：无工具、
+            // 简报自带全部输入，技能清单纯浪费 token。
             None
+        } else {
+            super::skills::build_skills_prompt(&self.repo_path)
         };
         // 不把 RetryPolicy 交给 SessionOptions：pi 把所有 HTTP 429 当可重试，
         // 无法区分瞬时限流与「余额不足 / 无资源包」。后者在 SDK 内连重试 10 次
@@ -558,6 +566,12 @@ impl PiAgentService {
         if catalog_dirty {
             let _ = service.persist_catalog();
         }
+        // 待审批中断记录落盘（看板「上次会话中断」提示用）；无数据目录（单测等）静默跳过。
+        if let Some(dir) = super::secrets::default_data_dir() {
+            service
+                .interactions
+                .configure_persist(dir.join("interactions-pending.json"));
+        }
         service
     }
 
@@ -766,6 +780,8 @@ impl PiAgentService {
         let max_tool_iterations = config.max_tool_iterations;
         let parent_session_id = config.parent_session_id.clone();
         let parent_tool_call_id = config.parent_tool_call_id.clone();
+        // 固定显示名（系统 agent 会话）：config 随 sdk_options 按值消费，先 clone。
+        let display_title = config.display_title.clone();
         let session_kind = if config.session_kind.trim().is_empty() {
             "primary".to_string()
         } else {
@@ -815,7 +831,7 @@ impl PiAgentService {
         };
         // pi 内核调用（open JSONL / provider 探测）经 pi_runtime 桥接（默认 asupersync），不在宿主
         // runtime 上 poll——见 pi_runtime 模块文档（fallback 热忙等隔离）。
-        let options = sdk_options_with_factory(
+        let (options, title_slot) = sdk_options_with_factory(
             config,
             &hub,
             self.subagent_host_for(&session_kind),
@@ -833,6 +849,10 @@ impl PiAgentService {
         let session_id = state
             .session_id
             .ok_or_else(|| PiAgentError::Sdk("Pi session did not return an id".to_string()))?;
+        // session_title 回填：id 已生成，工具执行（prompt 阶段）远晚于此刻。
+        if let Ok(mut slot) = title_slot.lock() {
+            *slot = Some(session_id.clone());
+        }
         let summary = PiSessionSummary {
             session_id: session_id.clone(),
             repo_path: repo_path.clone(),
@@ -840,7 +860,7 @@ impl PiAgentService {
             model: state.model_id,
             message_count: Some(state.message_count),
             updated_at_ms: now_ms(),
-            title: None,
+            title: display_title.clone(),
             session_kind: session_kind.clone(),
             parent_session_id: parent_session_id.clone(),
             parent_tool_call_id: parent_tool_call_id.clone(),
@@ -876,7 +896,7 @@ impl PiAgentService {
                 model: summary.model.clone(),
                 no_session: false,
                 updated_at_ms: now_ms(),
-                title: None,
+                title: display_title.clone(),
                 enabled_tools,
                 append_system_prompt,
                 thinking,
@@ -1145,7 +1165,9 @@ impl PiAgentService {
             else {
                 continue;
             };
-            if record.session_kind == "subagent" || record.parent_session_id.is_some() {
+            if matches!(record.session_kind.as_str(), "subagent" | "system")
+                || record.parent_session_id.is_some()
+            {
                 continue;
             }
             summaries.push(PiSessionSummary {
@@ -1344,7 +1366,7 @@ impl PiAgentService {
         // 动态段不再拼进用户正文：以 append-only Custom 注入，保护历史与 UI/抽取语义。
         // 被动 digest **不**按本轮 prompt 做相关性裁剪——相关性每轮都变会触发
         // 新快照追加，制造大量冗余条目；按需检索仍走 asset_context 工具。
-        let digest = (session.session_kind != "subagent")
+        let digest = (!matches!(session.session_kind.as_str(), "subagent" | "system"))
             .then(|| wrap_asset_graph_digest(&session.repo_path, Some(session_id), None))
             .flatten();
         // sandbox 策略文案随 permission preset 热切换：放 runtime 最前，跨轮 project 跳过重复写入。
@@ -2126,6 +2148,17 @@ impl PiAgentService {
         self.interactions.list_pending(session_id, child_parent)
     }
 
+    /// 上次进程退出的未决审批（中断记录，不可回复），供看板提示。
+    #[must_use]
+    pub fn list_stale_interactions(&self) -> Vec<AgentInteraction> {
+        self.interactions.list_stale()
+    }
+
+    /// 清除全部中断记录。
+    pub fn clear_stale_interactions(&self) {
+        self.interactions.clear_stale();
+    }
+
     /// 回复交互：permission 用 once/always/reject，question 用 answers/cancel。
     /// 首个有效回复胜出；重复/过期回复与种类不匹配均报错。
     pub fn reply_interaction(
@@ -2621,6 +2654,35 @@ impl PiAgentService {
         }
     }
 
+    /// 覆盖会话标题（系统 agent 巡检的主题总结用）：无条件写（与
+    /// `set_record_title_if_empty` 的「只补空」不同）。返回是否实际写入。
+    pub fn set_session_title(&self, session_id: &str, title: &str) -> bool {
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return false;
+        }
+        // persist_catalog 自身会再锁 records，等锁释放后再持久化（防死锁，
+        // 同 set_record_title_if_empty 的锁外落盘模式）。
+        let needs_persist = if let Ok(mut records) = self.records.lock() {
+            if let Some(record) = records.get_mut(session_id) {
+                if record.title.as_deref() == Some(title.as_str()) {
+                    false
+                } else {
+                    record.title = Some(title);
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if needs_persist {
+            let _ = self.persist_catalog();
+        }
+        needs_persist
+    }
+
     /// 列出某主会话下的子 agent 记录（含 parentToolCallId），供冷启动回填 task 卡。
     /// 只读 catalog，不必打开子 handle。
     pub fn list_child_sessions(&self, parent_session_id: &str) -> Vec<PiSessionSummary> {
@@ -2664,9 +2726,9 @@ impl PiAgentService {
         summaries
     }
 
-    /// 主会话注入 SubagentHost；子 agent（session_kind=subagent）不注入，禁止再委派。
+    /// 主会话注入 SubagentHost；子 agent（subagent）与系统巡检（system）不注入，禁止再委派。
     fn subagent_host_for(&self, session_kind: &str) -> Option<Arc<dyn SubagentHost>> {
-        if session_kind == "subagent" {
+        if matches!(session_kind, "subagent" | "system") {
             return None;
         }
         let weak = self.self_weak.lock().ok().and_then(|slot| slot.clone())?;
@@ -3008,6 +3070,7 @@ impl PiAgentService {
             session_kind: record.session_kind.clone(),
             // 子会话冷启动恢复时父 run 已不在；审批回退走原路径（hub 直发）。
             parent_event_sink: None,
+            display_title: None,
         };
         // 恢复 session 时凭据不落盘到 record，统一从 vault 现取注入。
         let config = self.with_secret_fallback(config)?;
@@ -3033,7 +3096,7 @@ impl PiAgentService {
             }
         };
         // pi 内核调用经 pi_runtime 桥接（默认 asupersync）（见 pi_runtime 模块文档）。
-        let options = sdk_options_with_factory(
+        let (options, title_slot) = sdk_options_with_factory(
             config,
             &hub,
             self.subagent_host_for(&record.session_kind),
@@ -3051,6 +3114,10 @@ impl PiAgentService {
         let actual_id = state
             .session_id
             .ok_or_else(|| PiAgentError::Sdk("Pi session did not return an id".to_string()))?;
+        // session_title 回填（恢复路径）：与 create_session 同款。
+        if let Ok(mut slot) = title_slot.lock() {
+            *slot = Some(actual_id.clone());
+        }
         if actual_id != session_id {
             return Err(PiAgentError::Sdk(format!(
                 "persisted session id mismatch: expected {session_id}, got {actual_id}"
@@ -3515,12 +3582,15 @@ impl PiAgentService {
 /// 并按 enabled_tools 决定是否追加 question/task 等工具。
 /// 后台任务日志落在会话目录 background-tasks/ 下；no_session 模式传 None
 /// （registry 回落到临时目录），避免向磁盘写会话侧产物。
+/// 组装 SDK 会话选项并返回（选项，session_title 回填槽）。工厂在 pi 内核
+/// 建会话前构造，此时 id 未生成；调用方拿到 id 后向 slot 回填（工具执行
+/// 只发生在 prompt 阶段，远晚于回填）。
 fn sdk_options_with_factory(
     mut config: PiSessionConfig,
     hub: &Arc<InteractionHub>,
     subagent_host: Option<Arc<dyn SubagentHost>>,
     mcp_runtime: Option<Arc<super::mcp::McpRuntime>>,
-) -> pi::sdk::SessionOptions {
+) -> (pi::sdk::SessionOptions, super::tools::SessionIdSlot) {
     let background_log_dir = (!config.no_session).then(|| config.session_dir.clone());
     let browser_controller = config.browser_controller.clone();
     let os_controller = config.os_controller.clone();
@@ -3542,9 +3612,10 @@ fn sdk_options_with_factory(
         mcp_runtime,
         parent_event_sink,
     );
+    let session_slot = factory.session_slot();
     let mut options = config.into_sdk_options();
     options.tool_factory = Some(Arc::new(factory));
-    options
+    (options, session_slot)
 }
 
 struct ServiceSubagentHost {
@@ -4289,7 +4360,9 @@ fn session_hidden_from_primary_list(
     } else {
         catalog_kind
     };
-    if kind.eq_ignore_ascii_case("subagent") {
+    if kind.eq_ignore_ascii_case("subagent") || kind.eq_ignore_ascii_case("system") {
+        // 子 agent（有父委派）与系统巡检（机器产出，档案在 ~/.giteam/system-inspect/
+        // 的 jsonl 里）都不进主列表；系统组只展示认识一下 / 手动新建的系统会话。
         return true;
     }
     if memory_parent
@@ -4835,6 +4908,11 @@ mod tests {
         ));
         assert!(!session_hidden_from_primary_list(
             "primary", None, "main-1", "primary", None,
+        ));
+        // 系统巡检（kind="system"，根会话）：与子 agent 一同隐藏——巡检产出经
+        // 首页消息流呈现，档案在 ~/.giteam/system-inspect/ 的 jsonl，不占列表。
+        assert!(session_hidden_from_primary_list(
+            "system", None, "inspect-1", "primary", None,
         ));
         // catalog 尚未写入时，仅靠内存 kind 也能挡住
         assert!(session_hidden_from_primary_list(
