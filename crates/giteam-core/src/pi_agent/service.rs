@@ -3096,18 +3096,50 @@ impl PiAgentService {
             }
         };
         // pi 内核调用经 pi_runtime 桥接（默认 asupersync）（见 pi_runtime 模块文档）。
+        // 冷启动恢复：会话记录的 provider/model 可能已从目录消失（重置模型配置、
+        // 删除自定义 provider），pi 校验不过会让 messages/审批等只读路径整链失败，
+        // 历史会话全部打不开。模型/供应商缺失时降级用当前默认配置重建：session_path
+        // 不变历史完整可读，发消息走默认模型——配置抓不到就用当前可用默认配置。
+        let hub_for_degrade = Arc::clone(&hub);
+        let subagent_host_for_degrade = self.subagent_host_for(&record.session_kind);
+        let mcp_for_degrade = mcp_runtime.clone();
+        let mut degrade_config = config.clone();
+        degrade_config.provider = None;
+        degrade_config.model = None;
         let (options, title_slot) = sdk_options_with_factory(
             config,
             &hub,
             self.subagent_host_for(&record.session_kind),
             mcp_runtime,
         );
-        let (mut handle, state) = super::pi_runtime::run(async move {
+        let (mut handle, state, title_slot) = super::pi_runtime::run(async move {
+            let (options, title_slot) = match create_agent_session(options).await {
+                Ok(handle) => {
+                    let state = handle.state().await.map_err(|error| error.to_string())?;
+                    return Ok::<_, String>((handle, state, title_slot));
+                }
+                Err(error) => {
+                    let text = error.to_string();
+                    if !is_session_restore_degradable_error(&text) {
+                        return Err(text);
+                    }
+                    eprintln!(
+                        "[pi] session restore degrade: recorded model unavailable, rebuilding with default model ({text})"
+                    );
+                    let (options, degraded_slot) = sdk_options_with_factory(
+                        degrade_config,
+                        &hub_for_degrade,
+                        subagent_host_for_degrade,
+                        mcp_for_degrade,
+                    );
+                    (options, degraded_slot)
+                }
+            };
             let handle = create_agent_session(options)
                 .await
                 .map_err(|error| error.to_string())?;
             let state = handle.state().await.map_err(|error| error.to_string())?;
-            Ok::<_, String>((handle, state))
+            Ok((handle, state, title_slot))
         })
         .await
         .map_err(PiAgentError::Sdk)?;
@@ -3747,6 +3779,16 @@ fn is_empty_text_block(block: &pi::sdk::ContentBlock) -> bool {
 /// # 做法
 /// 用 pi 公开的 `Agent::messages` / `Agent::replace_messages`（`pi src/agent.rs`）在每次发送前
 /// 清洗内存历史。对所有 anthropic-messages provider（kimi-coding / minimax 等）统一生效，
+/// 判定恢复失败是否由「会话原模型配置不可用」引起，可安全降级为默认配置重建
+/// （pi SDK 校验错误，只读历史不需要原模型）。两类样本：
+/// - 模型/供应商不在目录：`Validation error: Model openai-compatible.1/qwen4-35b-a3b not found. ...`
+/// - 供应商在但无凭据：`Validation error: No API key found for provider openai-compatible.1. ...`
+/// 其余错误（session 文件缺失、schema 不匹配等）不得误判，否则会掩盖真实故障。
+fn is_session_restore_degradable_error(text: &str) -> bool {
+    text.contains("No API key found")
+        || (text.contains("not found") && (text.contains("Model ") || text.contains("Provider ")))
+}
+
 /// 不碰 tool_use / tool_result 配对，也不合并连续 user 消息（仅删空文本块，最小侵入）。
 /// 快速路径：历史无空块时直接返回，避免无谓 clone + replace。
 /// 消息是否含空文本块（仅 assistant / toolResult 的 content 会进入 anthropic 请求体）。
@@ -4391,6 +4433,28 @@ fn remove_session_files(path: &PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    use super::is_session_restore_degradable_error;
+
+    #[test]
+    fn model_unavailable_error_matches_sdk_validation_text() {
+        // 真实样本：模型条目被删后恢复会话的 pi 校验错误。
+        assert!(is_session_restore_degradable_error(
+            "Validation error: Model openai-compatible.1/qwen4-35b-a3b not found. Run pi --list-models and check the provider's registered model IDs."
+        ));
+        assert!(is_session_restore_degradable_error(
+            "Validation error: Provider openai-compatible.1 not found."
+        ));
+        // 真实样本：模型在目录但凭据已被清掉（重置后 legacy 恢复不含该 provider key）。
+        assert!(is_session_restore_degradable_error(
+            "Validation error: No API key found for provider openai-compatible.1. Set env var or use --api-key."
+        ));
+        // 其余 not found 错误不得误判降级。
+        assert!(!is_session_restore_degradable_error("agent session not found: abc"));
+        assert!(!is_session_restore_degradable_error("Session history file not found"));
+        assert!(!is_session_restore_degradable_error(
+            "unsupported persisted session schema: 2"
+        ));
+    }
     use std::time::Duration;
 
     use super::*;

@@ -45,22 +45,16 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const name = `Giteam ${tag}`;
-            const body = `## 本版重点（0.3.12）
+            const body = `## 本版重点（0.3.13）
 
-            - 全新首页与新手引导：访谈式模型配置，首页 AI 策展仪表盘（问候、建议卡、报告随手读），系统检查 agent 巡检，主动巡检可配置
-            - 插件系统上线：插件市场一键安装，技能自动接入，管理面板可视化
-            - 内嵌浏览器：右栏浏览器标签页，agent 可用 browser_use 工具自主浏览网页
-            - Computer Use：agent 可在授权后操作电脑，引导挡逐步确认
-            - 同屏多会话：工作区支持多会话面板并列，单击侧栏开新面板，拖拽分屏与交换
-            - 中途插话（steer）：agent 运行中发消息即时注入当前轮
-            - 性能根治：切会话与消息加载卡顿系列修复；自动化调度线程瘫痪与错过任务补跑修复
-            - 稳定性：Windows HTTPS 连接修复、control server web_search 卡死修复、bash 前台命令自实现（cmd/pwsh 兼容）、启动屏掉帧修复
+            - 修复资产关联图谱在容器不可见时报错崩溃（Sigma Container has no width）：初始化前二次守护 + 存活期隐藏官方开关空转
+            - 修复历史会话打不开：会话记录的模型被删除或凭据已清时，自动降级用当前默认配置打开，模型配置重置不再让旧会话变砖
 
             ## 说明
 
             - 打开 **设置 → 关于** 即可安装，或在下方下载对应平台安装包
             - Windows 建议安装 Git for Windows
-            - 详细说明见 \`docs/releases/desktop-v0.3.12.md\``;
+            - 详细说明见 \`docs/releases/desktop-v0.3.13.md\``;
 
             let release;
             try {

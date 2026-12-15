@@ -416,6 +416,14 @@ function buildSigmaScene(options: {
   const { container, view, themeMode, focusRef, focusApiRef, stateRef, selectCbRef, drillCbRef, setReady } = options;
   const theme = sceneTheme(themeMode);
 
+  // 容器零尺寸守护的第二道门：effect 的 clientWidth 检查与 scheduleWhenIdle
+  // 的 32ms 延迟 + 1500ms timeout 之间容器可能被隐藏（tab 切走/面板收起），
+  // 此时建 WebGL 场景必踩 Sigma resize throw。0 尺寸直接不建；恢复尺寸由
+  // ResizeObserver → pendingSize → effect 重跑的既有机制负责。
+  if (container.clientWidth === 0 || container.clientHeight === 0) {
+    return () => {};
+  }
+
   const graph = new Graph();
   const nodesById = new Map(view.nodes.map((n) => [n.nodeId, n]));
   const count = view.nodes.length;
@@ -548,6 +556,9 @@ function buildSigmaScene(options: {
   };
 
   const sigma = new Sigma(graph, container, {
+    // 场景存活期间容器被隐藏时，Sigma 内部 resize 会测到 0 宽并 throw；
+    // 官方开关允许 0 尺寸空转（width 置 1），容器恢复尺寸后自动恢复渲染。
+    allowInvalidContainer: true,
     // 布局收敛前不画任何标签（Canvas 文字是最大绘制开销）；
     // d3 tick 首次判定 settled 时再打开（见下方 startSim）。
     renderLabels: count <= 1,
