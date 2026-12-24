@@ -163,6 +163,8 @@ export type ChatSessionSummary = {
   title: string;
   createdAt: number;
   updatedAt: number;
+  /** 会话 cwd（归属派生的唯一事实源；draft 为空串）。 */
+  repoPath?: string;
   /** 会话绑定的 provider（来自 list/getSession，禁止再靠 localStorage 猜）。 */
   provider?: string;
   /** 会话绑定的 model id。 */

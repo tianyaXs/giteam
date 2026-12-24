@@ -610,9 +610,161 @@ prompt-attachments/\n\
     );
 }
 
+/// 整库迁移的会话数据改绑（PR7 §5.4 / R8 集中一处）：
+/// 1) 三处哈希桶目录 rename（`pi-sessions/repos`、`memory/repos`、`mcp/repos`）；
+/// 2) pi-sessions 新桶 `repo.json` 的 repoPath 改写；
+/// 3) `catalog.json` 内 `repo_path`/`session_dir`/`session_path` 三个路径字段前缀改写。
+/// 幂等：旧键桶不存在时跳过；新键桶已存在时旧桶改名 `<old-key>.rebound` 备份（不静默丢数据）。
+/// 返回 rename 的桶数（≤3）。
+pub fn rebind_repo_paths(old_repo: &Path, new_repo: &Path) -> Result<usize, PiAgentError> {
+    let data = default_data_dir().ok_or_else(|| {
+        PiAgentError::Persistence("cannot resolve Giteam data directory (~/.giteam)".to_string())
+    })?;
+    let old_key = repo_sessions_key(old_repo);
+    let new_key = repo_sessions_key(new_repo);
+    if old_key == new_key {
+        return Ok(0);
+    }
+    let mut rebound = 0usize;
+    for facet in ["pi-sessions", "memory", "mcp"] {
+        let old_dir = data.join(facet).join("repos").join(&old_key);
+        if !old_dir.exists() {
+            continue;
+        }
+        let new_dir = data.join(facet).join("repos").join(&new_key);
+        if new_dir.exists() {
+            let backup = data
+                .join(facet)
+                .join("repos")
+                .join(format!("{old_key}.rebound"));
+            fs::rename(&old_dir, &backup).map_err(|error| {
+                PiAgentError::Persistence(format!("backup old bucket failed: {error}"))
+            })?;
+        } else {
+            if let Some(parent) = new_dir.parent() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    PiAgentError::Persistence(format!("create bucket parent failed: {error}"))
+                })?;
+            }
+            fs::rename(&old_dir, &new_dir).map_err(|error| {
+                PiAgentError::Persistence(format!("rename bucket failed: {error}"))
+            })?;
+        }
+        rebound += 1;
+    }
+    // repo.json（人工排查元数据）指向新根。
+    if let Some(dir) = pi_sessions_dir_for_repo(new_repo) {
+        if dir.exists() {
+            write_repo_sessions_meta(&dir, new_repo);
+        }
+    }
+    // catalog.json：Value 层改写三个路径字段（结构无关，避免跨模块私有类型耦合）。
+    let catalog = data.join("pi-sessions").join("catalog.json");
+    if catalog.exists() {
+        let old_str = old_repo.to_string_lossy().to_string();
+        let new_str = new_repo.to_string_lossy().to_string();
+        let rewrite = |value: &str| -> String {
+            // 边界安全：全等或「旧根 + /」前缀才替换，防 `~/giteam/library` 误吞 `~/giteam/library-x`。
+            if value == old_str {
+                new_str.clone()
+            } else if value.starts_with(&format!("{old_str}/")) {
+                format!("{new_str}{}", &value[old_str.len()..])
+            } else {
+                value.to_string()
+            }
+        };
+        if let Ok(records) = serde_json::from_slice::<serde_json::Value>(&fs::read(&catalog).unwrap_or_default()) {
+            let mut records = records;
+            if let Some(list) = records.as_array_mut() {
+                for record in list.iter_mut() {
+                    for field in ["repo_path", "session_dir", "session_path"] {
+                        if let Some(path_value) = record.get_mut(field) {
+                            if let Some(text) = path_value.as_str() {
+                                *path_value = serde_json::Value::String(rewrite(text));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(bytes) = serde_json::to_vec_pretty(&records) {
+                let _ = fs::write(&catalog, bytes);
+            }
+        }
+    }
+    Ok(rebound)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GITEAM_HOME 是进程级 env：读写它的测试必须串行（cargo test 同进程多线程并行）。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn rebind_repo_paths_moves_buckets_and_catalog() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let base = std::env::temp_dir().join(format!(
+            "giteam-rebind-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let previous = std::env::var_os("GITEAM_HOME");
+        std::env::set_var("GITEAM_HOME", &home);
+
+        let old_repo = base.join("library");
+        let new_repo = base.join("moved").join("library");
+        fs::create_dir_all(&old_repo).unwrap();
+        fs::create_dir_all(&new_repo).unwrap();
+        let old_key = repo_sessions_key(&old_repo);
+        let new_key = repo_sessions_key(&new_repo);
+        assert_ne!(old_key, new_key);
+
+        // 造三处旧桶 + catalog。
+        for facet in ["pi-sessions", "memory", "mcp"] {
+            let dir = home.join(facet).join("repos").join(&old_key);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("payload.bin"), b"x").unwrap();
+        }
+        let catalog = home.join("pi-sessions").join("catalog.json");
+        let old_prefix = old_repo.to_string_lossy().to_string();
+        let records = serde_json::json!([{
+            "session_id": "s1",
+            "repo_path": old_prefix,
+            "session_dir": format!("{old_prefix}/.giteam/pi-sessions"),
+            "session_path": format!("{old_prefix}/.giteam/pi-sessions/a.jsonl")
+        }]);
+        fs::write(&catalog, serde_json::to_vec(&records).unwrap()).unwrap();
+
+        let rebound = rebind_repo_paths(&old_repo, &new_repo).unwrap();
+        assert_eq!(rebound, 3);
+        for facet in ["pi-sessions", "memory", "mcp"] {
+            assert!(home.join(facet).join("repos").join(&new_key).join("payload.bin").exists());
+            assert!(!home.join(facet).join("repos").join(&old_key).exists());
+        }
+        // repo.json 指向新根。
+        let meta = fs::read_to_string(home.join("pi-sessions").join("repos").join(&new_key).join("repo.json")).unwrap();
+        assert!(meta.contains(&new_repo.to_string_lossy().to_string()));
+        // catalog 三字段前缀改写。
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+        let record = &rewritten[0];
+        let new_prefix = new_repo.to_string_lossy().to_string();
+        assert_eq!(record["repo_path"].as_str().unwrap(), new_prefix);
+        assert!(record["session_dir"].as_str().unwrap().starts_with(&new_prefix));
+        assert!(record["session_path"].as_str().unwrap().starts_with(&new_prefix));
+
+        // 幂等：再跑一次无桶可搬。
+        assert_eq!(rebind_repo_paths(&old_repo, &new_repo).unwrap(), 0);
+
+        match previous {
+            Some(value) => std::env::set_var("GITEAM_HOME", value),
+            None => std::env::remove_var("GITEAM_HOME"),
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 
     fn temp_store(name: &str) -> (SecretStore, PathBuf) {
         let path = std::env::temp_dir().join(format!(
@@ -735,6 +887,7 @@ mod tests {
 
     #[test]
     fn default_data_dir_honors_giteam_home() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
@@ -755,6 +908,7 @@ mod tests {
 
     #[test]
     fn migrate_one_legacy_root_copies_missing_files() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
@@ -792,6 +946,7 @@ mod tests {
 
     #[test]
     fn remap_and_migrate_legacy_session_bundle() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());

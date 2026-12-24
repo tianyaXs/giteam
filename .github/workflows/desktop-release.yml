@@ -45,16 +45,19 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const name = `Giteam ${tag}`;
-            const body = `## 本版重点（0.3.13）
+            const body = `## 本版重点（0.3.14）
 
-            - 修复资产关联图谱在容器不可见时报错崩溃（Sigma Container has no width）：初始化前二次守护 + 存活期隐藏官方开关空转
-            - 修复历史会话打不开：会话记录的模型被删除或凭据已清时，自动降级用当前默认配置打开，模型配置重置不再让旧会话变砖
+            - 输入框模型徽章显示供应商品牌图标，一眼识别当前使用的模型服务商
+            - 设置 → 模型：供应商列表与详情显示品牌 logo，自定义供应商自动使用 OpenAI 图标
+            - 设置 → 模型：自定义供应商支持右键删除，删除前二次确认
+            - 设置 → 模型：界面更清爽，移除冗余标记与批量按钮
+            - 多窗口更稳定：切换或替换窗口中的会话时始终停在最新消息，「拉到最新」按钮更可靠
 
             ## 说明
 
             - 打开 **设置 → 关于** 即可安装，或在下方下载对应平台安装包
             - Windows 建议安装 Git for Windows
-            - 详细说明见 \`docs/releases/desktop-v0.3.13.md\``;
+            - 详细说明见 \`docs/releases/desktop-v0.3.14.md\``;
 
             let release;
             try {

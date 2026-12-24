@@ -137,9 +137,11 @@ pub fn build_context_breakdown(input: ContextBreakdownInput<'_>) -> ContextBreak
     };
 
     let workspace = build_workspace_context(input.repo_path, can_execute);
+    // 插件变更通知段极小且瞬时，占用估算不追踪（与 prompt_assembly 同策略）。
     let runtime = build_runtime_snapshot(
         input.sandbox_text.map(str::to_string),
         input.digest.map(str::to_string),
+        None,
         input.runtime_extra,
     );
     let summary = input.summary.unwrap_or("").to_string();

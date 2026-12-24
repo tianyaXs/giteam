@@ -279,6 +279,8 @@ export type CreateAgentSessionInput = {
   thinking?: string;
   /** 单次任务最大工具调用轮数；省略/undefined = 不限制。 */
   maxToolIterations?: number;
+  /** 固定显示名（如「交给 Agent」投递的目标名）；省略 = 由首条消息派生。 */
+  displayTitle?: string;
 };
 
 export type AgentPromptImage = {

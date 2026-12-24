@@ -10,6 +10,7 @@ pub mod entire;
 pub mod home_feed;
 pub mod env;
 pub mod git;
+pub mod library;
 pub mod giteam_cli;
 pub mod office;
 pub mod onboarding;

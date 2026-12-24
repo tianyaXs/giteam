@@ -1,3 +1,4 @@
+import type { ComponentType } from "react";
 import type { MotionOptions, MotionController } from "./motion-runtime";
 
 export type DeepAgentThinkingValue = "simple" | "medium" | "deep";
@@ -94,6 +95,10 @@ export type DeepAgentComposerOptions = MotionOptions & {
   disabled?: boolean;
   models?: string[];
   selectedModel?: string;
+  /** 供应商品牌图标（宿主按 selectedModel 的 provider 段解析）；收缩态徽章渲染它。 */
+  providerIcon?: ComponentType<{ size?: number; className?: string }>;
+  /** 无品牌图标时的徽章回退字母（provider id 首字符），不再取模型名首字母。 */
+  providerBadgeLabel?: string;
   onModelChange?: (model: string) => void;
   busy?: boolean;
   stopping?: boolean;

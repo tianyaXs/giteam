@@ -75,7 +75,11 @@ const FLAT_CODE_CONTAINER_CLASS =
   "gap-0 overflow-hidden bg-background p-0";
 
 const MARKDOWN_INLINE_WRAP_CLASS = "min-w-0 max-w-full whitespace-normal break-words [overflow-wrap:anywhere]";
-const MARKDOWN_LINK_WRAP_CLASS = "inline break-words text-left font-mono text-[0.94em] [overflow-wrap:anywhere]";
+// 与正文同字体同字号：链接化与否不得改变排版度量。曾经 font-mono text-[0.94em],
+// 同一 token「链接↔纯文本」两态行高/换行不同——解析输入随焦点翻值时整行重排,
+// WebKit scroll anchoring 把贴底视口拽走（2026-12-24 多面板焦点切换滚动回归探针实锤:
+// 单行 1859→42033→27999 三态震荡、user 行 46↔70）。链接识别交给 variant="link" 颜色。
+const MARKDOWN_LINK_WRAP_CLASS = "inline break-words text-left [overflow-wrap:anywhere]";
 const MERMAID_PREVIEW_MIN_HEIGHT = 220;
 
 const MERMAID_START_RE =

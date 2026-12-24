@@ -70,7 +70,8 @@ pub fn sample_prompt_assembly(
         }
         base
     };
-    let runtime = build_runtime_snapshot(sandbox_policy.clone(), digest, extra);
+    // 插件变更通知段极小且瞬时，估算路径不追踪（传 None 与实际快照的偏差可忽略）。
+    let runtime = build_runtime_snapshot(sandbox_policy.clone(), digest, None, extra);
     let mut runtime_sections = Vec::new();
     if sandbox_policy
         .as_deref()

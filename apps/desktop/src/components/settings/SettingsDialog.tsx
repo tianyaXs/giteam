@@ -164,7 +164,7 @@ const SETTINGS_TEXT = {
     workspace: "工作区", workspaceKicker: "布局", workspaceDesc: "控制左侧导航中工作区模块是否显示。",
     models: "模型", modelsKicker: "模型", modelsDesc: "管理服务商、默认模型和模型显示状态。", modelsEmpty: "暂无模型信息。",
     dependencies: "插件", dependenciesKicker: "扩展", dependenciesDesc: "管理插件、技能和 MCP。",
-    environment: "环境", environmentKicker: "基础", environmentDesc: "检查 Git、entire、giteam 运行依赖。",
+    environment: "存储", environmentKicker: "基础", environmentDesc: "查看应用数据与资料库的占用空间。",
     api: "服务", apiKicker: "服务", apiDesc: "管理局域网 Host、云端与私有部署连接。",
     skills: "技能", skillsKicker: "扩展", skillsDesc: "管理已安装技能，并配置技能市场的搜索能力。",
     updates: "关于", updatesKicker: "应用", updatesDesc: "查看当前版本，并检查、安装桌面端更新。",
@@ -204,7 +204,7 @@ const SETTINGS_TEXT_OVERRIDES: Record<Exclude<SettingsLocale, "zh-CN">, Record<S
     workspace: "工作區", workspaceKicker: "版面", workspaceDesc: "控制右側模組按鈕是否顯示，保留常用工作區。",
     models: "模型", modelsKicker: "模型", modelsDesc: "管理服務商、預設模型和模型顯示狀態。", modelsEmpty: "暫無模型資訊。",
     dependencies: "外掛", dependenciesKicker: "擴充", dependenciesDesc: "管理外掛、技能與 MCP。",
-    environment: "環境", environmentKicker: "基礎", environmentDesc: "檢查 Git、entire、giteam 執行依賴。",
+    environment: "儲存", environmentKicker: "基礎", environmentDesc: "查看應用資料與資料庫的佔用空間。",
     api: "服務", apiKicker: "服務", apiDesc: "管理區域網路控制、雲端與私有部署連線。",
     skills: "技能", skillsKicker: "擴充", skillsDesc: "管理已安裝技能，並設定技能市場搜尋能力。",
     updates: "關於", updatesKicker: "應用", updatesDesc: "查看目前版本，並檢查、安裝桌面端更新。",
@@ -233,7 +233,7 @@ const SETTINGS_TEXT_OVERRIDES: Record<Exclude<SettingsLocale, "zh-CN">, Record<S
     save: "儲存", saving: "儲存中...", installFirst: "先安裝", install: "安裝", update: "更新", uninstall: "解除安裝", installing: "安裝中", updating: "更新中", uninstalling: "解除安裝中", checking: "檢查中...", check: "檢查", refresh: "重新整理", installed: "已安裝", missing: "缺少", saveMobileTitle: "儲存行動端控制設定", installDependencyTitle: "先安裝 giteam 依賴", saveToApply: "儲存後生效"
   },
   "en-US": {
-    followSystem: "Follow System", back: "← Settings", sidebarIntro: "Manage interface, sessions, notifications, and runtime by workflow.", general: "General", generalKicker: "Basics", generalDesc: "Adjust display, permissions, and session message behavior.", basics: "Basics", sessionDisplay: "Session Display", workspace: "Workspace", workspaceKicker: "Layout", workspaceDesc: "Choose which right-side workspace modules are visible.", models: "Models", modelsKicker: "Models", modelsDesc: "Manage providers, default models, and model visibility.", modelsEmpty: "No model information yet.", dependencies: "Plugins", dependenciesKicker: "Extensions", dependenciesDesc: "Manage plugins, skills, and MCP.", environment: "Environment", environmentKicker: "Basics", environmentDesc: "Check Git, entire, and giteam runtime dependencies.", api: "Service", apiKicker: "Service", apiDesc: "Manage LAN control, cloud, and private gateway connections.", skills: "Skills", skillsKicker: "Extensions", skillsDesc: "Manage installed skills and Skills marketplace search.", updates: "About", updatesKicker: "App", updatesDesc: "View the current version and check or install desktop updates.", notifications: "Notifications", notificationsKicker: "Alerts", notificationsDesc: "Choose which events send system notifications.", sounds: "Sounds", soundsKicker: "Alerts", soundsDesc: "Control sounds for agent, permission, and error events.", language: "Language", languageDesc: "Choose the interface language; system follows your environment.", autoAccept: "Permission Mode", autoAcceptDesc: "Default permission tier for new sessions; syncs with the composer chip: Ask / Auto / Full access.",
+    followSystem: "Follow System", back: "← Settings", sidebarIntro: "Manage interface, sessions, notifications, and runtime by workflow.", general: "General", generalKicker: "Basics", generalDesc: "Adjust display, permissions, and session message behavior.", basics: "Basics", sessionDisplay: "Session Display", workspace: "Workspace", workspaceKicker: "Layout", workspaceDesc: "Choose which right-side workspace modules are visible.", models: "Models", modelsKicker: "Models", modelsDesc: "Manage providers, default models, and model visibility.", modelsEmpty: "No model information yet.", dependencies: "Plugins", dependenciesKicker: "Extensions", dependenciesDesc: "Manage plugins, skills, and MCP.", environment: "Storage", environmentKicker: "Basics", environmentDesc: "See how much space app data and the library use.", api: "Service", apiKicker: "Service", apiDesc: "Manage LAN control, cloud, and private gateway connections.", skills: "Skills", skillsKicker: "Extensions", skillsDesc: "Manage installed skills and Skills marketplace search.", updates: "About", updatesKicker: "App", updatesDesc: "View the current version and check or install desktop updates.", notifications: "Notifications", notificationsKicker: "Alerts", notificationsDesc: "Choose which events send system notifications.", sounds: "Sounds", soundsKicker: "Alerts", soundsDesc: "Control sounds for agent, permission, and error events.", language: "Language", languageDesc: "Choose the interface language; system follows your environment.", autoAccept: "Permission Mode", autoAcceptDesc: "Default permission tier for new sessions; syncs with the composer chip: Ask / Auto / Full access.",
     permissionDefault: "Ask", permissionAuto: "Auto approve", permissionFull: "Full access",
     permissionFullConfirmTitle: "Enable Full access?", permissionFullConfirmDesc: "Full access lifts workspace path confinement and auto-approves tool permissions. Only use it when you trust subsequent tasks.",
     permissionFullAck: "I understand the risks and want to continue", permissionFullCancel: "Cancel", permissionFullEnable: "Enable Full access", reasoning: "Reasoning Summaries", reasoningDesc: "Show model reasoning summaries in conversations.", shellParts: "Shell Tool Details", shellPartsDesc: "Expand Shell tool call details by default.", editParts: "Edit Tool Details", editPartsDesc: "Expand edit tool call details by default.", progressBar: "Session Progress Bar", progressBarDesc: "Show a progress bar while a session is working.", childAutoOpen: "Auto-open Subtasks", childAutoOpenDesc: "Automatically open a live subtask reading tab in the right panel.", maxToolIterations: "Max Tool Iterations", maxToolIterationsDesc: "Limit tool-calling rounds per task; 0 means unlimited. Applies to newly created sessions.", closeBehavior: "Close Button", closeBehaviorDesc: "What the window close button does: minimize to system tray, quit, or ask each time.", closeBehaviorTray: "Minimize to Tray", closeBehaviorQuit: "Quit", closeBehaviorAsk: "Ask Each Time", navigator: "Overview Rail", navigatorDesc: "A draggable fast-scroll rail on the side of the conversation — click to jump, drag to scrub.", navigatorPreviewCaption: "Live preview", navigatorPosition: "Rail Position", navigatorPositionDesc: "Place the rail on the left or right edge of the content column.", navigatorPosLeft: "Left", navigatorPosRight: "Right", navigatorScope: "Rail Scope", navigatorScopeDesc: "Show only messages you sent, or all messages.", navigatorScopeSent: "Only Mine", navigatorScopeAll: "All Messages", navigatorStyle: "Rail Style", navigatorStyleDesc: "Classic ruler or a sailing ship along a dashed route.", navigatorStyleRail: "Ruler", navigatorStyleSailing: "Sailing", contentProtect: "Content Protect", contentProtectDesc: "After idle time, cover the UI to prevent shoulder surfing. Turn off to disable.", contentProtectEffect: "Protect Effect", contentProtectEffectDesc: "Choose the idle visual protect style.", contentProtectEffectDroplets: "Rain droplets", contentProtectEffectClouds: "Clouds", contentProtectEffectFrost: "Frost", contentProtectIdle: "Protect After", contentProtectIdleDesc: "How long without input before content protect starts.", multiWindow: "Multi-window", multiWindowDesc: "Open multiple session panels side by side; off keeps single-panel behavior.", contentProtectIdle5s: "5 seconds", contentProtectIdle10s: "10 seconds", contentProtectIdle30s: "30 seconds", contentProtectIdle60s: "1 minute", contentProtectIdle120s: "2 minutes", contentProtectIdle300s: "5 minutes", theme: "Theme", themeDesc: "Switch between light and dark themes.", light: "Light", dark: "Dark", uiFont: "Interface Zoom", uiFontDesc: "Scale the entire interface, including text, spacing, and icons.", codeFont: "Code Font Size", codeFontDesc: "Adjust code, terminal, and monospace text size.", fontSizeSection: "Display Size", fontSizeSectionDesc: "Adjust interface zoom and code font size with live preview.", presetCompact: "Compact", presetStandard: "Standard", presetRoomy: "Roomy", resetDefault: "Reset", changes: "Changes", changesDesc: "Show current repository changes.", worktree: "Branch", worktreeDesc: "Show the current branch and branch switcher.", terminal: "Terminal", terminalDesc: "Show the built-in terminal entry.", skillsModuleDesc: "Show the Skills marketplace.", mobileControl: "Local Host", mobileControlReady: "Desktop embeds the same mobile Host as the CLI; configure preferred port, auth, and QR pairing.", mobileControlMissing: "Local Host is embedded in desktop; giteam CLI is optional.", service: "Service", serviceDesc: "Start the Host (Control) service inside the desktop process.", port: "Preferred Port", portDesc: "Preferred bind port; if busy, Host remaps automatically and QR uses the listening port.", listeningPort: "Listening Port", listeningPortDesc: "Port the Host is actually listening on; differs from preferred when remapped.", listeningPortRemapped: "Preferred port was busy; remapped here (QR and connection URL use this port).", publicUrl: "Public URL", publicUrlDesc: "Optional public or LAN-accessible URL. Leave blank to auto-pick a reachable local address.", authMode: "Auth Mode", authModeDesc: "Choose between direct access and pair-code-based authorization.", pairCodeAuth: "Pair Code", validPeriod: "Validity", validPeriodDesc: "Only applies in pair-code mode and controls when the current pair code expires.", currentPairCode: "Current Pair Code", currentPairCodeDesc: "The QR code and manual mobile input both use the current pair code shown here.", connectionAddress: "Connection URL", authCode: "Auth Code", qrConnect: "QR Connection", qrConnectDesc: "Mobile can scan this QR code to fill the service URL and current auth mode.", noAuth: "No Auth", hours24: "24 hours", days7: "7 days", forever: "Never expires", refreshCode: "Refresh Pair Code", copyUrl: "Copy URL", qrDisabled: "Enable the service to generate a QR code", qrWaiting: "Waiting for a reachable address…", agentApi: "Giteam API", agentApiBusy: "Saving and restarting the Giteam service.", agentApiDesc: "Configure the Giteam service port.", apiKey: "API Key", apiKeyConfigured: "Configured; clear the input and save to remove it.", apiKeyDesc: "Optional; AI search falls back to keyword search when unset.", agentNotifications: "Agent Notifications", agentNotificationsDesc: "Notify when the agent finishes or needs attention.", permissionNotifications: "Permission Notifications", permissionNotificationsDesc: "Notify when a permission request appears.", errorNotifications: "Error Notifications", errorNotificationsDesc: "Notify when an error occurs.", agentSound: "Agent Sound", agentSoundDesc: "Play a sound when the agent finishes or changes state.", permissionSound: "Permission Sound", permissionSoundDesc: "Play a sound when permission is requested.", errorSound: "Error Sound", errorSoundDesc: "Play a sound when an error occurs.", startupCheck: "Check for Updates on Startup", startupCheckDesc: "Automatically check for a new app version after launch.", autoInstall: "Automatic Updates", autoInstallDesc: "When a new version is found, download, install, and restart without asking.", checkNow: "Check for Updates", checkNowDesc: "Query GitHub Releases for a newer version now.", currentVersion: "Current Version", currentVersionDesc: "The app version running on this machine.", updateAvailable: "Update Available", updateAvailableDesc: "Download and install, then restart the app.", installUpdate: "Download & Install", upToDate: "You are up to date", downloading: "Downloading", restartToUpdate: "Restart to finish update", updateUnsupported: "In-app updates are unavailable here", updateUnsupportedDesc: "Use the desktop installer build to enable automatic updates.", updateNotes: "What's New", updateNotesEmpty: "No release notes were provided for this version.", updateFromTo: "Version", reviewWhatsNew: "Review What's New", reviewWhatsNewDesc: "Reopen the release notes for the current version", review: "View", whatsNewLoadingLabel: "Loading…", save: "Save", saving: "Saving...", installFirst: "Install first", install: "Install", update: "Update", uninstall: "Uninstall", installing: "Installing", updating: "Updating", uninstalling: "Uninstalling", checking: "Checking...", check: "Check", refresh: "Refresh", installed: "Installed", missing: "Missing", saveMobileTitle: "Save mobile control settings", installDependencyTitle: "Install giteam dependency first", saveToApply: "Save to apply"
@@ -823,6 +823,120 @@ export type PluginsSettingsSectionProps = {
     "dependencies" | "install" | "update" | "installing" | "updating" | "installed" | "missing"
   >;
 };
+
+/** 存储总览行（设置「存储」模块，数据来自 library_storage_overview；参考图同款行式布局）。 */
+type StorageRow = { title: string; subtitle: string; value?: string; action?: React.ReactNode };
+
+function StorageSection() {
+  const [overview, setOverview] = useState<{
+    libraryRoot: string; activeCount: number; activeBytes: number;
+    trashCount: number; trashBytes: number; appDataRoot: string; appDataBytes: number;
+  } | null>(null);
+  const [error, setError] = useState("");
+  const [purging, setPurging] = useState(false);
+  const load = useCallback(async () => {
+    try {
+      const result = await invoke<{
+        library_root: string; active_count: number; active_bytes: number;
+        trash_count: number; trash_bytes: number; app_data_root: string; app_data_bytes: number;
+      }>("library_storage_overview");
+      setOverview({
+        libraryRoot: result.library_root, activeCount: result.active_count, activeBytes: result.active_bytes,
+        trashCount: result.trash_count, trashBytes: result.trash_bytes, appDataRoot: result.app_data_root, appDataBytes: result.app_data_bytes,
+      });
+      setError("");
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const formatBytes = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+    return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  };
+  const pathTail = (p: string) => p.split("/").filter(Boolean).slice(-2).join("/");
+
+  const purgeTrash = async () => {
+    if (!overview?.trashCount || purging) return;
+    if (!window.confirm(`彻底删除回收站里的 ${overview.trashCount} 项？此操作不可撤销。`)) return;
+    setPurging(true);
+    try {
+      await invoke("library_trash_empty");
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPurging(false);
+    }
+  };
+  const showInFinder = (p: string) => {
+    void invoke("open_local_path", { path: p }).catch((e) => setError(String(e)));
+  };
+
+  const rows: StorageRow[] = overview ? [
+    {
+      title: "应用数据",
+      subtitle: `${pathTail(overview.appDataRoot)} · 会话、记忆、索引等运行数据`,
+      value: formatBytes(overview.appDataBytes),
+      action: (
+        <button type="button" onClick={() => showInFinder(overview.appDataRoot)} className="shrink-0 rounded-md px-2 py-1 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground">
+          打开目录
+        </button>
+      ),
+    },
+    {
+      title: "资料库",
+      subtitle: `${pathTail(overview.libraryRoot)} · ${overview.activeCount} 个文件`,
+      value: formatBytes(overview.activeBytes),
+      action: (
+        <button type="button" onClick={() => showInFinder(overview.libraryRoot)} className="shrink-0 rounded-md px-2 py-1 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground">
+          打开目录
+        </button>
+      ),
+    },
+    {
+      title: "资料库回收站",
+      subtitle: `${overview.trashCount} 项 · ${formatBytes(overview.trashBytes)}；放回回收站 30 天后自动彻底删除`,
+      action: overview.trashCount > 0 ? (
+        <button
+          type="button"
+          disabled={purging}
+          onClick={() => void purgeTrash()}
+          className="shrink-0 rounded-md border border-border/70 px-2.5 py-1 text-[12px] text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
+        >
+          {purging ? "清空中…" : "清空回收站"}
+        </button>
+      ) : undefined,
+    },
+  ] : [];
+
+  if (error && !overview) {
+    return <div className="rounded-lg border border-destructive px-3 py-2 text-[12px] text-destructive">{error}</div>;
+  }
+  if (!overview) {
+    return <div className="py-6 text-center text-[12px] text-muted-foreground">正在统计存储占用…</div>;
+  }
+  return (
+    <div className="space-y-3">
+      {error ? <div className="rounded-lg border border-destructive px-3 py-2 text-[12px] text-destructive">{error}</div> : null}
+      <ul className="divide-y divide-border/60 overflow-hidden rounded-2xl border border-black/[0.08] bg-card shadow-[var(--gt-elev-card)] dark:border-border/80 dark:shadow-none">
+        {rows.map((row) => (
+          <li key={row.title} className="flex items-center gap-3 px-4 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold text-foreground">{row.title}</div>
+              <div className="mt-0.5 truncate text-[12px] text-muted-foreground">{row.subtitle}</div>
+            </div>
+            {row.action}
+            {row.value ? <span className="shrink-0 text-sm tabular-nums text-foreground">{row.value}</span> : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 function RuntimePluginsCard(props: PluginsSettingsSectionProps) {
   const deps = props.pluginDeps;
@@ -2050,7 +2164,11 @@ function InstalledPluginsList({
               data-installed-target-id={entry.id}
               aria-current={selected ? "true" : undefined}
               initial={highlighted ? { opacity: 0.2, x: 24 } : false}
-              animate={highlighted ? { opacity: 1, x: 0 } : undefined}
+              // animate 目标必须常驻：高亮结束后仍收敛到不透明终态。
+              // 回归：animate 条件变 undefined 后 framer 保留当前值，若动画
+              // 中途被 rAF 冻结打断（如安装后切走窗口），条目会永久停在
+              // 半透明中间态（灰字、淡图标、残留高亮底色）。
+              animate={{ opacity: 1, x: 0 }}
               transition={{ duration: 0.3, ease: "easeOut" }}
               className={cn(
                 "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-foreground/90 transition-colors hover:bg-muted/60",
@@ -2710,12 +2828,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
       { title: text.permissionSound, description: text.permissionSoundDesc, action: <SwitchControl checked={props.generalSettings.soundsPermissions} onChange={(checked) => updateGeneral({ soundsPermissions: checked })} /> },
       { title: text.errorSound, description: text.errorSoundDesc, action: <SwitchControl checked={props.generalSettings.soundsErrors} onChange={(checked) => updateGeneral({ soundsErrors: checked })} /> }
     ];
-    const environmentDeps: RuntimeDependencyStatus[] = [
-      props.runtimeStatus.git,
-      props.runtimeStatus.entire,
-      props.runtimeStatus.giteam
-    ].filter((dep): dep is RuntimeDependencyStatus => Boolean(dep));
-    const environmentBusy = props.runtimeChecking || Boolean(props.installingDep);
     const updateBusy =
       props.appUpdateState.status === "checking" ||
       props.appUpdateState.status === "downloading";
@@ -3083,24 +3195,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
         kicker: text.environmentKicker,
         title: text.environment,
         description: text.environmentDesc,
-        content: (
-          <RuntimePluginsCard
-            repoPath={props.repoPath}
-            dependenciesTitle={text.dependencies}
-            dependenciesDesc={text.dependenciesDesc}
-            installLabel={text.install}
-            runtimeHeaderActionText={text.updating}
-            pluginDeps={environmentDeps}
-            runtimeBusy={environmentBusy}
-            checkingDeps={props.checkingDeps}
-            installingDep={props.installingDep}
-            installingElapsed={props.installingElapsed}
-            runtimeJob={props.runtimeJob}
-            onOpenRuntimeSetup={props.onOpenRuntimeSetup}
-            onRunDependencyAction={props.onRunDependencyAction}
-            text={text}
-          />
-        )
+        content: <StorageSection />
       }
     ] satisfies SettingsSection[];
   }, [props]);

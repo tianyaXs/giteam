@@ -5,6 +5,7 @@ mod environment;
 mod events;
 pub mod home_messages;
 mod interactions;
+pub mod library;
 mod managed_bins;
 mod mcp;
 mod messages;
@@ -80,12 +81,12 @@ pub use messages::{
 };
 pub use os_controller::{OsActionResult, OsController, SharedOsController};
 pub use plugins::{
-    install_marketplace_plugin, install_plugin_from_git,
-    list_plugin_marketplace_groups, plugin_detail, read_plugin_icon_data_url,
-    read_plugin_icon_with_fallback, remove_giteam_plugin, set_agent_skill_enabled,
-    set_giteam_plugin_enabled, set_plugin_hooks_trusted, GitClonePluginResult,
-    PluginCatalogEntry, PluginDetail, PluginHookItem, PluginKind, PluginMarketplaceGroup,
-    PluginMcpServer, PluginSkillItem,
+    collect_skill_frontmatters, enabled_plugins, install_marketplace_plugin,
+    install_plugin_from_git, list_plugin_marketplace_groups, plugin_detail,
+    read_plugin_icon_data_url, read_plugin_icon_with_fallback, remove_giteam_plugin,
+    set_agent_skill_enabled, set_giteam_plugin_enabled, set_plugin_hooks_trusted,
+    EnabledPlugin, GitClonePluginResult, PluginCatalogEntry, PluginDetail, PluginHookItem,
+    PluginKind, PluginMarketplaceGroup, PluginMcpServer, PluginSkillItem,
 };
 pub use prompt::{default_system_prompt, system_assistant_system_prompt};
 pub use proactive::{

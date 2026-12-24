@@ -10,9 +10,9 @@ import {
 import gsap from "gsap";
 import { Settings, Smartphone } from "lucide-react";
 import { IS_TAURI } from "../../lib/platform";
-import { ChatBubbleIcon, MemoryOrbitIcon, PluginsIcon, StatsBarsIcon, TasksCalendarIcon } from "../icons";
+import { ChatBubbleIcon, LibraryShelfIcon, MemoryOrbitIcon, PluginsIcon, StatsBarsIcon, TasksCalendarIcon } from "../icons";
 
-export type GiteamNavId = "home" | "tasks" | "memory" | "plugins" | "stats" | "settings";
+export type GiteamNavId = "home" | "tasks" | "memory" | "library" | "plugins" | "stats" | "settings";
 
 export type GiteamFluidNavProps = {
   /** 当前选中项；传 `null` 表示无选中（例如仓库首页展开中）。 */
@@ -38,6 +38,7 @@ const BASE_ITEMS: NavItem[] = [
   { id: "home", label: "对话", shortcut: "⌘1", icon: ChatBubbleIcon },
   { id: "tasks", label: "任务", shortcut: "⌘2", icon: TasksCalendarIcon },
   { id: "memory", label: "记忆", shortcut: "⌘3", icon: MemoryOrbitIcon },
+  { id: "library", label: "资料", shortcut: "⌘7", icon: LibraryShelfIcon },
   { id: "plugins", label: "插件", shortcut: "⌘4", icon: PluginsIcon },
   { id: "stats", label: "统计", shortcut: "⌘6", icon: StatsBarsIcon },
   { id: "settings", label: "设置", shortcut: "⌘5", icon: Settings },
@@ -405,7 +406,8 @@ export function GiteamFluidNav({
             // 输入框/下拉内不抢 ⌘1–⌘5，避免设置页填参时误切到「对话」
             const target = event.target as HTMLElement | null;
             if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
-            const index = Number(event.key) - 1;
+            // 按 shortcut 标注查项（索引直减会与 ⌘5/⌘6 标注错位）
+            const index = items.findIndex((item) => item.shortcut === `⌘${event.key}`);
             if (index >= 0 && index < items.length) {
               event.preventDefault();
               buttonRefs.current[index]?.focus();

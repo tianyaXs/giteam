@@ -136,16 +136,19 @@ impl RuntimeContextProjection {
 }
 
 /// 组装当次动态段正文（不含用户正文）。
-/// 顺序固定：sandbox → digest → extra（慢变策略靠前，利于前缀缓存）。
+/// 顺序固定：sandbox → digest → plugin_change → extra（慢变策略靠前，利于前缀缓存）。
+/// `plugin_change`：会话开始后已启用插件的变更说明；无变更轮传 None。
 #[must_use]
 pub fn build_runtime_snapshot(
     sandbox_policy: Option<String>,
     digest: Option<String>,
+    plugin_change: Option<&str>,
     extra: Option<&str>,
 ) -> String {
     let parts: Vec<String> = sandbox_policy
         .into_iter()
         .chain(digest)
+        .chain(plugin_change.map(str::to_string))
         .chain(extra.map(str::to_string))
         .filter(|part| !part.trim().is_empty())
         .collect();
@@ -223,6 +226,7 @@ mod tests {
         let text = build_runtime_snapshot(
             Some("SANDBOX".into()),
             Some("DIGEST".into()),
+            None,
             Some("POLICY"),
         );
         let sandbox = text.find("SANDBOX").unwrap();

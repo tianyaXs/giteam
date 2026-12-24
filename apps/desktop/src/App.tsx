@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import QRCode from "qrcode";
 import type { CSSProperties, ReactNode, RefObject } from "react";
 import { Component, Fragment, lazy, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, Profiler } from "react";
@@ -14,6 +14,7 @@ import {
   type RightPaneTab,
 } from "./components/common/AppChromeIcons";
 import { GitChangesPanel } from "./components/git/GitChangesPanel";
+import { FilePreviewPanel } from "./components/git/FilePreviewPanel";
 import { GitTreeTopologyPanel } from "./components/git/GitTreeTopologyPanel";
 import {
   CloseIcon,
@@ -37,10 +38,11 @@ import {
 } from "./components/agent/AgentChatFrame";
 import { AutomationView } from "./components/automation/AutomationView";
 import { StatsView } from "./components/stats/StatsView";
+import { LibraryView, type LibraryHandoffPayload } from "./components/library/LibraryView";
 import { AgentComposerPanel } from "./components/agent/AgentComposerPanel";
 import { AgentMessageStream } from "./components/agent/AgentMessageStream";
 import { ChildSessionPanel, type ChildSessionPanelState } from "./components/agent/ChildSessionPanel";
-import type { TurnManifestEntry, TurnModifiedFile } from "./components/agent/TurnDiffViewer";
+import { TurnDiffViewer, type TurnManifestEntry, type TurnModifiedFile } from "./components/agent/TurnDiffViewer";
 import { BrowserPanel } from "./components/agent/BrowserPanel";
 import { AssetGraphPanel } from "./components/agent/AssetGraphPanel";
 import {
@@ -901,6 +903,7 @@ function scanAgentSessionUsage(session: AgentChatSession | null): {
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_QUESTIONS: QuestionRequest[] = [];
 const EMPTY_AGENT_ATTACHMENTS: AgentAttachment[] = [];
+const EMPTY_GRAPH_CONTEXT_REFS: GraphContextRef[] = [];
 
 /** keyed 引用缓存：deps 全等（引用比较）时复用上次结果。view 构造每轮对所有面板调用，
  * 未变面板必须拿到同引用，否则 view 快照比对失败 → 非聚焦面板被迫全量重渲染。 */
@@ -1075,6 +1078,18 @@ const TITLEBAR_LEFT_TOGGLE_X = 108;
 // 顶部条（单面板标题带 / 多面板最左面板头）给 fixed 开关按钮预留的标题起点（editor 内 px）：
 // 按钮区占窗口 x108~172（=editor 内 24~88），起点 112 留出 24px 呼吸，标题不再被按钮压住开头。
 const AGENT_HEADER_TOGGLE_RESERVED = 112;
+// 面板紧凑渲染模式（compact）宽度阈值：面板实际宽度低于此值即整体切换到紧凑形态
+// （正文贴边、概览标尺/进度轨让位、Lenis 只挂聚焦面板）。判定基准是面板宽度而非
+// 面板数量——两个宽面板不该紧凑，单个窄面板必须紧凑（VS Code 式模式切换语义）。
+// 与 composer 容器查询断点（520/460/360）形成渐进层级：compact 先贴边，composer 再图标化。
+const COMPACT_PANEL_MIN_WIDTH = 560;
+// 面板 tab 模式阈值：所有面板都窄于此宽度时，并排失去可读性（消息流塌成逐字竖排），
+// 多面板布局整体退化为「tab 条 + 单面板」（VS Code 编辑器组语义）——数据层列布局
+// 不动，仅渲染退化；拖宽窗口或关面板到 1 个即退出，并排自动恢复。
+const COMPACT_PANEL_TAB_WIDTH = 420;
+// 与 Workbench 扫动同款曲线（对齐 --gt-sidebar-motion-ease）：标题让位 padding 与
+// editor 让位 margin 必须同曲线同步渐变，标题起点才全程恒在按钮右侧（见下方使用点）。
+const SIDEBAR_SWEEP_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 const DRAG_REGION_INTERACTIVE_SELECTOR = [
   "a",
   "button",
@@ -1334,6 +1349,7 @@ function agentSummaryToChatSummary(summary: AgentSessionSummary): ChatSessionSum
     title: String(summary.title || "").trim() || `Session ${summary.sessionId.slice(0, 8)}`,
     createdAt: updatedAt,
     updatedAt,
+    ...(String(summary.repoPath || "").trim() ? { repoPath: String(summary.repoPath).trim() } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(parentId ? { parentId } : {}),
@@ -1684,6 +1700,8 @@ type AgentPaneStreamActions = {
   onOpenTaskSession: (sessionId: string, titleHint?: string, seedUserPrompt?: string) => void;
   onOpenToolFile: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl: (url: string) => void;
+  /** giteam:// 引用点击（资料模块 file/ 链接跳资料视图）；openLibraryRefLink 稳定引用。 */
+  onOpenRefLink: (href: string) => void;
   onPreviewImageGroup: (images: Array<{ uri: string; filename?: string }>, index: number) => void;
   onCopyAttachmentUri: (uri: string) => void;
 };
@@ -1845,6 +1863,7 @@ function AgentPane(props: AgentPaneProps) {
               onOpenLocalDirectory={openers.onOpenLocalDirectory}
               onOpenToolFile={streamActions.onOpenToolFile}
               onOpenBrowserUrl={streamActions.onOpenBrowserUrl}
+              onOpenRefLink={streamActions.onOpenRefLink}
               onPreviewImageGroup={streamActions.onPreviewImageGroup}
               onCopyAttachmentUri={streamActions.onCopyAttachmentUri}
               onOpenAttachment={openers.onOpenAttachment}
@@ -1985,7 +2004,6 @@ export function App() {
   const [selectedWorktreeContent, setSelectedWorktreeContent] = useState<GitWorktreeFileContent>(EMPTY_WORKTREE_FILE_CONTENT);
   const [selectedWorktreeLine, setSelectedWorktreeLine] = useState<number | undefined>(undefined);
   const [selectedWorktreeViewMode, setSelectedWorktreeViewMode] = useState<"auto" | "editor" | "diff">("auto");
-  const [selectedAttachmentPreviewPath, setSelectedAttachmentPreviewPath] = useState("");
   const [expandedWorktreeDirs, setExpandedWorktreeDirs] = useState<string[]>([]);
   const [topologySelectionId, setTopologySelectionId] = useState("");
   const [topologyZoom, setTopologyZoom] = useState(1);
@@ -2039,7 +2057,29 @@ export function App() {
   useEffect(() => {
     setVisitedRightTabs((prev) => (prev.has(rightPaneTab) ? prev : new Set(prev).add(rightPaneTab)));
   }, [rightPaneTab]);
-  const [mainMode, setMainMode] = useState<"home" | "agent" | "automation" | "memory" | "plugins" | "stats" | "settings">("home");
+  const [mainMode, setMainMode] = useState<"home" | "agent" | "automation" | "memory" | "library" | "plugins" | "stats" | "settings">("home");
+  // giteam://file/ 跳转焦点（库内相对路径）；LibraryView 消费后高亮/提示。
+  const [libraryFocusPath, setLibraryFocusPath] = useState("");
+  /** `giteam://file/<rel>` 链接 → 跳资料视图并高亮（未命中由视图提示，资料模块 §6.4）。
+   *  useCallback 空依赖 + 定义于组件顶部：消息流编辑器 JSX 求值早于函数声明区（TDZ），
+   *  且 AgentMessageStream 的 memo 生效前提是回调引用稳定。 */
+  const openLibraryRefLink = useCallback((href: string) => {
+    if (!href.startsWith("giteam://file/")) return;
+    const rel = href
+      .slice("giteam://file/".length)
+      .split("/")
+      .map((segment) => {
+        try {
+          return decodeURIComponent(segment);
+        } catch {
+          return segment;
+        }
+      })
+      .join("/");
+    setLibraryFocusPath(rel);
+    setNavView("library");
+    setMainMode("library");
+  }, []);
   // 重内容浮层（记忆/插件/统计）懒保活：首次进入后常驻挂载，切走仅隐藏——
   // 避免每次点开都重扫数据 + 重建 Sigma/recharts 场景（与 home/agent 保活同思路）。
   const [visitedMainModes, setVisitedMainModes] = useState<Set<string>>(new Set());
@@ -2072,6 +2112,9 @@ export function App() {
     const timer = window.setTimeout(() => setSidebarInstant(false), 400);
     return () => window.clearTimeout(timer);
   }, [sidebarInstant]);
+  // 系统减弱动态：侧栏几何走瞬变通道（Workbench instantShell），标题让位 padding
+  // 同样直写不渐变（两处同帧才无重叠拍）。
+  const reduceMotion = useReducedMotion();
   // ── 首次使用「认识你」流程 ──
   // 状态仓集中管理 phase/sessionId/homePath；ref 同帧镜像供事件闭包读取。
   const onboardingFlow = useOnboardingFlow();
@@ -2138,6 +2181,20 @@ export function App() {
   // 侧栏展开/收起动作，与其他模块的整页悬浮完全一致；手动开关不走延迟，立即落位扫动。
   const sidebarIntentCollapsed = !conversationChrome || !leftDrawerOpen;
   const [sidebarLayoutCollapsed, setSidebarLayoutCollapsed] = useState(sidebarIntentCollapsed);
+  // 手动开关的落位必须在 render 期同步对账（React adjusting-state-during-render，
+  // 与上方 prevMainModeForInstant 同款）：若留给下方 passive effect 异步一拍，
+  // settled 会假闪 false 一轮——agentEditor 的「落位前隐藏+浮入」单元被手动开关
+  // 误触发，animate 目标两拍抖动（opacity 半途折返、x 被拽到 keyframes 起点 24
+  // 再滑回）=多面板瞬变下动作后的「回弹感」。模式切换的 intent 变化仍走 effect
+  // 延迟落位（等旧页淡出），settled 假闪在那里是设计语义。
+  const prevIntentForLayoutRef = useRef(sidebarIntentCollapsed);
+  const prevModeForLayoutSyncRef = useRef(mainMode);
+  if (prevModeForLayoutSyncRef.current !== mainMode) {
+    prevModeForLayoutSyncRef.current = mainMode;
+  } else if (prevIntentForLayoutRef.current !== sidebarIntentCollapsed) {
+    prevIntentForLayoutRef.current = sidebarIntentCollapsed;
+    setSidebarLayoutCollapsed(sidebarIntentCollapsed);
+  }
   const prevModeForLayoutRef = useRef(mainMode);
   useEffect(() => {
     const modeChanged = prevModeForLayoutRef.current !== mainMode;
@@ -2160,6 +2217,21 @@ export function App() {
   // 被内容区渐进覆盖/掀开。模式切换与手动开关走同一套扫动动画，无需特殊通道。
   const [browserPaneUrl, setBrowserPaneUrl] = useState("");
   const [childSessionPane, setChildSessionPane] = useState<{ sessionId: string; title: string } | null>(null);
+  /** 文件预览页签（事件驱动派生，同 childSession 模式）：点附件卡/工具文件打开。
+   *  独立于 git 面板状态——变更/审查页签不再被附件预览寄宿/洗状态。 */
+  const [rightFilePreviewPane, setRightFilePreviewPane] = useState<{
+    path: string;
+    label: string;
+    content: GitWorktreeFileContent;
+    officeRestoreCount: number;
+  } | null>(null);
+  /** 回合改动页签（事件驱动派生，同 filePreview 模式）：点消息流回合汇总卡片打开。
+   *  独立页签——回合 diff 不再整面板寄宿「变更」，变更列表与查看器同屏并存。 */
+  const [rightTurnDiffPane, setRightTurnDiffPane] = useState<{
+    files: TurnModifiedFile[];
+    label: string;
+    initialPath?: string;
+  } | null>(null);
   /** 事件回调闭包读实时设置，避免为了该开关重订阅事件流。 */
   const autoOpenChildSessionPaneRef = useRef(true);
   const [rightOptionalTabs, setRightOptionalTabs] = useState<OptionalRightPaneTab[]>([]);
@@ -2169,13 +2241,18 @@ export function App() {
         .filter((tab) => tab !== "assetGraph" && tab !== "skills")
         // 页签条按规范顺序排列，不随打开先后漂移（审查固定在终端上方）。
         .sort((a, b) => RIGHT_PANE_TAB_ORDER.indexOf(a) - RIGHT_PANE_TAB_ORDER.indexOf(b));
+      // 终端虽是锚定页签（不可关闭、他签关闭后的回落目标），但页签条只显示
+      // 「已打开」的页签：没开过终端时不占位（空态选择器/派生页签直达）。
+      const terminalOpen = visitedRightTabs.has(PINNED_RIGHT_PANE_TAB) || rightPaneTab === PINNED_RIGHT_PANE_TAB;
       return [
-        PINNED_RIGHT_PANE_TAB,
+        ...(terminalOpen ? [PINNED_RIGHT_PANE_TAB as RightPaneTab] : []),
         ...optional,
-        ...(childSessionPane ? ["childSession" as RightPaneTab] : [])
+        ...(childSessionPane ? ["childSession" as RightPaneTab] : []),
+        ...(rightFilePreviewPane ? ["filePreview" as RightPaneTab] : []),
+        ...(rightTurnDiffPane ? ["turnDiff" as RightPaneTab] : [])
       ];
     },
-    [rightOptionalTabs, childSessionPane]
+    [rightOptionalTabs, childSessionPane, rightFilePreviewPane, rightTurnDiffPane, visitedRightTabs, rightPaneTab]
   );
   const { rightModuleVisibility, setRightModuleVisibility, toggleRightModuleVisibility } = useRightModuleVisibility(rightPaneTab, setRightPaneTab);
   const [commitMessage, setCommitMessage] = useState("");
@@ -2386,6 +2463,8 @@ export function App() {
   const [agentPromptInput, setAgentPromptInput] = useState("");
   const [agentImageAttachments, setAgentImageAttachments] = useState<AgentAttachment[]>([]);
   const [agentGraphContextRefs, setAgentGraphContextRefs] = useState<GraphContextRef[]>([]);
+  /** 面板级 `@`/图谱引用 chip（键与 agentPromptInputBySession 一致："" = 新建草稿；聚焦面板同步镜像到全局单例）。 */
+  const [agentGraphContextRefsBySession, setAgentGraphContextRefsBySession] = useState<Record<string, GraphContextRef[]>>({});
   const [agentAttachmentMenuOpen, setAgentAttachmentMenuOpen] = useState(false);
   const [agentDefinitions, setAgentDefinitions] = useState<AgentDefinition[]>([]);
   const [agentDefinitionsLoading, setAgentDefinitionsLoading] = useState(false);
@@ -2495,6 +2574,8 @@ export function App() {
   const sidebarSystemSessionsRequestSeqRef = useRef(0);
   /** 系统数据目录（~/.giteam）：系统会话 = repoPath 在此目录之下。空 = 未就绪不判定。 */
   const systemDataDirRef = useRef("");
+  /** 资料库根（首次「交给 Agent」投递时缓存）：库根会话也归侧栏系统分组，不注册为项目。 */
+  const libraryRootRef = useRef("");
   /**
    * 子会话轻量阅读页签（右栏 childSession tab）。
    * 打开时主会话状态（列表/选中/流式）完全不动；同一时间只显示一个子会话。
@@ -2591,9 +2672,13 @@ export function App() {
   const handleCiteGraphNode = useCallback((ref: GraphContextRef) => {
     setNavView("home");
     setMainMode("agent");
-    setAgentGraphContextRefs((prev) => {
-      if (prev.some((item) => item.nodeId === ref.nodeId)) return prev;
-      return [...prev, ref];
+    const sid = activeAgentSessionIdRef.current.trim();
+    setAgentGraphContextRefsBySession((prev) => {
+      const current = prev[sid] ?? EMPTY_GRAPH_CONTEXT_REFS;
+      if (current.some((item) => item.nodeId === ref.nodeId)) return prev;
+      const next = { ...prev, [sid]: [...current, ref] };
+      setAgentGraphContextRefs(next[sid]);
+      return next;
     });
     requestAnimationFrame(() => agentInputRef.current?.focus({ preventScroll: true }));
   }, []);
@@ -2624,11 +2709,7 @@ export function App() {
   const agentLoadGateRef = useRef<AgentSessionLoadGate | null>(null);
   if (!agentLoadGateRef.current) agentLoadGateRef.current = new AgentSessionLoadGate();
   const agentLoadGate = agentLoadGateRef.current;
-  /** office 可回退版本数（后端实际栈深，按钮显隐以此为准）。 */
-  const [officeRestoreCount, setOfficeRestoreCount] = useState(0);
   /** 回合级 git 变更文件（bash 间接写入也覆盖），按会话暂存，完成时展示在消息末尾。 */
-  /** 右侧栏改动查看器数据：点击会话里的回合汇总卡片头部时设置（label 区分轮次，如「第 3 轮改动」）。 */
-  const [turnDiffPanel, setTurnDiffPanel] = useState<{ files: TurnModifiedFile[]; label: string; initialPath?: string } | null>(null);
   /** run manifest 结果按「轮次序号」持久关联：每轮的完整快照 diff 不随新一轮覆盖——
    * 该轮发送时的基线快照 → 该轮结束时的快照，历史轮也能展示全文件对比。 */
   const [turnManifestBySession, setTurnManifestBySession] = useState<
@@ -2833,8 +2914,7 @@ export function App() {
     }
   }
 
-  function setAgentDraftText(text: string, options?: { focus?: boolean; sessionId?: string }) {
-    captureAgentPromptHistoryDraft(text);
+  function setAgentDraftText(text: string, options?: { focus?: boolean; sessionId?: string }) {    captureAgentPromptHistoryDraft(text);
     const sid = (options?.sessionId ?? activeAgentSessionIdRef.current).trim();
     // 键控镜像恒写（每面板草稿真相）；单例镜像跟随「最后输入的面板」——slash 建议、
     // 快捷键等全局消费点只认它，由 slashOwnerRef 标注归属面板。
@@ -3027,7 +3107,6 @@ export function App() {
   const repoPathRef = useRef(repoPath);
   const gitPanePathRef = useRef(gitPanePath);
   const selectedWorktreeFileRef = useRef(selectedWorktreeFile);
-  const selectedAttachmentPreviewPathRef = useRef(selectedAttachmentPreviewPath);
   const rightPaneTabRef = useRef(rightPaneTab);
   const gitAutoRefreshBlockedRef = useRef(false);
   const gitAutoRefreshTimerRef = useRef<number | null>(null);
@@ -3189,14 +3268,14 @@ export function App() {
     [worktreePatchStreamEntries]
   );
   const standaloneRightFileTab = useMemo(() => {
+    // 文件预览已有专属页签（tab 条直显文件名），changes 内打开的工作区文件仍走文件胶囊。
     const changesLike = rightPaneTab === "changes" || rightPaneTab === "review";
-    if (turnDiffPanel && changesLike) return { label: turnDiffPanel.label, ext: "DIFF" };
     if (!changesLike || selectedWorktreeViewMode === "auto" || !selectedWorktreeFile) return null;
     const parts = selectedWorktreeFile.split("/").filter(Boolean);
     const label = parts[parts.length - 1] || selectedWorktreeFile;
     const ext = label.includes(".") ? (label.split(".").pop() || "").toUpperCase() : "FILE";
     return { label, ext };
-  }, [rightPaneTab, selectedWorktreeFile, selectedWorktreeViewMode, turnDiffPanel]);
+  }, [rightPaneTab, selectedWorktreeFile, selectedWorktreeViewMode]);
   const discardAllCount = useMemo(
     () => getDiscardableWorktreeEntryCount(worktreeOverview.entries),
     [worktreeOverview.entries]
@@ -3227,6 +3306,22 @@ export function App() {
   useEffect(() => {
     sidebarAgentSessionsByRepoRef.current = sidebarAgentSessionsByRepo;
   }, [sidebarAgentSessionsByRepo]);
+
+  /** `@` 面板「会话」候选：合并各仓库侧栏主会话 + 系统会话，按 id 去重。 */
+  const mentionSessionCandidates = useMemo(() => {
+    const byId = new Map<string, { id: string; title: string; updatedAt: number; repoPath?: string }>();
+    for (const [repoPath, sessions] of Object.entries(sidebarAgentSessionsByRepo)) {
+      for (const session of sessions) {
+        if (session.sessionKind === "subagent" || byId.has(session.id)) continue;
+        byId.set(session.id, { id: session.id, title: session.title, updatedAt: session.updatedAt, repoPath });
+      }
+    }
+    for (const session of sidebarSystemSessions) {
+      if (byId.has(session.id)) continue;
+      byId.set(session.id, { id: session.id, title: session.title, updatedAt: session.updatedAt });
+    }
+    return Array.from(byId.values());
+  }, [sidebarAgentSessionsByRepo, sidebarSystemSessions]);
 
   useEffect(() => {
     reposRef.current = repos;
@@ -3300,10 +3395,9 @@ export function App() {
     repoPathRef.current = repoPath;
     gitPanePathRef.current = gitPanePath;
     selectedWorktreeFileRef.current = selectedWorktreeFile;
-    selectedAttachmentPreviewPathRef.current = selectedAttachmentPreviewPath;
     rightPaneTabRef.current = rightPaneTab;
     gitAutoRefreshBlockedRef.current = busy || committing || pushing || discardingAll || !!discardingFile || !!stagingFile || !!unstagingFile;
-  }, [repoPath, gitPanePath, selectedWorktreeFile, selectedAttachmentPreviewPath, rightPaneTab, busy, committing, pushing, discardingAll, discardingFile, stagingFile, unstagingFile]);
+  }, [repoPath, gitPanePath, selectedWorktreeFile, rightPaneTab, busy, committing, pushing, discardingAll, discardingFile, stagingFile, unstagingFile]);
 
   useEffect(() => {
     if (!agentSkillsVisible) return;
@@ -4332,6 +4426,12 @@ export function App() {
       if (IS_TAURI) {
         void invoke("hide_all_browser").catch(() => {});
       }
+    } else if (id === "library") {
+      setMainMode("library");
+      setRightDrawerOpen(false);
+      if (IS_TAURI) {
+        void invoke("hide_all_browser").catch(() => {});
+      }
     } else if (id === "settings") {
       // 已在设置内再点设置：只保持设置，不经 leave/重进，避免闪回对话选中态
       if (mainMode === "settings") {
@@ -4379,6 +4479,7 @@ export function App() {
       title: session.title || "未命名会话",
       createdAt: session.updatedAtMs,
       updatedAt: session.updatedAtMs,
+      repoPath: session.repoPath,
       provider: session.provider,
       model: session.model,
       sessionKind: session.sessionKind,
@@ -4638,10 +4739,13 @@ export function App() {
     const currentPath = normalizeWorkspacePath(repoPath);
     const sameWorkspace =
       !eventRepoPath || !currentPath || normalizeWorkspacePath(eventRepoPath) === currentPath;
-    const targetRepo =
-      (eventRepoPath
-        ? repos.find((repo) => normalizeWorkspacePath(repo.path) === normalizeWorkspacePath(eventRepoPath))
-        : null) || selectedRepo;
+    // 归属判定以事件 repoPath 为准：解析不到对应项目（库根投递会话/已删项目残留）
+    // 时绝不回落 selectedRepo——回落会把异工作区会话 upsert 进当前项目侧栏列表
+    // （任务结束后 refreshSidebarRepoSessions 又按 repoPath 洗掉 = 「闪现又消失」）。
+    // 这类会话归属系统分组（refreshSidebarSystemSessions 管理侧栏行），此处直接跳过。
+    const targetRepo = eventRepoPath
+      ? (repos.find((repo) => normalizeWorkspacePath(repo.path) === normalizeWorkspacePath(eventRepoPath)) || null)
+      : selectedRepo;
     appendAgentDebugLog(
       `session.remote.sync sid=${sid} reason=${opts?.reason || "event"} sameWorkspace=${sameWorkspace ? 1 : 0}`
     );
@@ -5310,15 +5414,18 @@ export function App() {
       const listed = await agentClient.listSessions();
       if (sidebarSystemSessionsRequestSeqRef.current !== seq) return;
       // 系统会话 = 根会话（无 parent，任务子会话绝不入组）且 repoPath 在系统
-      // 数据目录之下（认识一下 / 手动新建的系统会话 repo 都是 ~/.giteam）。
+      // 数据目录之下（认识一下 / 手动新建的系统会话 repo 都是 ~/.giteam），
+      // 或等于资料库根（「交给 Agent」投递的资料库会话，库根不注册为项目）。
       // 巡检会话（kind="system"）在后端 list_sessions 已隐藏，不会到这里。
       const dataDir = systemDataDirRef.current;
+      const libraryRoot = normalizeWorkspacePath(libraryRootRef.current);
       const onboardingId = onboardingSessionIdRef.current;
       const systemRows = listed.filter((row) => {
         if (onboardingId && row.sessionId === onboardingId) return true;
         if (String(row.parentSessionId || "").trim() || String((row as { parentId?: string }).parentId || "").trim()) return false;
         const repoPath = normalizeWorkspacePath(row.repoPath || "");
-        return Boolean(repoPath) && repoPath.startsWith(dataDir);
+        if (!repoPath) return false;
+        return repoPath.startsWith(dataDir) || (Boolean(libraryRoot) && repoPath === libraryRoot);
       });
       const mapped = systemRows
         .map((row) => {
@@ -5442,6 +5549,86 @@ export function App() {
       setAgentSessions((prev) => (prev.some((item) => item.id === created.id) ? prev : [created, ...prev]));
       void refreshSidebarSystemSessions();
       openSystemAgentSession(created);
+    } catch (error) {
+      setError(String(error));
+    }
+  }
+
+  /** 「资料 → 交给 Agent」：以资料库根为 cwd 新建会话并预填任务（资料模块 §6.3）。
+   *  库根不是代码项目，不注册进侧栏项目区；资料库会话由系统分组判定（libraryRootRef）收进
+   *  侧栏「Giteam」组（与系统会话同管线）。 */
+  async function handoffLibraryToAgent(payload: LibraryHandoffPayload) {
+    setError("");
+    try {
+      const root = ((await invoke<string>("library_root")) || "").trim();
+      if (!root) {
+        setError("资料库根目录不可用");
+        return;
+      }
+      libraryRootRef.current = root;
+      // 路径 C（§6.3）：投递到已有会话 = 切会话 + 直发。目标会话挂在库根，
+      // repoPathOverride 同新建路径；目标在跑时 runAgentPrompt 自动入待发送队列。
+      if (payload.targetSessionId) {
+        const targetId = payload.targetSessionId;
+        if (!agentSessions.some((item) => item.id === targetId)) {
+          setError("目标会话不存在或已关闭");
+          return;
+        }
+        selectAgentSession(targetId, "click");
+        void runAgentPrompt({
+          promptOverride: payload.prompt,
+          sessionOverride: targetId,
+          repoPathOverride: root,
+          modelOverride: (activeAgentModel || agentDraftModel || "").trim(),
+          graphRefsOverride: payload.graphRefs
+        });
+        setNavView("home");
+        setMainMode("agent");
+        return;
+      }
+      const modelRef = parseModelRef(normalizeModelRef(activeAgentModel || agentDraftModel || ""));
+      const modelInfo = agentModelInfoByRef[(activeAgentModel || agentDraftModel || "").trim()] || null;
+      const createdAgent = await agentClient.createSession({
+        repoPath: root,
+        provider: modelRef?.provider,
+        model: modelRef?.model,
+        maxToolIterations: generalSettings.maxToolIterations > 0 ? generalSettings.maxToolIterations : undefined,
+        thinking: toPiThinkingLevel(activeAgentThinkingLevel, modelInfo),
+        // 标题随会话创建写进后端 record：list_sessions 60s 轮询回来时不再被
+        // 「空标题→新会话」规则洗掉（只写前端工作集会被后端列表整表覆盖）。
+        displayTitle: payload.title?.trim() || undefined
+      });
+      const created = agentSummaryToChatSummary(createdAgent);
+      // 标题兜底链：payload.title（目标展示名）> 后端已带 displayTitle 的 summary >
+      // prompt 切片。created.title 的本地覆盖只管首帧，权威值已落 record。
+      created.title = payload.title?.trim() || created.title.trim() || clipAgentSessionTitle(payload.prompt);
+      created.repoPath = root;
+      const next = agentSessionFromSummary(created, agentSessions.length + 1);
+      next.loaded = true;
+      setAgentSessions((prev) => (prev.some((item) => item.id === created.id) ? prev : [next, ...prev]));
+      selectAgentSession(created.id, "new");
+      // 按钮语义就是发送：直发而非停在输入框等第二次点击。runAgentPrompt 自带
+      // 清草稿/提交锁/乐观气泡/事件订阅，失败时 restoreComposer 把 prompt 回填
+      // 输入框（不丢字，可改可重发）。repoPathOverride=库根：库根不是项目
+      // （selectedRepo 为空或指向别处），图片暂存/缓存失效/manifest/绑定全用它。
+      // modelOverride：createSession 刚用它建了会话，直接显式传——启动窗口期
+      // bootstrap 未拉起模型链时解析得空=投递静默失败（prompt 停输入框）。
+      void runAgentPrompt({
+        promptOverride: payload.prompt,
+        sessionOverride: created.id,
+        repoPathOverride: root,
+        modelOverride: modelRef ? `${modelRef.provider}/${modelRef.model}` : (activeAgentModel || agentDraftModel || "").trim(),
+        graphRefsOverride: payload.graphRefs
+      });
+      // 立刻刷新系统分组：新投递会话不等 60s 轮询，侧栏 Giteam 组即时出现。
+      void refreshSidebarSystemSessions();
+      // 项目区若有历史遗留的库根条目（「library」组），立即重摘除（不等下次
+      // refreshRepositories 周期）；摘除只动项目列表，会话本体不丢。
+      if (repos.some((repo) => sameRepoPath(repo.path, root))) {
+        void refreshRepositories();
+      }
+      setNavView("home");
+      setMainMode("agent");
     } catch (error) {
       setError(String(error));
     }
@@ -7349,7 +7536,7 @@ function reconcileAuthoritativeUserTurns(sessionId: string, history: AgentMessag
     return true;
   }
 
-  function resetGitPaneState() {
+  function resetGitPaneStateLite() {
     setBranches([]);
     setCommitGraph([]);
     setCommits([]);
@@ -7361,18 +7548,31 @@ function reconcileAuthoritativeUserTurns(sessionId: string, history: AgentMessag
     setWorktreeOverview(EMPTY_WORKTREE);
     setLinkedWorktrees([]);
     setSelectedWorktreePath("");
-    setSelectedWorktreeFile("");
-    setSelectedWorktreePatch("");
-    setSelectedWorktreeContent(EMPTY_WORKTREE_FILE_CONTENT);
-    setSelectedWorktreeLine(undefined);
-    setSelectedWorktreeViewMode("auto");
-    setSelectedAttachmentPreviewPath("");
     setGitUserIdentity(EMPTY_GIT_IDENTITY);
   }
 
   async function refreshRepositories() {
     try {
       const all = await listRepositories();
+      // 存量收敛：库根不是代码项目，历史投递曾把它注册为项目（侧栏出现「library」组），
+      // 刷新时静默摘除（幂等：无命中零开销；资料库会话归属侧栏系统分组，会话不丢）。
+      // libraryRootRef 只在首次投递后才填，重启后为空——这里直取后端权威值兜底。
+      let libraryRoot = libraryRootRef.current.trim();
+      if (!libraryRoot) {
+        try {
+          libraryRoot = ((await invoke<string>("library_root")) || "").trim();
+          if (libraryRoot) libraryRootRef.current = libraryRoot;
+        } catch {
+          /* 资料库后端不可用时跳过摘除，不影响项目列表 */
+        }
+      }
+      const stale = libraryRoot ? all.filter((repo) => sameRepoPath(repo.path, libraryRoot)) : [];
+      if (stale.length > 0) {
+        for (const repo of stale) await removeRepository(repo.id);
+        const rest = (await listRepositories()).filter((repo) => !stale.some((entry) => entry.id === repo.id));
+        all.length = 0;
+        all.push(...rest);
+      }
       const preferredRepo = all.find((repo) => pinnedRepoIds.includes(repo.id)) || all[0] || null;
       setRepos(all);
       if (preferredRepo && !selectedRepo) setSelectedRepo(preferredRepo);
@@ -8478,8 +8678,15 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
               if (isCancelled()) return;
               // 首次选中由 bootstrap 显式负责（用户意图：切仓库/启动恢复），不再依赖对齐 effect 越权写。
               // 幂等守卫 alreadyPicked：上一轮/用户已选则不覆盖；切仓库则允许重选。
+              // 系统分组会话（~/.giteam 系统会话/资料库投递会话）不在项目侧栏工作集里，
+              // 同样算已选中——否则启动窗口期投递后，bootstrap 会把面板洗回项目旧会话
+              // （14:56 实证：投递 reason=new 24s 后被 reason=bootstrap 覆盖）。
               const intent = agentSelectionIntentRef.current;
-              const alreadyPicked = !!intent?.sessionId && intent.sessionId === activeAgentSessionId;
+              const activeSid = activeAgentSessionId.trim();
+              const activeIsSystemSession = activeSid
+                ? (sidebarSystemSessions.some((s) => s.id === activeSid) || activeSid === onboardingSessionIdRef.current)
+                : false;
+              const alreadyPicked = (!!intent?.sessionId && intent.sessionId === activeAgentSessionId) || activeIsSystemSession;
               if ((!alreadyPicked || repoSwitched) && !draftAgentSession) {
                 const bound = workspaceAgentBindings[normalizeWorkspacePath(repo.path)]?.activeSessionId || "";
                 const list = res.mapped;
@@ -8944,8 +9151,18 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     fromSendNow?: boolean;
     /** 目标会话（多面板）。"" = 新建；缺省 = 聚焦面板（activeAgentSessionId）。 */
     sessionOverride?: string;
+    /** 工作区覆盖（库根投递直发）：会话不挂在选中项目上，图片暂存/缓存失效/回合
+     *  manifest/工作区绑定全用它；缺省沿用 selectedRepo（既有路径零改动）。 */
+    repoPathOverride?: string;
+    /** 模型覆盖（投递直发）：createSession 刚用它建了会话，显式传避免启动
+     *  窗口期模型链未就绪时解析得空走失败回填。 */
+    modelOverride?: string;
+    /** 图谱引用覆盖（投递直发）：文件引用 chip，注入 graph_context 块 + 气泡 pill 展示。 */
+    graphRefsOverride?: GraphContextRef[];
   }) {
     const hasSessionOverride = options?.sessionOverride !== undefined;
+    // 工作区覆盖优先（库根投递直发）：会话归属库根而非选中项目。
+    const effectiveRepoPath = (options?.repoPathOverride ?? "").trim() || (selectedRepo?.path ?? "");
     const promptTargetSessionId = hasSessionOverride
       ? (options?.sessionOverride ?? "").trim()
       : resolvePromptTargetSessionId();
@@ -8954,9 +9171,10 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       ? !promptTargetSessionId
       : draftAgentSessionRef.current;
     // onboarding 认识会话挂载在 ~/giteam，不要求用户先选中工作区（首次使用时没有其他仓库）。
+    // 库根投递直发同理：会话带 repoPathOverride，不依赖选中项目。
     const isOnboardingPrompt = promptTargetSessionId === onboardingFlow.read().sessionId.trim()
       && Boolean(onboardingFlow.read().homePath.trim());
-    if (!isOnboardingPrompt && !ensureRepoSelected()) return;
+    if (!isOnboardingPrompt && !effectiveRepoPath && !ensureRepoSelected()) return;
     const isQueueFlush = Boolean(options?.fromQueue);
     const isSendNowFlush = Boolean(options?.fromSendNow);
     // 多面板：无 override 时草稿文本读聚焦面板镜像；有 override 时读该面板的键控草稿。
@@ -8974,7 +9192,20 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       : isQueueFlush
         ? []
         : fallbackAttachments;
-    const graphRefs = isQueueFlush ? [] : agentGraphContextRefs;
+    const graphRefs = isQueueFlush
+      ? []
+      : (options?.graphRefsOverride ?? (agentGraphContextRefsBySession[promptTargetSessionId] ?? EMPTY_GRAPH_CONTEXT_REFS));
+    /** 写面板引用 chip：聚焦面板同步维护全局单例镜像（与 writeTargetDraft 同规则）。 */
+    const writeTargetGraphRefs = (refs: GraphContextRef[]) => {
+      setAgentGraphContextRefsBySession((prev) => {
+        if ((prev[targetDraftKey] ?? EMPTY_GRAPH_CONTEXT_REFS) === refs) return prev;
+        if (refs.length === 0 && !(targetDraftKey in prev)) return prev;
+        return { ...prev, [targetDraftKey]: refs };
+      });
+      if (!hasSessionOverride || promptTargetSessionId === activeAgentSessionIdRef.current.trim()) {
+        setAgentGraphContextRefs(refs);
+      }
+    };
     if (!prompt && attachments.length === 0 && graphRefs.length === 0) return;
     /** 面板级草稿写回：聚焦面板同时维护单例镜像（快捷键/slash 等旧消费点不改）。 */
     const writeTargetDraft = (text: string) => {
@@ -9008,7 +9239,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     agentPromptSubmitLockBySessionRef.current[promptTargetSessionId || ":draft"] = true;
     if (!isQueueFlush) {
       writeTargetDraft("");
-      setAgentGraphContextRefs([]);
+      writeTargetGraphRefs([]);
     }
     const releaseSubmitLock = () => {
       agentPromptSubmitLockBySessionRef.current[promptTargetSessionId || ":draft"] = false;
@@ -9017,7 +9248,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       if (isQueueFlush) return;
       writeTargetDraft(prompt);
       restoreTargetAttachments();
-      if (graphRefs.length > 0) setAgentGraphContextRefs(graphRefs);
+      if (graphRefs.length > 0) writeTargetGraphRefs(graphRefs);
     };
     /** 插队冲刷在写入 user 前失败：把意图放回待发送区，避免静默蒸发。 */
     const bailSendNowToQueue = (sessionIdForBail: string) => {
@@ -9055,20 +9286,24 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
 
     // 多面板：模型按目标会话解析（会话对象上的 provider/model 是唯一真相；
     // 草稿目标沿用全局模型草稿链），不再假设目标一定是聚焦面板。
+    // modelOverride（投递直发）：createSession 刚用这个模型建了会话，直接采用——
+    // 启动窗口期 bootstrap 尚未拉起模型链，解析会得空走失败分支（prompt 回填
+    // 输入框的「静默失败」），显式传入绕开解析时序依赖。
     const targetSessionForModel = earlySessionId
       ? agentSessionsRef.current.find((s) => s.id === earlySessionId) || null
       : null;
-    const selectedModel = normalizeModelRef(resolveActiveAgentModel({
-      activeSessionId: earlySessionId,
-      sessionModelRef: modelRefFromChatSession(targetSessionForModel),
-      draftModel: agentDraftModel,
-      configuredModel: agentConfig?.configuredModel || "",
-      savedModels: agentSavedModels,
-      connectedProviders: agentConnectedProviders,
-      modelsByProvider: agentModelsByProvider,
-      providerNames: agentProviderNames,
-      enabledModels: agentEnabledModels
-    }) || "");
+    const selectedModel = normalizeModelRef(options?.modelOverride
+      || resolveActiveAgentModel({
+        activeSessionId: earlySessionId,
+        sessionModelRef: modelRefFromChatSession(targetSessionForModel),
+        draftModel: agentDraftModel,
+        configuredModel: agentConfig?.configuredModel || "",
+        savedModels: agentSavedModels,
+        connectedProviders: agentConnectedProviders,
+        modelsByProvider: agentModelsByProvider,
+        providerNames: agentProviderNames,
+        enabledModels: agentEnabledModels
+      }) || "");
     if (!selectedModel) {
       bailSendNowToQueue(earlySessionId);
       restoreComposer();
@@ -9151,7 +9386,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       }
     }
 
-    bindAgentSessionToWorkspace(sessionId, repoPath, worktreeOverview.branch || selectedBranch);
+    bindAgentSessionToWorkspace(sessionId, effectiveRepoPath, worktreeOverview.branch || selectedBranch);
     // 会话级 mode/thinking 已由 createPersistedAgentSession（新建）与 applyAgentAgent /
     // applyAgentThinkingLevel（切换）写入；此处不再「首次锁定」，避免切换后旧值覆盖。
     // busy 用 ref 同步判定：React state 尚未提交时第二条发送不得再开一套 prompt。
@@ -9186,7 +9421,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     //   provider HTTP 400），让模型基于文字回复。前端不再判断 imageInput，图片照常预览展示。
     let promptImages: Array<{ mimeType: string; path: string; relativePath: string }> = [];
     try {
-      promptImages = await resolveAgentPromptImages(attachments, repoPath);
+      promptImages = await resolveAgentPromptImages(attachments, effectiveRepoPath);
     } catch (error) {
       appendAgentDebugLog(`agent.prompt.images.stage.error ${String(error)}`);
       bailSendNowToQueue(sessionId);
@@ -9197,7 +9432,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       return;
     }
     const multimodalImages = promptImages;
-    const fileHints = await buildAgentFileAttachmentPromptParts(attachments, repoPath);
+    const fileHints = await buildAgentFileAttachmentPromptParts(attachments, effectiveRepoPath);
     const graphContextBlock = formatGraphContextBlock(graphRefs);
     const sessionPrompt = [prompt, graphContextBlock, ...fileHints].filter(Boolean).join("\n\n").trim();
     if (!sessionPrompt && multimodalImages.length === 0) {
@@ -9226,10 +9461,10 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       };
     });
 
-    agentMessageCache.invalidate(repoPath, sessionId);
+    agentMessageCache.invalidate(effectiveRepoPath, sessionId);
     setAgentStreamingAssistantIdBySession((prev) => ({ ...prev, [sessionId]: assistantId }));
     // 回合基线：发送时写工作区 manifest（路径 + sha256），结束时差集 = 本轮修改的文件。
-    const manifestRepo = selectedRepo?.path || repoPath || onboardingRunRepoPath;
+    const manifestRepo = effectiveRepoPath || onboardingRunRepoPath;
     if (manifestRepo) {
       // 轮次序号 = 本会话第几个 user 消息（与渲染层按用户行计数的口径严格一致，
       // 含历史消息与运行时注入的 user 行）——diff 结果按此序号归档到对应轮。
@@ -11798,21 +12033,27 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       return;
     }
     try {
+      // 本地文档（md/office/pdf 等）走 filePreview 页签；diff 文件与不可本地预览的
+      // 文件留在 changes（Monaco diff/编辑器语义，需要 git patch 上下文）。
       const localPreview = isWorktreeDiffFile(target.relativePath)
         ? null
         : await readWorkspaceRelativeLocalPreview(target.relativePath, target.repoRoot);
-      setSelectedAttachmentPreviewPath(localPreview?.absolutePath || "");
+      if (localPreview) {
+        openFilePreviewPane({
+          path: localPreview.absolutePath,
+          label: target.relativePath,
+          content: localPreview.content
+        });
+        setMessage(line ? `已打开 ${target.relativePath} 第 ${line} 行` : `已打开 ${target.relativePath}`);
+        return;
+      }
       openRightPane("changes");
       setSelectedWorktreeFile(target.relativePath);
       setSelectedWorktreeLine(line);
       setSelectedWorktreeViewMode("editor");
       const [content, patch] = await Promise.all([
-        localPreview
-          ? Promise.resolve(localPreview.content)
-          : getWorkspaceFileContentWithFallback(target.repoRoot, target.relativePath),
-        localPreview
-          ? Promise.resolve("")
-          : getGitWorktreeFilePatch(target.repoRoot, target.relativePath).catch(() => "")
+        getWorkspaceFileContentWithFallback(target.repoRoot, target.relativePath),
+        getGitWorktreeFilePatch(target.repoRoot, target.relativePath).catch(() => "")
       ]);
       setSelectedWorktreeContent(content);
       setSelectedWorktreePatch(patch || "No staged or unstaged patch available for this file.");
@@ -11846,6 +12087,47 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     }
   }
 
+  /** 打开（或刷新）文件预览页签：单点入口，附件卡/工作区文档/office 实时预览共用。
+   *  骨架先落（label+空内容）让页签立即出现，内容异步回填——与浏览器页签同款两段式。 */
+  function openFilePreviewPane(input: { path: string; label: string; content?: GitWorktreeFileContent }) {
+    const label = input.label || input.path.split(/[\\/]/).filter(Boolean).pop() || input.path;
+    setRightFilePreviewPane((prev) => ({
+      path: input.path,
+      label,
+      content: input.content ?? EMPTY_WORKTREE_FILE_CONTENT,
+      officeRestoreCount: prev?.path === input.path ? prev.officeRestoreCount : 0
+    }));
+    openRightPane("filePreview");
+    if (!input.content) {
+      void readLocalAttachmentPreview(input.path).then((preview) => {
+        setRightFilePreviewPane((prev) => (prev?.path === input.path
+          ? { ...prev, content: attachmentPreviewToWorktreeContent(preview) }
+          : prev));
+      }).catch((error) => {
+        setError(String(error));
+        setMessage("打开附件预览失败");
+      });
+    }
+    if (input.path) {
+      void invoke<number>("office_previous_version_count", { path: input.path })
+        .then((count) => setRightFilePreviewPane((prev) => (prev?.path === input.path
+          ? { ...prev, officeRestoreCount: Number(count) || 0 }
+          : prev)))
+        .catch(() => setRightFilePreviewPane((prev) => (prev?.path === input.path
+          ? { ...prev, officeRestoreCount: 0 }
+          : prev)));
+    }
+  }
+
+  function closeFilePreviewPane() {
+    setRightFilePreviewPane(null);
+    setRightPaneTab((current) => (current === "filePreview" ? "" : current));
+    // 文件预览是最后一个页签内容时，关闭后同步收回右侧栏。
+    if (rightOptionalTabs.length === 0 && !childSessionPane) {
+      setRightDrawerOpen(false);
+    }
+  }
+
   async function openAttachmentInRightPane(uri: string, filename?: string, mime?: string) {
     const absolutePath = fileUrlToPath(uri);
     if (!absolutePath) {
@@ -11867,32 +12149,12 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       window.open(uri, "_blank", "noopener,noreferrer");
       return;
     }
-    flushSync(() => {
-      setSelectedAttachmentPreviewPath(absolutePath);
-      openRightPane("changes");
-      setSelectedWorktreeFile(filename || absolutePath.split("/").filter(Boolean).pop() || absolutePath);
-      setSelectedWorktreeLine(undefined);
-      setSelectedWorktreeViewMode("editor");
-      setSelectedWorktreePatch("");
-      setSelectedWorktreeContent(EMPTY_WORKTREE_FILE_CONTENT);
+    // 附件预览走独立 filePreview 页签，不再寄宿「变更」页签（点文件不该带出审查）。
+    openFilePreviewPane({
+      path: absolutePath,
+      label: filename || absolutePath.split("/").filter(Boolean).pop() || absolutePath
     });
-    try {
-      const preview = await readLocalAttachmentPreview(absolutePath);
-      setSelectedWorktreeContent({
-        original: preview.original || "",
-        modified: preview.modified || "",
-        previewSupported: preview.previewSupported !== false,
-        previewReason: preview.previewReason,
-        previewKind: preview.previewKind,
-        mime: preview.mime,
-        dataBase64: preview.dataBase64
-      });
-      setSelectedWorktreePatch("");
-      setMessage(`已预览 ${filename || absolutePath}`);
-    } catch (error) {
-      setError(String(error));
-      setMessage("打开附件预览失败");
-    }
+    setMessage(`已预览 ${filename || absolutePath}`);
   }
 
   function downloadAttachmentCopy(base64: string, filename: string, mime?: string) {
@@ -11915,17 +12177,14 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     })();
   }
 
+  /** 旧文件视图清理入口（文件胶囊关闭钮）——统一收敛到 filePreview 页签的关闭函数。 */
   function closeRightFileView() {
-    setSelectedAttachmentPreviewPath("");
+    closeFilePreviewPane();
     setSelectedWorktreeFile("");
     setSelectedWorktreeViewMode("auto");
     setSelectedWorktreeLine(undefined);
     setSelectedWorktreePatch("");
     setSelectedWorktreeContent(EMPTY_WORKTREE_FILE_CONTENT);
-    // 文件视图是最后一个页签内容时，关闭后同步收回右侧栏。
-    if (rightOpenTabs.length <= 1) {
-      setRightDrawerOpen(false);
-    }
   }
 
   function toggleRightDrawer() {
@@ -11941,9 +12200,11 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   }
 
   function selectRightPaneTab(tab: RightPaneTab) {
-    // childSession 是事件驱动的临时页签，不走 rightOptionalTabs 的持久可选列表。
-    if (tab !== PINNED_RIGHT_PANE_TAB && tab !== "childSession" && !rightOptionalTabs.includes(tab)) return;
+    // childSession/filePreview/turnDiff 是事件驱动的临时页签，不走 rightOptionalTabs 的持久可选列表。
+    if (tab !== PINNED_RIGHT_PANE_TAB && tab !== "childSession" && tab !== "filePreview" && tab !== "turnDiff" && !rightOptionalTabs.includes(tab)) return;
     if (tab === "childSession" && !childSessionPane) return;
+    if (tab === "filePreview" && !rightFilePreviewPane) return;
+    if (tab === "turnDiff" && !rightTurnDiffPane) return;
     // 审查：从其它页签切进来=展开 → 按当前项目钉定；已激活再点不重钉。
     if (tab === "review" && rightPaneTab !== "review") pinGitPaneToSelectedRepo();
     setRightPaneTab(tab);
@@ -11955,12 +12216,20 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       closeAgentChildSessionPanel();
       return;
     }
+    if (tab === "filePreview") {
+      closeFilePreviewPane();
+      return;
+    }
+    if (tab === "turnDiff") {
+      closeTurnDiffPane();
+      return;
+    }
     // 审查关闭=解除钉定：gitPaneRepo 回 null 即回到「跟随当前项目」基线，
     // changes 激活时的重绑点会重新接管。
     if (tab === "review") setGitPaneRepo(null);
     setRightOptionalTabs((tabs) => {
       // 关闭最后一个可选页签后自动收回右侧栏，避免留下空面板。
-      if (tabs.length <= 1 && !childSessionPane && !standaloneRightFileTab) {
+      if (tabs.length <= 1 && !childSessionPane && !rightFilePreviewPane && !rightTurnDiffPane) {
         setRightDrawerOpen(false);
       }
       return tabs.filter((item) => item !== tab);
@@ -11981,7 +12250,9 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       openPluginsPage();
       return;
     }
-    if (tab !== PINNED_RIGHT_PANE_TAB) {
+    // childSession/filePreview/turnDiff 是派生页签：tab 条由 pane 状态派生（rightOpenTabs），
+    // 不进持久可选列表（否则关闭预览后残留幽灵页签）。
+    if (tab !== PINNED_RIGHT_PANE_TAB && tab !== "childSession" && tab !== "filePreview" && tab !== "turnDiff") {
       setRightOptionalTabs((tabs) => (tabs.includes(tab) ? tabs : [...tabs, tab]));
     }
     if (tab === "review" && rightPaneTab !== "review") pinGitPaneToSelectedRepo();
@@ -12057,23 +12328,19 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       changes: hint.changes
     });
     if (opts?.open) {
-      setSelectedAttachmentPreviewPath(absolutePath);
-      openRightPane("changes");
-      setSelectedWorktreeViewMode("editor");
+      openFilePreviewPane({ path: absolutePath, label: displayPath || rawPath, content: local.content });
     }
-    setSelectedWorktreeFile(displayPath || rawPath);
-    setSelectedWorktreeContent({
-      ...local.content,
-      office: hint.sheet || hint.range ? hint : local.content.office
-    });
-    setSelectedWorktreePatch("文件正由 agent 生成/读取（实时预览）");
-    // 不设 line：用户可能正盯着某一节，绝不重置文本锚点。
-    // 回退按钮显隐以后端实际版本栈深为准（内存栈重启即空，不能只看路径）。
-    if (absolutePath) {
-      void invoke<number>("office_previous_version_count", { path: absolutePath })
-        .then((count) => setOfficeRestoreCount(Number(count) || 0))
-        .catch(() => setOfficeRestoreCount(0));
-    }
+    // open 之后（含首次）每次进度都刷新内容：DocumentPreviewViewer 按 dataBase64 重渲染，
+    // 用户看着工作表逐个出现。office hint（sheet/range/changes）驱动预览跟随与高亮。
+    setRightFilePreviewPane((prev) => (prev?.path === absolutePath
+      ? {
+        ...prev,
+        content: {
+          ...local.content,
+          office: hint.sheet || hint.range ? hint : local.content.office
+        }
+      }
+      : prev));
   }
 
   /** 恢复 office 文件的上一版（版本栈交换语义），并刷新右侧预览。 */
@@ -12085,15 +12352,17 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         return;
       }
       const remaining = await invoke<number>("office_previous_version_count", { path: absolutePath }).catch(() => 0);
-      setOfficeRestoreCount(Number(remaining) || 0);
       const preview = await readLocalAttachmentPreview(absolutePath).catch(() => null);
       if (preview) {
         const base = attachmentPreviewToWorktreeContent(preview);
-        // 恢复后旧标记失效：清掉变更集，保留其余预览状态。
-        setSelectedWorktreeContent((prev) => {
-          const next = base;
-          return prev ? { ...next, office: prev.office ? { sheet: prev.office.sheet } : undefined } : next;
-        });
+        // 恢复后旧标记失效：清掉变更集，保留工作表锚点。
+        setRightFilePreviewPane((prev) => (prev?.path === absolutePath
+          ? {
+            ...prev,
+            officeRestoreCount: Number(remaining) || 0,
+            content: { ...base, office: prev.content.office ? { sheet: prev.content.office.sheet } : undefined }
+          }
+          : prev));
       }
       setMessage("已恢复上一版");
     } catch (error) {
@@ -12151,15 +12420,22 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     return () => window.clearTimeout(timer);
   }, [agentSessionsLoaded, agentSessions]);
 
-  /** 点击回合汇总卡片头部：复用现有右侧栏打开完整改动查看器（「本轮改动」页签）。 */
+  /** 点击回合汇总卡片头部：打开独立「回合改动」页签（不寄宿变更页签）。 */
   function openTurnDiff(files: TurnModifiedFile[], turnIndex?: number, initialPath?: string) {
-    setTurnDiffPanel({
+    setRightTurnDiffPane({
       files,
       label: turnIndex ? `第 ${turnIndex} 轮改动` : "本轮改动",
       initialPath
     });
-    setSelectedWorktreeViewMode("auto");
-    openRightPane("changes");
+    openRightPane("turnDiff");
+  }
+
+  function closeTurnDiffPane() {
+    setRightTurnDiffPane(null);
+    setRightPaneTab((current) => (current === "turnDiff" ? "" : current));
+    if (rightOptionalTabs.length === 0 && !childSessionPane && !rightFilePreviewPane) {
+      setRightDrawerOpen(false);
+    }
   }
 
   async function openToolFileInRightPane(input: {
@@ -12184,7 +12460,16 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       const localPreview = canUseLocalPreview
         ? await readWorkspaceRelativeLocalPreview(target.relativePath, target.repoRoot)
         : null;
-      setSelectedAttachmentPreviewPath(localPreview?.absolutePath || "");
+      // 本地文档走 filePreview 页签；diff/工具传入内容/不可本地预览的文件留在 changes。
+      if (localPreview) {
+        openFilePreviewPane({
+          path: localPreview.absolutePath,
+          label: target.relativePath,
+          content: localPreview.content
+        });
+        setMessage(`已打开 ${target.relativePath}`);
+        return;
+      }
       openRightPane("changes");
       setSelectedWorktreeFile(target.relativePath);
       setSelectedWorktreeViewMode(input.preferDiff ? "diff" : "editor");
@@ -12198,15 +12483,11 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           mime: "text/plain",
           dataBase64: undefined
         })
-        : localPreview
-          ? Promise.resolve(localPreview.content)
-          : getWorkspaceFileContentWithFallback(target.repoRoot, target.relativePath);
+        : getWorkspaceFileContentWithFallback(target.repoRoot, target.relativePath);
       const patchPromise = input.patch !== undefined
         ? Promise.resolve(input.patch)
         : input.original !== undefined || input.modified !== undefined
           ? Promise.resolve("")
-          : localPreview
-            ? Promise.resolve("")
           : getGitWorktreeFilePatch(target.repoRoot, target.relativePath).catch(() => "");
       const [content, patch] = await Promise.all([contentPromise, patchPromise]);
       setSelectedWorktreeContent(content);
@@ -12543,10 +12824,12 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
 
   useEffect(() => {
     if (!gitPaneArmed || !gitPaneRepo) return;
-    resetGitPaneState();
+    // 文件预览走独立 filePreview 页签，与本 effect 无状态交集（历史上附件预览
+    // 寄宿 changes 页签时，这里的武装重置会洗掉刚写入的预览状态——病根已除）。
+    resetGitPaneStateLite();
     setError("");
     setMessage(`Git 目录: ${gitPaneRepo.name}`);
-    const tasks = [refreshWorktreeData(), refreshGitUserIdentity()];
+    const tasks: Array<Promise<unknown>> = [refreshGitUserIdentity(), refreshWorktreeData()];
     if (rightPaneTabRef.current === "worktree") {
       tasks.push(refreshBranchesAndCommits(), refreshReviewData());
     }
@@ -12592,8 +12875,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         if (!gitPaneArmedRef.current) return;
         if (document.visibilityState === "hidden") return;
         if (gitAutoRefreshBlockedRef.current) return;
-        const activePreviewPath = selectedAttachmentPreviewPathRef.current ? "" : selectedWorktreeFileRef.current;
-        const tasks = [refreshWorktreeData(activePreviewPath)];
+        const tasks = [refreshWorktreeData(selectedWorktreeFileRef.current)];
         if (rightPaneTabRef.current === "worktree") tasks.push(refreshBranchesAndCommits());
         void Promise.all(tasks).catch((e) => setError(String(e)));
       }, delay);
@@ -13911,7 +14193,9 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
                   ? "memory"
                   : mainMode === "stats"
                     ? "stats"
-                    : "home"
+                    : mainMode === "library"
+                      ? "library"
+                      : "home"
       }
       onSelect={handleNavSelect}
       onOpenHome={openReposHome}
@@ -14451,8 +14735,12 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         ),
         modelInfo
       );
+      // workspaceRoot 恒定绑定会话归属 repo,不随焦点翻值——焦点分叉会让聚焦/失焦
+      // 两态拿到不同 root,MarkdownLite 路径换算结果翻转、行高重排(scroll anchoring
+      // 把贴底视口拽走,2026-12-24 探针实锤)。跨 repo 面板下聚焦面板拿激活 repo 也是
+      // 语义错误:composer @ 提及与路径点击都应落在会话自己的仓库。draft 面板仍走全局。
       const panelWorkspaceRoot = sid
-        ? (isFocused ? agentWorkspaceRoot : (resolveSessionRepoPath(sid) || agentWorkspaceRoot))
+        ? (resolveSessionRepoPath(sid) || agentWorkspaceRoot)
         : agentWorkspaceRoot;
       const sameWorkspace = normalizeWorkspacePath(panelWorkspaceRoot) === normalizeWorkspacePath(agentWorkspaceRoot);
       const panelRepoName = sid && sidebarSystemSessions.some((s) => s.id === sid)
@@ -14628,14 +14916,38 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
             setAgentImageAttachments((prev) => prev.filter((item) => item.id !== id));
           }
         }}
-        graphRefs={agentGraphContextRefs}
-        onRemoveGraphRef={(id) => setAgentGraphContextRefs((prev) => prev.filter((item) => item.id !== id))}
+        graphRefs={agentGraphContextRefsBySession[sid] ?? EMPTY_GRAPH_CONTEXT_REFS}
+        onAddResourceRef={(ref) => {
+          setAgentGraphContextRefsBySession((prev) => {
+            const current = prev[sid] ?? EMPTY_GRAPH_CONTEXT_REFS;
+            if (current.some((item) => item.id === ref.id)) return prev;
+            const next = { ...prev, [sid]: [...current, ref] };
+            if (isFocused) setAgentGraphContextRefs(next[sid]);
+            return next;
+          });
+        }}
+        onRemoveGraphRef={(id) => {
+          setAgentGraphContextRefsBySession((prev) => {
+            const current = prev[sid] ?? EMPTY_GRAPH_CONTEXT_REFS;
+            if (!current.some((item) => item.id === id)) return prev;
+            const next = { ...prev, [sid]: current.filter((item) => item.id !== id) };
+            if (isFocused) setAgentGraphContextRefs(next[sid]);
+            return next;
+          });
+        }}
+        mentionSessions={mentionSessionCandidates}
+        mentionCurrentSessionId={sid}
+        mentionWorkspaceRoot={view.workspaceRoot}
+        mentionWorkspaceFiles={view.workspaceFileCandidates}
+        mentionWorkspaceDirs={view.workspaceDirectoryCandidates}
         slashOpen={slashOpenForPanel}
         slashSuggestions={slashSuggestionsForPanel}
         slashActiveIndex={agentSlashActiveIndex}
         onHoverSlashSuggestion={setAgentSlashActiveIndex}
         onActivateSlashCommand={activateAgentSlashCommand}
         onDraftChange={(text) => setAgentDraftText(text, { sessionId: sid })}
+        // 引擎进向通道：键控草稿 → 注入引擎内部文本（投递预填/切会话清残留都走它）。
+        draftText={view.draftText}
         attachmentMenuOpen={agentAttachmentMenuOpen}
         onToggleAttachmentMenu={() => setAgentAttachmentMenuOpen((prev) => !prev)}
         attachmentInputRef={getAgentImageInputRef(sid)}
@@ -14767,6 +15079,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     onOpenTaskSession: (sessionId, titleHint, seedUserPrompt) => void openAgentChildSession(sessionId, titleHint, seedUserPrompt),
     onOpenToolFile: (target) => void openToolFileInRightPane(target),
     onOpenBrowserUrl: (url) => openUrlInBrowserPane(url),
+    onOpenRefLink: (href) => openLibraryRefLink(href),
     onPreviewImageGroup: (images, index) => setAgentPreviewImage({ images, index }),
     onCopyAttachmentUri: (uri) => void copyText(uri),
   };
@@ -14775,15 +15088,90 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     onOpenTaskSession: (sessionId, titleHint, seedUserPrompt) => agentStreamActionsRef.current!.onOpenTaskSession(sessionId, titleHint, seedUserPrompt),
     onOpenToolFile: (target) => agentStreamActionsRef.current!.onOpenToolFile(target),
     onOpenBrowserUrl: (url) => agentStreamActionsRef.current!.onOpenBrowserUrl(url),
+    onOpenRefLink: (href) => openLibraryRefLink(href),
     onPreviewImageGroup: (images, index) => agentStreamActionsRef.current!.onPreviewImageGroup(images, index),
     onCopyAttachmentUri: (uri) => agentStreamActionsRef.current!.onCopyAttachmentUri(uri),
   }), []);
 
-  function agentPaneFor(panelSid: string) {
+  // 面板离散宽度状态（sid → compact/tabs 双阈值布尔）。测量源=面板内容容器的原生
+  // ResizeObserver（react-resizable-panels 的 onResize 回调实测不触发，弃用）。
+  // RO 回调拖拽期高频连续，必须离散化后再进 state：双布尔都与现有值相等时返 prev
+  // 同引用，跨阈值翻转才 commit——原始宽度直接入 state 会造成拖拽期每帧全量 App
+  // 重渲染（17k 行 commit 成本）。
+  const [panelCompactBySid, setPanelCompactBySid] = useState<Map<string, { compact: boolean; tabs: boolean }>>(new Map());
+  const notePanelWidth = useCallback((sid: string, width: number) => {
+    const compact = width < COMPACT_PANEL_MIN_WIDTH;
+    const tabs = width < COMPACT_PANEL_TAB_WIDTH;
+    setPanelCompactBySid((prev) => {
+      const prior = prev.get(sid);
+      if (prior && prior.compact === compact && prior.tabs === tabs) return prev;
+      const draft = new Map(prev);
+      draft.set(sid, { compact, tabs });
+      return draft;
+    });
+  }, []);
+  const panelWidthObserversRef = useRef<Map<string, { ro: ResizeObserver; node: HTMLElement }>>(new Map());
+  const bindPanelWidthRef = useCallback((sid: string, node: HTMLElement | null) => {
+    const known = panelWidthObserversRef.current.get(sid);
+    if (node && known && known.node === node) return;
+    if (known) {
+      known.ro.disconnect();
+      panelWidthObserversRef.current.delete(sid);
+    }
+    if (!node) {
+      // detach 信号。铁律：这里绝不 setState——inline ref callback 每次渲染都先 detach
+      // 再 attach，null 分支若 delete state 会与 attach 分支的 report 合成新 Map 引用，
+      // 每渲染必 commit = Maximum update depth 死循环。残留 entry 无害（派生只查在册
+      // 面板），面板重开时 attach 的首测会覆盖。
+      return;
+    }
+    const report = (width: number) => {
+      if (width > 0) notePanelWidth(sid, width);
+    };
+    report(node.clientWidth);
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry) report(entry.contentRect.width);
+    });
+    ro.observe(node);
+    panelWidthObserversRef.current.set(sid, { ro, node });
+  }, [notePanelWidth]);
+
+  // tab 模式：所有面板都窄于可读下限时整体退化（单面板永远不需要）。未测面板（mount
+  // 首帧）不进 tab 模式，等 onResize 校正——避免初始闪 tab。
+  const agentTabsMode = useMemo(() => {
+    if (displayAgentPanels.length < 2) return false;
+    for (const sid of displayAgentPanels) {
+      if (!panelCompactBySid.get(sid)?.tabs) return false;
+    }
+    return true;
+  }, [displayAgentPanels, panelCompactBySid]);
+
+  // tab 模式退出探测：tabs 渲染下 ResizablePanel 不存在、onResize 无来源，改监听窗口
+  // resize（低频）读宿主实宽——均宽回到可读下限即重置状态，并排渲染后面板 RO 重新接管。
+  const agentTabsHostRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!agentTabsMode) return;
+    const onWindowResize = () => {
+      const host = agentTabsHostRef.current;
+      if (!host) return;
+      if (host.clientWidth / displayAgentPanels.length >= COMPACT_PANEL_TAB_WIDTH) {
+        setPanelCompactBySid(new Map());
+      }
+    };
+    window.addEventListener("resize", onWindowResize);
+    return () => window.removeEventListener("resize", onWindowResize);
+  }, [agentTabsMode, displayAgentPanels]);
+
+  function agentPaneFor(panelSid: string, forceNormalDensity = false) {
     const view = agentPanelViews[panelSid];
     if (!view) return null;
-    // 多面板窄栏走紧凑密度：正文贴边、标尺/进度轨让位（90px 保留区会把 1/3 宽面板挤成细条）。
-    const compact = displayAgentPanels.length > 1;
+    // 紧凑密度（宽度驱动）：正文贴边、标尺/进度轨让位（90px 保留区会把 1/3 宽面板挤成细条）。
+    // tab 模式的全宽面板 forceNormalDensity：并排期残留的 compact 态不适用于全宽。
+    // 未测面板（bindPanelWidthRef 首测前）沿用面板数做种子。
+    const compact = forceNormalDensity
+      ? false
+      : (panelCompactBySid.get(panelSid)?.compact ?? (displayAgentPanels.length > 1));
     return (
       <AgentPane
         view={view}
@@ -14857,9 +15245,56 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           存活面板的消息流/输入框整树原位保留，不再因三元换分支整树卸载重建
           （关闭面板卡顿主元凶：commit 阶段同步不可分片）。单面板不渲染行内
           标题条（multiPane 门控），视觉与旧单面板路径一致。 */}
+      {/* tab 模式：所有面板都窄于可读下限时的整体退化（VS Code 编辑器组语义）——
+          一个全宽面板 + 顶部 tab 条（active=聚焦面板，点击切聚焦、× 关面板）；
+          数据层列布局不动，拖宽窗口 / 关面板到 1 个即恢复并排。 */}
       {/* 两层列布局（VS Code 编辑器组同款）：外层列左右并排，列内面板上下堆叠。
           拖拽停靠（左右=旁新列 / 上下=同列内目标面板上/下，与指示框所见一致）
           由 dockAgentPanelColumns 在列数组上完成。 */}
+      {multiPane && agentTabsMode ? (
+        <div ref={agentTabsHostRef} className="flex h-full min-h-0 flex-1 flex-col">
+          <div className="flex h-9 min-w-0 shrink-0 items-stretch overflow-x-auto border-b border-border/60">
+            {displayAgentPanels.map((tabSid, flatIdx) => {
+              const tabView = agentPanelViews[tabSid];
+              const tabRaw = tabView?.session?.title || (tabView?.isDraft ? appText.newSession : "会话摘要");
+              const tabTitle = clipAgentSessionTitle(tabRaw) || tabRaw;
+              const tabActive = tabSid === activeAgentSessionId;
+              return (
+                <div
+                  key={tabSid || `tab-${flatIdx}`}
+                  onClick={() => setFocusedAgentSession(tabSid)}
+                  className={cn(
+                    "group/tab flex min-w-0 max-w-[220px] flex-1 cursor-pointer select-none items-center gap-1 border-r border-border/40 pl-4 pr-1.5 text-[13px]",
+                    tabActive ? "bg-muted/40 text-foreground" : "text-muted-foreground hover:bg-muted/30"
+                  )}
+                  title={tabTitle}
+                >
+                  <span className="min-w-0 flex-1 truncate leading-5">{tabTitle}</span>
+                  <Button
+                    className="size-6 shrink-0 rounded-md text-muted-foreground hover:text-foreground"
+                    variant="ghost"
+                    size="icon"
+                    aria-label="关闭此面板"
+                    title="关闭此面板"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      closeAgentPanel(flatIdx);
+                    }}
+                  >
+                    <CloseIcon className="size-3.5" />
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="min-h-0 flex-1">
+            {agentPaneFor(
+              displayAgentPanels.includes(activeAgentSessionId) ? activeAgentSessionId : displayAgentPanels[0],
+              true
+            )}
+          </div>
+        </div>
+      ) : (
       <ResizablePanelGroup
           id="agent-session-columns"
           orientation="horizontal"
@@ -15052,7 +15487,10 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
                             </Button>
                           </div>
                           ) : null}
-                          <div className="min-h-0 flex-1 overflow-hidden">
+                          <div
+                            className="min-h-0 flex-1 overflow-hidden"
+                            ref={(node) => bindPanelWidthRef(panelSid, node)}
+                          >
                             {agentPaneFor(panelSid)}
                           </div>
                         </ResizablePanel>
@@ -15064,6 +15502,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
             </Fragment>
           ))}
         </ResizablePanelGroup>
+      )}
       {showAgentDebugLog ? (
         <Card className="mx-2.5 mb-2.5 overflow-hidden rounded-lg">
           <CardHeader className="flex min-h-8 flex-row items-center justify-between gap-2 border-b border-border/60 px-2 py-1.5">
@@ -15082,7 +15521,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
   const rightPane = (
     <RightSidebarPanel
       ref={agentRightPaneRef}
-      variant={rightPaneTab === "changes" || rightPaneTab === "worktree" || rightPaneTab === "review"
+      variant={rightPaneTab === "changes" || rightPaneTab === "worktree" || rightPaneTab === "review" || rightPaneTab === "filePreview" || rightPaneTab === "turnDiff"
         ? "workspace"
         : rightPaneTab === "terminal"
           ? "terminal"
@@ -15270,41 +15709,6 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           selectedFile={selectedWorktreeFile}
           selectedEntry={selectedWorktreeEntry}
           selectedContent={selectedWorktreeContent}
-          turnDiffFiles={turnDiffPanel?.files || null}
-          turnDiffTitle={turnDiffPanel?.label}
-          turnDiffInitialPath={turnDiffPanel?.initialPath}
-          canRestoreOfficeVersion={officeRestoreCount > 0 && Boolean(selectedAttachmentPreviewPath)}
-          onRestoreOfficeVersion={() => void restoreOfficePreviousVersion(selectedAttachmentPreviewPath)}
-          attachmentPreviewPath={selectedAttachmentPreviewPath}
-          onRequestModify={(attachmentPath, attachmentContent) => {
-            const fileName = attachmentPath.split(/[\\/]/).filter(Boolean).pop() || attachmentPath;
-            const base64 = (attachmentContent?.dataBase64 || "").trim();
-            const mime = attachmentContent?.mime || "application/octet-stream";
-            // 请求修改必须把文件真实绑定给模型：优先复用右侧预览的本地源路径；
-            // 纯 base64 时走 composer 既有发送管线（可抽取内联正文，否则落盘给路径）。
-            const attachment: AgentAttachment = {
-              id: `file-${makeId()}`,
-              kind: "file",
-              filename: fileName,
-              mime,
-              dataUrl: base64 ? `data:${mime};base64,${base64}` : "",
-              sourcePath: selectedAttachmentPreviewPath || undefined
-            };
-            appendAgentAttachments([attachment]);
-            setAgentDraftText(`请修改附件「${fileName}」，完成后说明改动点。`, { focus: true });
-          }}
-          onOpenExternalAttachment={() => {
-            if (!selectedAttachmentPreviewPath) return;
-            void invoke("open_local_path", { path: selectedAttachmentPreviewPath }).catch((error) => {
-              setError(String(error));
-              setMessage("打开文件失败");
-            });
-          }}
-          onDownloadAttachment={(base64, fileName, attachmentMime) => {
-            downloadAttachmentCopy(base64, fileName, attachmentMime);
-          }}
-          onCloseAttachmentPreview={() => closeRightFileView()}
-          onCollapseRightPane={() => setRightDrawerOpen(false)}
           viewMode={selectedWorktreeViewMode}
           committing={committing}
           pushing={pushing}
@@ -15332,7 +15736,6 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           onPatchWindowChange={handleWorktreePatchWindowChange}
           onToggleDir={toggleWorktreeDir}
           onOpenFile={(path) => {
-            setSelectedAttachmentPreviewPath("");
             setSelectedWorktreeLine(undefined);
             setSelectedWorktreeViewMode("auto");
             void refreshSelectedWorktreePatch(path);
@@ -15346,6 +15749,65 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           onCopyText={(text) => void copyText(text)}
           onBeginResize={(clientX) => beginSplitDrag("changes", clientX)}
         /></Profiler>
+        </div>
+      ) : null}
+
+      {/* 文件预览页签：附件卡/工作区文档/office 实时预览的独立渲染面，
+          与 git 面板零状态交集（visited 懒保活同 browser/terminal 模式）。 */}
+      {rightFilePreviewPane && visitedRightTabs.has("filePreview") ? (
+        <div
+          className={cn("h-full min-h-0", rightPaneTab !== "filePreview" && "hidden")}
+          aria-hidden={rightPaneTab !== "filePreview"}
+        >
+          <Profiler id="wb-file-preview" onRender={onBranchRender}><FilePreviewPanel
+            previewPath={rightFilePreviewPane.path}
+            displayName={rightFilePreviewPane.label}
+            content={rightFilePreviewPane.content}
+            canRestorePreviousVersion={rightFilePreviewPane.officeRestoreCount > 0}
+            onRestorePreviousVersion={() => void restoreOfficePreviousVersion(rightFilePreviewPane.path)}
+            onRequestModify={(previewPath, previewContent) => {
+              const fileName = previewPath.split(/[\\/]/).filter(Boolean).pop() || previewPath;
+              const base64 = (previewContent.dataBase64 || "").trim();
+              const mime = previewContent.mime || "application/octet-stream";
+              // 请求修改必须把文件真实绑定给模型：本地源路径优先；纯 base64 走 composer 既有发送管线。
+              const attachment: AgentAttachment = {
+                id: `file-${makeId()}`,
+                kind: "file",
+                filename: fileName,
+                mime,
+                dataUrl: base64 ? `data:${mime};base64,${base64}` : "",
+                sourcePath: rightFilePreviewPane.path
+              };
+              appendAgentAttachments([attachment]);
+              setAgentDraftText(`请修改附件「${fileName}」，完成后说明改动点。`, { focus: true });
+            }}
+            onDownload={(base64, fileName, attachmentMime) => downloadAttachmentCopy(base64, fileName, attachmentMime)}
+            onOpenExternal={() => {
+              void invoke("open_local_path", { path: rightFilePreviewPane.path }).catch((error) => {
+                setError(String(error));
+                setMessage("打开文件失败");
+              });
+            }}
+            onCopyPath={(copiedPath) => void copyText(copiedPath)}
+            onCollapse={() => setRightDrawerOpen(false)}
+            className="rounded-none border-0"
+          /></Profiler>
+        </div>
+      ) : null}
+
+      {/* 回合改动页签：消息流回合汇总卡片的独立查看面（不再整面板寄宿变更页签）。 */}
+      {rightTurnDiffPane && visitedRightTabs.has("turnDiff") ? (
+        <div
+          className={cn("h-full min-h-0", rightPaneTab !== "turnDiff" && "hidden")}
+          aria-hidden={rightPaneTab !== "turnDiff"}
+        >
+          <Profiler id="wb-turn-diff" onRender={onBranchRender}><TurnDiffViewer
+            key={rightTurnDiffPane.initialPath || "__default__"}
+            files={rightTurnDiffPane.files}
+            title={rightTurnDiffPane.label}
+            initialPath={rightTurnDiffPane.initialPath}
+            onExit={closeTurnDiffPane}
+          /></Profiler>
         </div>
       ) : null}
 
@@ -15423,6 +15885,9 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         skills: appText.skills,
         browser: "浏览器",
         assetGraph: "记忆",
+        // 文件预览页签：label 用展示名（文件名/相对路径），胶囊已有 truncate。
+        filePreview: rightFilePreviewPane?.label || "文件预览",
+        turnDiff: rightTurnDiffPane?.label || "回合改动",
         childSession: childSessionPane?.title || "子任务",
       }}
       fileTabLabel={standaloneRightFileTab?.label}
@@ -15430,10 +15895,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       closeTabLabel={appText.close}
       onSelectTab={selectRightPaneTab}
       onCloseTab={closeRightPaneTab}
-      onCloseFileTab={() => {
-        if (turnDiffPanel) setTurnDiffPanel(null);
-        else closeRightFileView();
-      }}
+      onCloseFileTab={closeRightFileView}
     >
       {rightPane}
     </RightSidebar>
@@ -15450,7 +15912,8 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       : mainMode === "home"
         ? // 首页：底板本身，与导航空布同色，不抬起独立面板
           "bg-transparent"
-        : // 设置/插件/自动化/记忆等：整页面板突出，阴影落在导航与内容侧
+        : // 设置/插件/自动化/记忆等：整页面板突出，阴影落在导航与内容侧；
+          // 左圆角凹区透出侧栏延伸段（不露画布底板色）
           "relative z-[3] rounded-l-[14px] bg-background shadow-[var(--gt-elev-sidebar)]"
   );
 
@@ -15782,7 +16245,6 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
         selectedProvider={agentProviderPickerProvider}
         connectedProviders={agentConnectedProviders}
         providerNames={agentProviderNames}
-        modelCountsByProvider={agentProviderPickerModelCounts}
         modelsByProvider={agentModelsByProvider}
         configuredModelsByProvider={agentConfiguredModelsByProvider}
         configuredModelNamesByProvider={agentConfiguredModelNamesByProvider}
@@ -15915,7 +16377,8 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
       className={cn(
         "wb-editor-inner absolute inset-0 flex min-h-0 flex-col overflow-hidden bg-background",
         // 对话是浮在首页底板之上的阅读面，z 序高于 home；进出与侧栏同拍位移+淡化，
-        // 一个整体入场；投影与其他模块浮层同源
+        // 一个整体入场；投影与其他模块浮层同源。左圆角凹区透出的是侧栏列的向右延伸段
+        // （Workbench 侧栏盒宽 = 可见宽 +14px，压在内容区之下），衔接处不露画布底板色
         mainMode === "agent" ? "z-[2] shadow-[var(--gt-elev-sidebar)]" : "pointer-events-none z-0"
       )}
       initial={false}
@@ -15942,11 +16405,17 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
     >
       {/* 标题带左端给 fixed 开关按钮让位（AGENT_HEADER_TOGGLE_RESERVED，含 CardHeader
           px-6 后标题起点=editor 内 112）——仅侧栏收起时生效（展开态按钮在侧栏区域内，
-          不压 editor，标题保持原起点）。 */}
+          不压 editor，标题保持原起点）。单面板扫动下 padding 必须与 editor 让位
+          （margin-right）同曲线同步渐变：标题起点(t)=196+180·e(t) 全程恒在按钮右缘
+          （172）右侧——padding 直写 + margin 渐变会让展开帧标题起点跳到 84，与按钮
+          重叠一拍（按钮压文字）。模式切换/减弱动态下几何瞬变，padding 直写同帧。 */}
       {displayAgentPanels.length <= 1 ? (
         <div
           className="relative min-w-0 shrink-0 overflow-hidden"
-          style={headerToggleReserved ? { paddingLeft: AGENT_HEADER_TOGGLE_RESERVED - 24 } : undefined}
+          style={{
+            paddingLeft: headerToggleReserved ? AGENT_HEADER_TOGGLE_RESERVED - 24 : 0,
+            transition: sidebarInstant || reduceMotion ? undefined : `padding-left 0.32s ${SIDEBAR_SWEEP_EASE}`,
+          }}
         >
           <EditorSessionHeader
             title={activeAgentSession?.title || (draftAgentSession ? appText.newSession : "会话摘要")}
@@ -16395,6 +16864,33 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
           {pluginsPage}
         </div>
       ) : null}
+      {visitedMainModes.has("library") && sidebarLayoutSettled ? (
+        <div
+          className={cn("absolute inset-0 z-[3] flex", mainMode !== "library" && "pointer-events-none")}
+          aria-hidden={mainMode !== "library"}
+          inert={mainMode !== "library" ? true : undefined}
+        >
+          <motion.div
+            key="library-editor"
+            className={editorShellClass}
+            initial={{ opacity: 0, x: 24 }}
+            animate={mainMode === "library" ? { opacity: 1, x: [24, 0] } : { opacity: 0, x: 0 }}
+            transition={{ type: "spring", stiffness: 380, damping: 36 }}
+          >
+            <LibraryView
+              focusPath={libraryFocusPath}
+              onHandToAgent={(payload) => void handoffLibraryToAgent(payload)}
+              handoffSessions={Object.entries(sidebarAgentSessionsByRepo)
+                .flatMap(([repoPath, sessions]) =>
+                  sessions
+                    .filter((item) => item.sessionKind !== "subagent")
+                    .map((item) => ({ id: item.id, title: item.title, repoPath }))
+                )
+                .slice(0, 30)}
+            />
+          </motion.div>
+        </div>
+      ) : null}
       {mainMode === "settings" && sidebarLayoutSettled ? (
         <div className="absolute inset-0 z-[3] flex">{settingsPage}</div>
       ) : null}
@@ -16732,6 +17228,7 @@ function getMissingRuntimeDeps(status: RuntimeRequirementsStatus): RuntimeDepNam
             onRightPanelResizeStart={() => beginSplitDrag("right", 0)}
             onRightPanelResizeEnd={() => setDraggingSplit(null)}
             panelPlacement={panelPlacement}
+            sidebarExtend={mainMode !== "home"}
           />
         </SidebarProvider>
 

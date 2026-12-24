@@ -238,6 +238,7 @@ fn main() {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .manage(commands::watch::GitWorktreeWatcherState::default())
+        .manage(commands::library::LibraryWatcherState::default())
         // 窗口状态持久化：保存/恢复 size、position、maximized（首次启动用 tauri.conf 默认）。
         .plugin(
             tauri_plugin_window_state::Builder::default()
@@ -302,6 +303,14 @@ fn main() {
             app.manage(std::sync::Arc::new(
                 commands::browser_controller::BrowserActionRegistry::default(),
             ));
+            // 长驻 client.db 连接：WAL/-shm 随应用存活常驻，不再随命令级连接开关闪现。
+            // 失败降级（不阻断启动）：各命令仍走 open_db 兜底，仅退化为旁路文件闪现。
+            match commands::db::open_db(app.handle()) {
+                Ok(conn) => {
+                    app.manage(commands::db::PinnedClientDb(std::sync::Mutex::new(conn)));
+                }
+                Err(e) => eprintln!("pinned client.db open failed: {e}"),
+            }
             // 钳制主窗口不超出当前屏幕可用区：Windows 高 DPI（125%/150%）+ 任务栏下，
             // 默认或恢复的窗口尺寸可能超出屏幕致底部被任务栏遮挡，需手动最大化才完整。
             if let Some(window) = app.get_webview_window("main") {
@@ -522,6 +531,33 @@ fn main() {
             commands::db::db_add_repository,
             commands::db::db_list_repositories,
             commands::db::db_remove_repository,
+            commands::library::library_settings_get,
+            commands::library::library_storage_overview,
+            commands::library::library_settings_set,
+            commands::library::library_root,
+            commands::library::library_bootstrap,
+            commands::library::library_rescan,
+            commands::library::library_list,
+            commands::library::library_search,
+            commands::library::library_pin,
+            commands::library::library_hide_recent,
+            commands::library::library_watch_start,
+            commands::library::library_read_text,
+            commands::library::library_read_binary,
+            commands::library::library_write_binary,
+            commands::library::library_migrate,
+            commands::library::library_write_text,
+            commands::library::library_trash,
+            commands::library::library_restore,
+            commands::library::library_purge,
+            commands::library::library_trash_empty,
+            commands::library::library_create_doc,
+            commands::library::library_create_group,
+            commands::library::library_groups,
+            commands::library::library_rename,
+            commands::library::library_move,
+            commands::library::library_pick_files,
+            commands::library::library_upload,
             commands::share::share_create,
             commands::share::share_import,
             commands::share::share_import_cancel,

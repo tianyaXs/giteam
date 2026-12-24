@@ -157,9 +157,9 @@ html.wb-split-resizing * {
 
 .wb-editor {
   grid-area: editor;
-  /* 画布色铺底，圆角面板露出；阅读面由内部 shell / 设置导航承担。
-     不裁剪：浮层投影需越过边界落到轨条/画布上，越窗由系统裁剪 */
-  background: var(--activity-bg);
+  /* 透明：画布色由 .wb 统一铺底（同色等价）。section 自身不铺底，侧栏的向右延伸段
+     （Workbench aside 盒宽 = 可见宽 +14px）才能透过内容壳左圆角的凹区显示——衔接处
+     露的是侧栏色而非画布底板色。不裁剪：浮层投影需越过边界落到轨条/画布上 */
   display: flex;
   flex-direction: column;
   min-height: 0;

@@ -14,8 +14,11 @@ mod edit_guard;
 mod mcp;
 mod memory_write;
 pub mod office;
+mod plugin_skills;
 mod question;
+mod save_to_library;
 mod session_title;
+pub use save_to_library::SaveToLibraryTool;
 mod shell_resolver;
 mod system_check;
 mod task;
@@ -87,6 +90,7 @@ pub use computer_use::ComputerUseTool;
 pub use edit_guard::{EditGuardTool, ReadRecorderTool};
 pub use mcp::McpTool;
 pub use memory_write::MemoryWriteTool;
+pub use plugin_skills::PluginSkillsTool;
 pub use session_title::SessionTitleTool;
 pub(crate) use session_title::SessionIdSlot;
 pub use office::{
@@ -169,6 +173,9 @@ pub struct GiteamToolFactory {
     /// session_title（总结会话主题改标题）：默认全量（普通会话）或显式包含
     /// 同名项；系统巡检（显式空清单）与子 agent（受限清单）不含。
     title_tool_enabled: bool,
+    /// save_to_library（交付归档进资料库）：默认全量（普通项目会话）或显式
+    /// 包含同名项；系统巡检（显式空清单）与子 agent（受限清单）不含。
+    save_to_library_enabled: bool,
 }
 
 impl GiteamToolFactory {
@@ -257,11 +264,14 @@ impl GiteamToolFactory {
             enabled_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "system_check"));
         let title_tool_enabled =
             enabled_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "session_title"));
+        let save_to_library_enabled =
+            enabled_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "save_to_library"));
         Self {
             asset_graph_enabled,
             office_enabled,
             home_feed_enabled,
             title_tool_enabled,
+            save_to_library_enabled,
             session_slot: Arc::new(std::sync::Mutex::new(None)),
             hub,
             question_enabled,
@@ -293,6 +303,9 @@ impl ToolFactory for GiteamToolFactory {
     fn create_tool_registry(&self, enabled: &[&str], cwd: &Path, config: &Config) -> ToolRegistry {
         let wants_question = enabled.contains(&"question");
         let wants_todo = enabled.contains(&"todowrite");
+        // plugin_skills：能读文件的会话即可下钻插件技能清单（prompt 概览层
+        // 只注入插件名+描述，查询工具是第二层入口）；巡检等无 read 会话不带。
+        let wants_plugin_skills = enabled.contains(&"read");
         // bash 走 Giteam 版（前台护栏 + run_in_background），不再用 pi 内置；
         // bash_output/kill_shell 随 bash 启用，由本工厂显式注册。
         let bash_enabled = enabled.contains(&"bash");
@@ -454,6 +467,10 @@ impl ToolFactory for GiteamToolFactory {
         if self.todo_enabled || wants_todo {
             registry.push(Box::new(TodoTool::new()));
         }
+        if wants_plugin_skills {
+            // 只读本地插件目录，InteractionRisk::Read 免审批，不进 wrap 链。
+            registry.push(Box::new(PluginSkillsTool::new()));
+        }
         // web 工具经 wrap：InteractionRisk::for_tool 归 Network → 自动套 ApprovalTool。
         if self.web_fetch_enabled || wants_web_fetch {
             registry.push(wrap(Box::new(WebFetchTool::new())));
@@ -474,6 +491,11 @@ impl ToolFactory for GiteamToolFactory {
             registry.push(wrap(Box::new(EditXlsxTool::new(cwd.clone()))));
             registry.push(wrap(Box::new(EditDocxTool::new(cwd.clone()))));
             registry.push(wrap(Box::new(EditPptxTool::new(cwd))));
+        }
+        // save_to_library 经 wrap：InteractionRisk 默认归 Write → 自动套
+        // ApprovalTool（默认审批询问，persist_allow 可记忆，资料模块 §4.4/§7）。
+        if self.save_to_library_enabled || enabled.contains(&"save_to_library") {
+            registry.push(wrap(Box::new(SaveToLibraryTool::new(cwd.to_path_buf()))));
         }
         // browser_use 经 wrap：InteractionRisk::for_tool 归 Network → 自动套 ApprovalTool。
         if self.browser_use_enabled || wants_browser_use {

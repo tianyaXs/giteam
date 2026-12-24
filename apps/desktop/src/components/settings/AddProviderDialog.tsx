@@ -37,7 +37,7 @@ export function AddProviderDialog({ open, onOpenChange, onSelectModel, ...setupP
           type="button"
           onClick={() => onOpenChange(false)}
           aria-label="关闭"
-          className="absolute right-4 top-4 z-[1] flex size-8 items-center justify-center rounded-full border border-border/60 bg-card/80 text-muted-foreground transition-colors hover:text-foreground"
+          className="absolute right-4 top-4 z-[2] flex size-8 items-center justify-center rounded-full border border-border/60 bg-card/80 text-muted-foreground transition-colors hover:text-foreground"
         >
           <X className="size-4" />
         </button>

@@ -29,6 +29,10 @@ const DEFAULT_RIGHT_MODULE_VISIBILITY: Record<RightPaneTab, boolean> = {
   childSession: true,
   // 审查=变更模块的钉定形态（点击展开时锚定当前项目），不是独立模块。
   review: true,
+  // 文件预览=事件驱动派生页签（点附件卡/工具文件打开），不属于用户可选模块。
+  filePreview: true,
+  // 回合改动=事件驱动派生页签（点回合汇总卡片打开），不属于用户可选模块。
+  turnDiff: true,
 };
 
 export function useRightModuleVisibility(

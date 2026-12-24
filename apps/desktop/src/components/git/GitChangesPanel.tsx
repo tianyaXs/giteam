@@ -17,8 +17,6 @@ import {
   RotateCcwIcon
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { TurnDiffViewer } from "../agent/TurnDiffViewer";
-import type { TurnModifiedFile } from "../agent/TurnDiffViewer";
 import type { DesktopTheme } from "../../lib/desktopPreferences";
 import type { GitWorktreeEntry, GitWorktreeFileContent } from "../../lib/types";
 import {
@@ -65,12 +63,6 @@ type WorktreeChangeStats = {
 };
 
 type GitChangesPanelProps = {
-  /** 「本轮改动」查看器数据：设置时面板切换为回合 diff 视图（右侧栏页签体系）。 */
-  turnDiffFiles?: TurnModifiedFile[] | null;
-  /** 查看器标题（区分轮次，如「第 3 轮改动」）。 */
-  turnDiffTitle?: string;
-  /** 初始选中文件（点卡片某文件行进入时定位到它）。 */
-  turnDiffInitialPath?: string;
   branchName: string;
   changesSidebarWidth: number;
   isResizing: boolean;
@@ -84,16 +76,6 @@ type GitChangesPanelProps = {
   selectedFile: string;
   selectedEntry: GitWorktreeEntry | null;
   selectedContent: GitWorktreeFileContent;
-  canRestoreOfficeVersion?: boolean;
-  onRestoreOfficeVersion?: () => void;
-  /** 附件预览模式：右侧展示的是会话附件而非 git 工作区文件。 */
-  attachmentPreviewPath?: string;
-  /** 请求修改：把右侧预览文件及其可用内容（路径/base64/mime）一起交给 composer 附件管线。 */
-  onRequestModify?: (path: string, content?: GitWorktreeFileContent) => void;
-  onOpenExternalAttachment?: () => void;
-  onDownloadAttachment?: (base64: string, fileName: string, mime?: string) => void;
-  onCloseAttachmentPreview?: () => void;
-  onCollapseRightPane?: () => void;
   selectedLine?: number;
   viewMode?: "auto" | "editor" | "diff";
   committing: boolean;
@@ -334,9 +316,6 @@ const DiffFileContent = memo(function DiffFileContent({ model }: { model: DiffFi
 // 均已反映在 entries/stagedTree/branchName 等数据 props 中，UI 与 handler
 // 同帧陈旧、同帧刷新，操作语义自洽）。lineStats 是调用点内联新建对象，浅比较。
 export const GitChangesPanel = memo(function GitChangesPanel({
-  turnDiffFiles,
-  turnDiffTitle,
-  turnDiffInitialPath,
   branchName,
   changesSidebarWidth,
   isResizing,
@@ -350,14 +329,6 @@ export const GitChangesPanel = memo(function GitChangesPanel({
   selectedFile,
   selectedEntry,
   selectedContent,
-  canRestoreOfficeVersion,
-  onRestoreOfficeVersion,
-  attachmentPreviewPath,
-  onRequestModify,
-  onOpenExternalAttachment,
-  onDownloadAttachment,
-  onCloseAttachmentPreview,
-  onCollapseRightPane,
   selectedLine,
   viewMode = "auto",
   committing,
@@ -393,7 +364,6 @@ export const GitChangesPanel = memo(function GitChangesPanel({
   const standaloneFileView = viewMode !== "auto";
   const singleFile = viewMode === "editor" || (viewMode !== "diff" && !selectedEntry);
   const inlineDiff = true;
-  const attachmentMode = Boolean(attachmentPreviewPath);
   const previewSupported = selectedContent.previewSupported !== false;
   const previewReason = selectedContent.previewReason || "该文件可能是二进制文件或包含不可解析内容，暂不支持文本预览。";
   const previewFileName = selectedFile.split(/[\\/]/).pop() || selectedFile;
@@ -408,39 +378,6 @@ export const GitChangesPanel = memo(function GitChangesPanel({
   const showSyncState = !hasCommittableChanges && syncable;
   const idleDisabled = !hasCommittableChanges && !syncable;
   const [directoryPaneOpen, setDirectoryPaneOpen] = useState(false);
-  const [previewZoom, setPreviewZoom] = useState(1);
-  const [previewZoomAuto, setPreviewZoomAuto] = useState(true);
-  const previewZoomAutoRef = useRef(true);
-  const applyPreviewZoom = useCallback((zoom: number) => {
-    setPreviewZoom(zoom);
-  }, []);
-  const applyAutoFitZoom = useCallback((zoom: number) => {
-    if (!previewZoomAutoRef.current) return;
-    setPreviewZoom(zoom);
-  }, []);
-  const applyPreviewZoomAuto = useCallback((auto: boolean) => {
-    previewZoomAutoRef.current = auto;
-    setPreviewZoomAuto(auto);
-  }, []);
-  const changePreviewZoom = useCallback((zoom: number) => {
-    // -1 是工具栏「适合宽度」哨兵：回到自动适配，比例交由 viewer 测量回调下发。
-    if (zoom < 0) {
-      previewZoomAutoRef.current = true;
-      setPreviewZoomAuto(true);
-      return;
-    }
-    previewZoomAutoRef.current = false;
-    setPreviewZoomAuto(false);
-    setPreviewZoom(zoom);
-  }, []);
-  // 切换附件时恢复自动适配，避免上一文件的缩放残留。
-  // 这里把 zoom 重置为 1（100%）作为"未量测"基线：viewer 会先按 100% 布局量出
-  // fit-width，再回调把工具栏改成真实适配比例（大多数文档约为 60%~110%）。
-  useEffect(() => {
-    previewZoomAutoRef.current = true;
-    setPreviewZoomAuto(true);
-    setPreviewZoom(1);
-  }, [attachmentPreviewPath]);
   const directoryPaneLabel = directoryPaneOpen ? "收起目录区" : "展开目录区";
   const directoryTrackWidth = directoryPaneOpen ? "min(var(--changes-sidebar-width, 276px), 42%)" : "0px";
   const changesGridColumns = directoryPaneOpen
@@ -631,53 +568,6 @@ export const GitChangesPanel = memo(function GitChangesPanel({
         </Empty>
       );
     }
-    if (attachmentMode) {
-      const shell = shellClassName ?? "gt-monaco-diff-shell";
-      let body: ReactNode;
-      if (shouldUseDocumentPreview) {
-        body = (
-          <Suspense fallback={(
-            <Empty className="h-full rounded-none border-0">
-              <EmptyDescription>Loading document preview...</EmptyDescription>
-            </Empty>
-          )}>
-            <DocumentPreviewViewer
-              filePath={selectedFile}
-              content={selectedContent}
-              zoom={previewZoom}
-              zoomAuto={previewZoomAuto}
-              onFitZoomReady={applyAutoFitZoom}
-              canRestorePreviousVersion={canRestoreOfficeVersion}
-              onRestorePreviousVersion={() => onRestoreOfficeVersion?.()}
-              setPreviewZoom={applyPreviewZoom}
-              setPreviewZoomAuto={applyPreviewZoomAuto}
-            />
-          </Suspense>
-        );
-      } else {
-        body = renderUnsupportedPreview();
-      }
-      return (
-        <div className={`${shell} gt-monaco-diff-shell-document`}>
-          <Suspense fallback={<div className="h-11 shrink-0 border-b border-border/55 bg-card/70" aria-hidden="true" />}>
-            <DocumentPreviewToolbar
-              filePath={attachmentPreviewPath || selectedFile}
-              mime={selectedContent.mime}
-              hasBinary={Boolean(selectedContent.dataBase64)}
-              zoom={previewZoom}
-              zoomAuto={previewZoomAuto}
-              onZoomChange={changePreviewZoom}
-              onRequestModify={() => onRequestModify?.(selectedFile, selectedContent)}
-              onDownload={() => void onDownloadAttachment?.(selectedContent.dataBase64 || "", selectedFile, selectedContent.mime)}
-              onOpenExternal={() => onOpenExternalAttachment?.()}
-              onCopyPath={() => onCopyText(selectedFile)}
-              onCollapse={() => (onCollapseRightPane ? onCollapseRightPane() : onCloseAttachmentPreview?.())}
-            />
-          </Suspense>
-          <div className="gt-document-preview-body min-h-0 flex-1">{body}</div>
-        </div>
-      );
-    }
     if (shouldUseDocumentPreview) {
       const shell = shellClassName ?? "gt-monaco-diff-shell";
       return (
@@ -691,8 +581,6 @@ export const GitChangesPanel = memo(function GitChangesPanel({
               <DocumentPreviewViewer
                 filePath={selectedFile}
                 content={selectedContent}
-                canRestorePreviousVersion={canRestoreOfficeVersion}
-                onRestorePreviousVersion={() => onRestoreOfficeVersion?.()}
               />
             </Suspense>
           </div>
@@ -774,19 +662,6 @@ export const GitChangesPanel = memo(function GitChangesPanel({
     );
   }
 
-  // 「本轮改动」页签：数据在时整面板切换为回合 diff 视图（复用右侧栏容器与页签体系）。
-  if (turnDiffFiles && turnDiffFiles.length > 0) {
-    return (
-      <div className="flex h-full min-h-0 flex-col bg-background">
-        <TurnDiffViewer
-          key={turnDiffInitialPath || "__default__"}
-          files={turnDiffFiles}
-          title={turnDiffTitle}
-          initialPath={turnDiffInitialPath}
-        />
-      </div>
-    );
-  }
 
   return (
     <div
@@ -988,11 +863,6 @@ export const GitChangesPanel = memo(function GitChangesPanel({
     prev.selectedFile === next.selectedFile &&
     prev.selectedEntry === next.selectedEntry &&
     prev.selectedContent === next.selectedContent &&
-    prev.turnDiffFiles === next.turnDiffFiles &&
-    prev.turnDiffTitle === next.turnDiffTitle &&
-    prev.turnDiffInitialPath === next.turnDiffInitialPath &&
-    prev.canRestoreOfficeVersion === next.canRestoreOfficeVersion &&
-    prev.attachmentPreviewPath === next.attachmentPreviewPath &&
     prev.selectedLine === next.selectedLine &&
     prev.viewMode === next.viewMode &&
     prev.committing === next.committing &&

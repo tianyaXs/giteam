@@ -134,6 +134,8 @@ struct PiControlCreateSessionRequest {
     no_session: Option<bool>,
     /// 单次 run 最大工具迭代次数；None/省略 = 不限制。
     max_tool_iterations: Option<usize>,
+    /// 固定显示名（如「交给 Agent」投递的目标名）；None = 由首条消息派生。
+    display_title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1766,7 +1768,7 @@ fn handle_api_request(req: HttpRequest, remote_ip: Option<IpAddr>) -> (u16, Valu
             parent_tool_call_id: None,
             session_kind: "primary".to_string(),
             parent_event_sink: None,
-            display_title: None,
+            display_title: request.display_title,
         };
         ensure_stable_process_cwd();
         return match pi_block_on(PiAgentService::global().create_session(config)) {

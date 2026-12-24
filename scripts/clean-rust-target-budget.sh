@@ -38,7 +38,11 @@ TARGETS=(
 active_builds=$(pgrep -fl '(^|/)(rustc|cargo)( |$)' 2>/dev/null || true)
 
 for target in "${TARGETS[@]}"; do
-  [ -f "$target/CACHEDIR.TAG" ] || continue
+  # CACHEDIR.TAG 缺失 = cargo 未认领该目录（或历史 target 早于该机制）；只要求目录
+  # 是 cargo 布局（含 .rustc_info.json）即照管，避免历史目录被永久静默跳过。
+  if [ ! -f "$target/CACHEDIR.TAG" ] && [ ! -f "$target/.rustc_info.json" ]; then
+    continue
+  fi
   size_kb=$(du -sk "$target" | cut -f1)
   threshold_kb=$budget_kb
   [ "$emergency" -eq 1 ] && threshold_kb=$((8 * 1024 * 1024))
@@ -63,6 +67,10 @@ for target in "${TARGETS[@]}"; do
   else
     log "[clean] $target ($desc)"
     cargo clean --target-dir "$target" >/dev/null 2>&1 || find "$target" -mindepth 1 -delete
+    # 清理后重立 cargo 的缓存目录声明（cargo clean 会连同旧 tag 一并删除；
+    # 内容与 cargo 实写一致，缺失只影响备份工具对目录的识别，不阻塞下次清理）。
+    mkdir -p "$target" 2>/dev/null
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n' > "$target/CACHEDIR.TAG" 2>/dev/null
   fi
 done
 

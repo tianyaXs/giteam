@@ -75,6 +75,8 @@ impl InteractionRisk {
         match tool {
             // task：启动子 session 本身不写盘（子内写操作仍走 Approval）。
             "read" | "grep" | "find" | "ls" | "bash_output" | "task" | "todowrite"
+            // plugin_skills：只读本地插件技能目录，无副作用。
+            | "plugin_skills"
             | "question"
             // 资产图谱三件套：只读 SQLite，无副作用。
             | "asset_context" | "asset_search" | "asset_precedents"

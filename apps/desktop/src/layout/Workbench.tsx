@@ -1,13 +1,24 @@
 import type { CSSProperties, ReactNode } from "react";
-import { motion, useReducedMotion } from "motion/react";
+import { useReducedMotion } from "motion/react";
 import { ElasticSplitter } from "../components/elastic-panel-resize/ElasticSplitter";
 
 export type PanelPlacement = "bottom" | "right" | "hidden";
 
 const SIDEBAR_MIN_WIDTH = 292;
 const SIDEBAR_MAX_WIDTH = 340;
+/* 侧栏向右延伸段：盒宽比可见宽度多出的量（=内容壳左圆角半径）。多出的部分压在内容
+   区之下（aside z-2 < section z-3），只在内容壳左圆角的凹区透出侧栏色——衔接处不露
+   画布底板色；拖拽调宽时延伸段随侧栏整体活动。布局流用负 margin 拉回（内容区起点=
+   可见宽度处），可见宽度与拖拽边界（292-340）语义不变。首页（底板语义、壳透明无圆角）
+   不延伸——section 已透明，延伸段会整条透出成白带 */
+const SIDEBAR_EXTEND = 14;
 const RIGHT_PANEL_MIN_WIDTH = 520;
 const RIGHT_PANEL_MAX_WIDTH = 1120;
+
+// 扫动曲线：设计系统 motion token（320ms + 强 ease-out 贝塞尔），对齐
+// --gt-sidebar-motion-duration/ease。单调无过冲、缓入缓出，比物理 spring 稳定平缓
+// （spring 速度继承会在连续切换中产生回摆）。
+const SWEEP_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 
 export function Workbench(props: {
   activityBar: ReactNode;
@@ -21,12 +32,15 @@ export function Workbench(props: {
   /** 面板可见性（对话模式且几何已落位）。与 sidebarCollapsed 分离：模式切换时
    *  旧页先淡出 → 几何瞬时落位 → 面板随新页整体浮入；手动开关时两者同步变化。 */
   sidebarVisible?: boolean;
-  /** 模式切换通道：几何瞬时落位（duration 0）；false = 手动开关，扫动 + 不提前淡出。 */
+  /** 模式切换通道：几何瞬时落位；false = 手动开关，扫动 + 不提前淡出。 */
   sidebarInstant?: boolean;
   /** 多面板通道：同屏多会话时扫动动画期间 editor 每帧变宽，各面板消息文本逐帧断行
    *  （全量 reflow×20 帧）必卡——几何跳过扫动瞬时落位（一次 reflow）；单面板保留扫动观感。
    *  用户裁决：多面板「没有滑动、一次到位」即可。 */
   sidebarSweepInstant?: boolean;
+  /** 侧栏向右延伸段（SIDEBAR_EXTEND）：对话/模块内容壳有左圆角需要凹区透侧栏色时开；
+   *  首页底板（壳透明无圆角）关，否则延伸段在透明 section 下整条露出成白带 */
+  sidebarExtend?: boolean;
   sidebarResizing: boolean;
   rightPanelResizing?: boolean;
   onSidebarWidthChange: (width: number) => void;
@@ -37,33 +51,34 @@ export function Workbench(props: {
   onRightPanelResizeEnd?: () => void;
 }) {
   const reduceMotion = useReducedMotion();
-  // 几何扫动用设计系统 motion token（320ms + 强 ease-out 贝塞尔）：单调无过冲、缓入缓出，
-  // 比物理 spring 更稳定平缓（spring 速度继承会在连续切换中产生回摆）。
-  // 对齐 --gt-sidebar-motion-duration/ease。
-  const modeSwitchEase: [number, number, number, number] = [0.22, 1, 0.36, 1];
-  const sweepTransition = { duration: 0.32, ease: modeSwitchEase };
-  // 按属性覆盖（官方 transition 语法）：几何走 tween 扫动，opacity 按通道分流——
-  // 模式切换 200ms 与阅读面同步单元淡入淡出；手动收起延迟到扫动尾段（300ms）才隐去，
-  // 手动展开立即以 160ms 显回；被覆盖后 opacity=0，消除面板落在轨条上的幻影投影
-  const sidebarTransition = reduceMotion
-    ? { duration: 0 }
-    : {
-        // 模式切换：几何瞬时落位（旧页已淡出，落位不可见），面板随新页 200ms 淡入；
-        // 手动开关：320ms 扫动，收起尾段（300ms 后）才隐去、展开立即显回；
-        // 多面板（sidebarSweepInstant）：几何同样瞬时落位——扫动逐帧 reflow 必卡
-        width: props.sidebarInstant || props.sidebarSweepInstant ? { duration: 0 } : sweepTransition,
-        marginRight: props.sidebarInstant || props.sidebarSweepInstant ? { duration: 0 } : sweepTransition,
-        opacity: props.sidebarInstant
-          ? { duration: 0.2, ease: modeSwitchEase }
-          : props.sidebarCollapsed
-            ? { duration: 0.16, ease: modeSwitchEase, delay: 0.3 }
-            : { duration: 0.16, ease: modeSwitchEase },
-      };
-  const splitterTransition = reduceMotion
-    ? { duration: 0 }
-    : props.sidebarSweepInstant
-      ? { duration: 0 }
-      : { duration: 0.32, ease: modeSwitchEase };
+  // 侧栏壳层（侧栏/左分割条/右栏）完全脱离 motion 插值管线，几何与显隐由 React
+  // style 直写、扫动用 CSS transition。原因（结构性，调参救不了）：motion 的
+  // duration:0「瞬时」终值并非同步写 DOM——被排进 motion 帧循环（animateSingleValue
+  // 的 shouldSkip 分支走 frame.update(...)，rAF 下一帧落地），晚 React commit 一帧。
+  // 展开瞬间撕出混合帧：面板头让位 padding 已消失（标题左移）而 marginRight 未切
+  // （editor 未让位）——「面板向左抖一下再展开」的晃感即此。同一状态的派生写入必须
+  // 走单一提交管线（VS Code 侧栏=根 class + CSS 派生、shadcn Sidebar=纯 CSS
+  // transition 同思想），本处联动量小，React 同帧 style 即等价形态。
+  // 瞬变通道（多面板终态 / reduce-motion）不带 transition=与 padding 同帧原子；
+  // 单面板扫动用 CSS 布局渐变（与 motion 的 JS tween 同为逐帧 reflow，省每帧 JS 写入）。
+  const instantShell = props.sidebarSweepInstant || Boolean(reduceMotion);
+  const sweep = `width 0.32s ${SWEEP_EASE}, margin-right 0.32s ${SWEEP_EASE}`;
+  // opacity 分流逐项对齐历史语义：模式切换 200ms 随新页整体浮入；手动收起延迟到
+  // 扫动尾段（300ms）才隐去（消除面板落在轨条上的幻影投影）；手动展开立即显回。
+  const sidebarTransitionCss = instantShell
+    ? "none"
+    : props.sidebarInstant
+      ? `opacity 0.2s ${SWEEP_EASE}`
+      : props.sidebarCollapsed
+        ? `${sweep}, opacity 0.16s ${SWEEP_EASE} 0.3s`
+        : `${sweep}, opacity 0.16s ${SWEEP_EASE}`;
+  // splitter 的 margin 必须与 width 同曲线同步渐变：净占 = width + margin 左右，
+  // 展开态恒 0（32-16×2）。margin 直写 + width 渐变会撕出一帧净占跳变——收起帧一
+  // 净占 +32（editor 先右跳再滑回）、展开帧一 -32（editor 先左跳再滑回），
+  // 即「动作中晃一下」的来源。同 duration 同 ease → 净占(t) 恒 0，editor 零扰动。
+  const splitterTransitionCss = instantShell
+    ? "none"
+    : `width 0.32s ${SWEEP_EASE}, margin-left 0.32s ${SWEEP_EASE}, margin-right 0.32s ${SWEEP_EASE}, opacity 0.32s ${SWEEP_EASE}`;
   const cls =
     (props.panelPlacement === "right"
       ? "wb wb-panel-right"
@@ -73,6 +88,7 @@ export function Workbench(props: {
     (!props.activityBar ? " wb-no-activity" : "") +
     (props.sidebarCollapsed ? " wb-sidebar-collapsed" : "");
   const resolvedSidebarWidth = Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(props.sidebarWidth)));
+  const sidebarExtendWidth = props.sidebarExtend ? SIDEBAR_EXTEND : 0;
   const resolvedRightPanelWidth = Math.round(props.rightPanelWidth ?? 520);
   const hasActivity = Boolean(props.activityBar);
   const rightPanelOpen = props.panelPlacement === "right";
@@ -104,43 +120,44 @@ export function Workbench(props: {
       >
         {props.activityBar}
       </aside>
-      <motion.aside
+      {/* 层叠浮卡链：轨条画布 < 侧栏列（弧+影落轨条灰） < 内容列（弧+影落侧栏白）。
+          内容列左伸叠在侧栏列上（App 壳 -left-3），弧线凹区露的是侧栏列自己的底色——
+          完整面板的衔接不露画布灰；影从弧线在同色底上自然渐起，无直角切口。 */}
+      <aside
         className="wb-sidebar"
-        initial={false}
-        animate={{
-          // 抽屉模型：面板本体位置永不动；只动画「占据的空间」（margin-right 负值），
-          // 面板向右溢出压在内容区（z-3）之下——收起=被内容区左缘扫过覆盖，展开=被掀开露出。
-          // opacity：由 sidebarVisible 驱动（对话模式且几何已落位才可见），
-          // 幻影落影（收起态面板落在轨条上的影子）随之消除
-          width: resolvedSidebarWidth,
-          marginRight: props.sidebarCollapsed ? -resolvedSidebarWidth : 0,
-          opacity: props.sidebarVisible ? 1 : 0,
-        }}
-        transition={sidebarTransition}
         style={{
           flex: "0 0 auto",
-          width: resolvedSidebarWidth,
+          // 盒宽 = 可见宽 + 延伸段：延伸段压在内容区之下，供内容壳圆角凹区透出侧栏色
+          width: resolvedSidebarWidth + sidebarExtendWidth,
           minWidth: 0,
-          // visible：左右软阴影与溢出面板不被裁切；内部滚动由 DesktopSidebar 负责
+          // visible：软阴影与溢出面板不被裁切；内部滚动由 DesktopSidebar 负责
           overflow: "visible",
           zIndex: 2,
+          // 抽屉模型：面板本体位置永不动；只动画「占据的空间」（margin-right 负值），
+          // 面板向右溢出压在内容区（z-3）之下——收起=被内容区左缘扫过覆盖，展开=被掀开露出。
+          // 展开态让位延伸段（margin=-EXT）保持内容区起点=可见宽度处；收起连延伸段一起让位。
+          // opacity 由 sidebarVisible 驱动（对话模式且几何已落位才可见）。
+          // 首挂载无 before-change style，transition 不触发=等价 motion 的 initial={false}。
+          marginRight: props.sidebarCollapsed
+            ? -(resolvedSidebarWidth + sidebarExtendWidth)
+            : -sidebarExtendWidth,
+          opacity: props.sidebarVisible ? 1 : 0,
+          transition: sidebarTransitionCss,
         }}
       >
         {props.sideBar}
-      </motion.aside>
-      <motion.div
+      </aside>
+      <div
         className={props.sidebarResizing ? "wb-splitter wb-splitter-left active" : "wb-splitter wb-splitter-left"}
-        initial={false}
-        // 收起态 x 归 0：恒驻位移会让 transform 盒超出容器（scrollable overflow）。
-        animate={props.sidebarCollapsed ? { width: 0, opacity: 0, x: 0 } : { width: 32, opacity: 1, x: 0 }}
-        transition={splitterTransition}
         style={{
           flex: "0 0 auto",
           width: props.sidebarCollapsed ? 0 : 32,
           minWidth: 0,
           marginLeft: props.sidebarCollapsed ? 0 : -16,
           marginRight: props.sidebarCollapsed ? 0 : -16,
-          pointerEvents: props.sidebarCollapsed ? "none" : "auto"
+          opacity: props.sidebarCollapsed ? 0 : 1,
+          pointerEvents: props.sidebarCollapsed ? "none" : "auto",
+          transition: splitterTransitionCss,
         }}
       >
         {!props.sidebarCollapsed ? (
@@ -155,7 +172,7 @@ export function Workbench(props: {
             onDragEnd={props.onSidebarResizeEnd}
           />
         ) : null}
-      </motion.div>
+      </div>
       <section
         className="wb-editor"
         style={{
@@ -170,20 +187,18 @@ export function Workbench(props: {
       >
         {props.editor}
       </section>
-      <motion.div
+      <div
         className={props.rightPanelResizing ? "wb-splitter wb-splitter-right active" : "wb-splitter wb-splitter-right"}
         aria-hidden={!rightPanelOpen}
-        initial={false}
-        // 关闭态 x 归 0：恒驻位移会让 transform 盒超出容器（scrollable overflow）。
-        animate={rightPanelOpen ? { width: 32, opacity: 1, x: 0 } : { width: 0, opacity: 0, x: 0 }}
-        transition={splitterTransition}
         style={{
           flex: "0 0 auto",
           width: rightPanelOpen ? 32 : 0,
           minWidth: 0,
           marginLeft: rightPanelOpen ? -16 : 0,
           marginRight: rightPanelOpen ? -16 : 0,
-          pointerEvents: rightPanelOpen ? "auto" : "none"
+          opacity: rightPanelOpen ? 1 : 0,
+          pointerEvents: rightPanelOpen ? "auto" : "none",
+          transition: splitterTransitionCss,
         }}
       >
         {rightPanelOpen && props.onRightPanelWidthChange ? (
@@ -198,30 +213,25 @@ export function Workbench(props: {
             onDragEnd={props.onRightPanelResizeEnd}
           />
         ) : null}
-      </motion.div>
-      <motion.section
+      </div>
+      <section
         className="wb-panel"
         aria-hidden={!rightPanelOpen}
-        initial={false}
-        animate={rightPanelOpen
-          ? { width: resolvedRightPanelWidth, opacity: 1, x: 0, scale: 1 }
-          // 关闭态 x 归 0：自身 overflow:hidden 只裁内容，恒驻 x:28 的 transform 盒
-          // 仍会超出 .wb 右缘（scrollable overflow），与保活层 y:16 同病。
-          : { width: 0, opacity: 0, x: 0, scale: 1 }}
-        transition={sidebarTransition}
         style={{
           display: "flex",
           flex: "0 0 auto",
           width: rightPanelOpen ? resolvedRightPanelWidth : 0,
           minWidth: 0,
+          opacity: rightPanelOpen ? 1 : 0,
           pointerEvents: rightPanelOpen ? "auto" : "none",
           overflow: "hidden",
           borderTop: 0,
-          borderLeft: rightPanelOpen ? "1px solid var(--line)" : 0
+          borderLeft: rightPanelOpen ? "1px solid var(--line)" : 0,
+          transition: sidebarTransitionCss,
         }}
       >
         {props.panel}
-      </motion.section>
+      </section>
     </div>
   );
 }

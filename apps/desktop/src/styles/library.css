@@ -1,0 +1,206 @@
+/* 资料库（文档编辑器 TipTap / 多维表格 AG Grid / 弹层）排版与 giteam 主题对齐 */
+
+.library-root {
+  /* tokens.css 真实次级文字色为 --muted；在资料库作用域内补齐 secondary/tertiary 别名 */
+  --text-secondary: var(--muted);
+  --text-tertiary: color-mix(in srgb, var(--muted) 72%, transparent);
+}
+
+/* 多维表格行级上下文菜单（对齐块操作菜单密度）；社区版无官方 ContextMenu 模块故为自造菜单 */
+.library-bitable-row-menu {
+  min-width: 192px;
+  box-shadow: var(--gt-elev-card), var(--gt-shadow-4);
+}
+
+/* ============================================================
+ * 多维表格共用元素（AG Grid 版 LibraryBitableAgGrid 与看板/详情复用）
+ * ============================================================ */
+
+/* 单选 pill（对齐看板/详情同一套语义色，色值由内联 style 提供） */
+.library-bitable-select-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+/* 勾选框（AG Grid 单元格内） */
+.library-bitable-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+/* ===== AG Grid 版多维表格（LibraryBitableAgGrid） ===== */
+/* 单元格编辑器输入框（AG Grid cellEditor 输出） */
+.library-ag-editor-input {
+  width: 100%;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  padding: 0 8px;
+}
+
+/* 全宽组头行：去 AG Grid 默认行背景，呈现为分隔带（v37 class 带连字符：ag-full-width-row） */
+.library-bitable-ag .ag-full-width-row {
+  background: transparent !important;
+}
+
+
+/* ============================================================
+ * TipTap 版文档编辑器（LibraryTipTapEditor 试点）
+ * ProseMirror 内容排版；un-layered 规则，令牌对齐 giteam 设计系统。
+ * ============================================================ */
+.library-tiptap-body .tiptap {
+  min-height: 100%;
+  /* 左 56 = 块把手区(48) + 呼吸(8)：把手住在页边 gutter 里（Notion/Multica 排版惯例），
+     24px 的窄边放不下把手，会被 measureBlockHandle 的裁剪判定隐藏。 */
+  padding: 8px 24px 48px 56px;
+  outline: none;
+  font-size: 14px;
+  line-height: 1.75;
+  color: var(--text);
+  caret-color: var(--stats-accent);
+}
+.library-tiptap-body .tiptap p {
+  margin: 0.5em 0;
+}
+.library-tiptap-body .tiptap h1,
+.library-tiptap-body .tiptap h2,
+.library-tiptap-body .tiptap h3 {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin: 1.2em 0 0.45em;
+}
+.library-tiptap-body .tiptap h1 { font-size: 1.6em; }
+.library-tiptap-body .tiptap h2 { font-size: 1.32em; }
+.library-tiptap-body .tiptap h3 { font-size: 1.14em; }
+.library-tiptap-body .tiptap ul,
+.library-tiptap-body .tiptap ol {
+  padding-left: 1.4em;
+  margin: 0.5em 0;
+}
+.library-tiptap-body .tiptap ul { list-style: disc; }
+.library-tiptap-body .tiptap ul ul { list-style: circle; }
+.library-tiptap-body .tiptap ol { list-style: decimal; }
+.library-tiptap-body .tiptap blockquote {
+  border-left: 3px solid var(--chrome-line);
+  padding-left: 0.9em;
+  margin: 0.7em 0;
+  color: var(--muted);
+}
+.library-tiptap-body .tiptap code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 0.9em;
+  background: var(--interactive-hover);
+  border: 1px solid var(--chrome-line);
+  border-radius: 4px;
+  padding: 0.08em 0.35em;
+}
+.library-tiptap-body .tiptap pre {
+  background: var(--bg-panel);
+  border: 1px solid var(--chrome-line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 0.7em 0;
+}
+.library-tiptap-body .tiptap pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.library-tiptap-body .tiptap a {
+  color: var(--stats-accent);
+  text-decoration: none;
+  cursor: pointer;
+}
+.library-tiptap-body .tiptap a:hover { text-decoration: underline; }
+.library-tiptap-body .tiptap mark {
+  background: rgba(251, 191, 36, 0.28);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0.05em 0.15em;
+}
+.library-tiptap-body .tiptap img {
+  max-width: 100%;
+  border-radius: 8px;
+}
+.library-tiptap-body .tiptap hr {
+  border: none;
+  border-top: 1px solid var(--chrome-line);
+  margin: 1.2em 0;
+}
+.library-tiptap-body .tiptap table {
+  border-collapse: collapse;
+  margin: 0.7em 0;
+  width: 100%;
+  font-size: 13px;
+}
+.library-tiptap-body .tiptap th,
+.library-tiptap-body .tiptap td {
+  border: 1px solid var(--chrome-line);
+  padding: 6px 10px;
+  text-align: left;
+  min-width: 80px;
+}
+.library-tiptap-body .tiptap th {
+  background: var(--interactive-hover);
+  font-weight: 500;
+}
+/* 任务列表勾选框（tiptap list 输出 li > label > input） */
+.library-tiptap-body .tiptap ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0.2em;
+}
+.library-tiptap-body .tiptap ul[data-type="taskList"] li {
+  display: flex;
+  gap: 0.5em;
+  align-items: flex-start;
+}
+.library-tiptap-body .tiptap ul[data-type="taskList"] input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin-top: 0.35em;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+.library-tiptap-body .tiptap ul[data-type="taskList"] li[data-checked="true"] > div {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+/* placeholder（tiptap/extension-placeholder 输出 p.is-editor-empty::before） */
+.library-tiptap-body .tiptap p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+  color: var(--muted);
+  opacity: 0.6;
+}
+
+/* TipTap 代码块 lowlight 高亮（github-dark 色系精简映射，对齐 giteam 深色面板） */
+.library-tiptap-body .tiptap pre {
+  background: var(--bg-panel);
+  color: var(--text);
+}
+.library-tiptap-body .tiptap pre .hljs-keyword,
+.library-tiptap-body .tiptap pre .hljs-selector-tag,
+.library-tiptap-body .tiptap pre .hljs-literal { color: #c678dd; }
+.library-tiptap-body .tiptap pre .hljs-string,
+.library-tiptap-body .tiptap pre .hljs-attr { color: #98c379; }
+.library-tiptap-body .tiptap pre .hljs-title,
+.library-tiptap-body .tiptap pre .hljs-function { color: #61afef; }
+.library-tiptap-body .tiptap pre .hljs-comment,
+.library-tiptap-body .tiptap pre .hljs-quote { color: #7f848e; font-style: italic; }
+.library-tiptap-body .tiptap pre .hljs-number { color: #d19a66; }

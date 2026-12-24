@@ -32,6 +32,14 @@ window.addEventListener("scroll", () => {
   }
 }, { passive: true });
 
+// 全局禁用原生右键菜单（桌面应用语义）：右键菜单一律由应用自造（repo 图标/资料库列表/Grid
+// 行菜单等），WKWebView 原生菜单（AutoFill/查找/服务）在自造菜单之上叠加弹出真机已复现。
+// preventDefault 在派发完成后才执行默认动作判定，放 window bubble 阶段即可压掉且不干扰
+// 各组件自己的 onContextMenu 处理器弹自造菜单。
+window.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+});
+
 ReactDOM.createRoot(document.getElementById("root")!, {
   onUncaughtError: reportRuntimeError,
   onCaughtError: reportRuntimeError,

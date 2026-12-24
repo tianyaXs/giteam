@@ -34,6 +34,8 @@ pub struct PiCreateSessionRequest {
     pub thinking: Option<String>,
     /// 单次 run 最大工具迭代次数；None/省略 = 不限制。
     pub max_tool_iterations: Option<usize>,
+    /// 固定显示名（如「交给 Agent」投递的目标名）；None = 由首条消息派生。
+    pub display_title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -201,7 +203,7 @@ pub async fn agent_create_session(
         parent_tool_call_id: None,
         session_kind: "primary".to_string(),
         parent_event_sink: None,
-        display_title: None,
+        display_title: request.display_title,
     };
     service()
         .create_session(config)

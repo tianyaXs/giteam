@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Check, ChevronDown, FilePen } from "lucide-react";
+import { Check, ChevronDown, FilePen, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { Badge } from "../ui/badge";
@@ -341,12 +341,15 @@ export function DiffLineRows({ lines }: { lines: ReturnType<typeof diffLines> })
 export function TurnDiffViewer({
   files,
   title,
-  initialPath
+  initialPath,
+  onExit
 }: {
   files: TurnModifiedFile[];
   title?: string;
   /** 初始选中文件（点文件行进入时定位）。 */
   initialPath?: string;
+  /** 退出回合 diff 视图（回落到普通改动列表）。右侧栏页签模式下由宿主注入。 */
+  onExit?: () => void;
 }) {
   const [activePath, setActivePath] = useState(initialPath || "");
   const active = files.find((file) => file.path === activePath) || files[0] || null;
@@ -414,6 +417,17 @@ export function TurnDiffViewer({
         <Badge variant="outline" className="shrink-0 gap-1.5 border-transparent font-mono text-[11px] tabular-nums">
           <StatsBadgeText added={totalAdded} removed={totalRemoved} />
         </Badge>
+        {onExit ? (
+          <button
+            type="button"
+            className="flex size-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-muted-foreground outline-none transition-[background-color,color] hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            title="返回改动列表"
+            aria-label="返回改动列表"
+            onClick={onExit}
+          >
+            <X className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
+          </button>
+        ) : null}
       </div>
       <Separator />
       {/* 代码区：全宽。 */}

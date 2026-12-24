@@ -268,7 +268,7 @@ const DesktopSidebarImpl = memo(function DesktopSidebar(props: DesktopSidebarPro
   return (
     <Sidebar
       collapsible="none"
-      className="h-full overflow-hidden rounded-l-[14px] border-0 bg-sidebar text-sidebar-foreground"
+      className="h-full overflow-hidden rounded-l-[14px] border-0 bg-sidebar pr-[14px] text-sidebar-foreground"
     >
       <SidebarHeader className="shrink-0 gap-1 py-2 pl-[10px] pr-2 pt-10" data-tauri-drag-region>
         <SidebarMenu className="gap-0.5">

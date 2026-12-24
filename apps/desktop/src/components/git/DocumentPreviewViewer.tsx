@@ -1,4 +1,5 @@
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import Lenis from "lenis";
 import JSZip from "jszip";
 import DocViewer, { DocViewerRenderers } from "@cyntler/react-doc-viewer";
 import { Document as PdfDocument, Page as PdfPage, pdfjs } from "react-pdf";
@@ -30,6 +31,8 @@ type DocumentPreviewViewerProps = {
   /** 换文件时回落到默认视图，工具栏同步显示 100% / 自动适配。 */
   setPreviewZoom?: (zoom: number) => void;
   setPreviewZoomAuto?: (auto: boolean) => void;
+  /** 资料库 xlsx/csv 只读预览：开启表内搜索 + 点击表头排序（不影响 GitChangesPanel diff 视图）。 */
+  enableSpreadsheetTools?: boolean;
 };
 
 // react-pdf esm 入口自带的 workerSrc 是坏路径，必须指向真实 worker 资源；
@@ -149,6 +152,86 @@ function PreviewShell({ children, className }: { children: ReactNode; className?
   );
 }
 
+/** 文档预览惯性滚动（Lenis，参数与消息流/子会话面板同款）。
+ *  wrapper = 各预览分支的滚动容器（互斥渲染，同一时间只挂载一个）；
+ *  content = wrapper 的第一个元素子节点（Lenis 变换层）。滚动位置以 Lenis
+ *  为准，程序化滚动一律走返回的 scrollTo（直写 scrollTop 会与内部值漂移）。
+ *  表格（虚拟滚动+sticky 表头）与图片（transform 缩放）不挂。 */
+function usePreviewSmoothScroll() {
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const lenisRef = useRef<Lenis | null>(null);
+  const reduceMotionRef = useRef<MediaQueryList | null>(null);
+
+  useLayoutEffect(() => {
+    const wrapper = scrollerRef.current;
+    if (!wrapper) return;
+    const content = wrapper.firstElementChild as HTMLElement | null;
+    if (!content) return;
+
+    const reduceMotionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    reduceMotionRef.current = reduceMotionQuery ?? null;
+    let lenis: Lenis | null = null;
+
+    const setupLenis = () => {
+      lenis?.destroy();
+      lenis = null;
+      lenisRef.current = null;
+      if (reduceMotionQuery?.matches) return;
+      lenis = new Lenis({
+        wrapper,
+        content,
+        eventsTarget: wrapper,
+        smoothWheel: true,
+        syncTouch: false,
+        lerp: 0.075,
+        wheelMultiplier: 1.35,
+        orientation: "vertical",
+        gestureOrientation: "vertical",
+        allowNestedScroll: true,
+        autoRaf: true,
+        overscroll: false
+      });
+      lenisRef.current = lenis;
+      lenis.resize();
+    };
+
+    setupLenis();
+    reduceMotionQuery?.addEventListener?.("change", setupLenis);
+
+    return () => {
+      reduceMotionQuery?.removeEventListener?.("change", setupLenis);
+      lenis?.destroy();
+      lenisRef.current = null;
+      reduceMotionRef.current = null;
+    };
+  }, []);
+
+  // wrapper ref 回调：分支切换（md↔docx↔pdf…）时旧 Lenis 随旧 wrapper 卸载销毁，
+  // 新挂载触发本 hook 重跑（ref 回调 null→节点）。
+  const bindScroller = useCallback((node: HTMLDivElement | null) => {
+    scrollerRef.current = node;
+  }, []);
+
+  /** 程序化滚动：等价原生 scrollTop 赋值，但经 Lenis 内部值同步（不漂移）。 */
+  const scrollTo = useCallback((top: number, immediate = true) => {
+    const lenis = lenisRef.current;
+    if (lenis) {
+      lenis.scrollTo(top, { immediate });
+      return;
+    }
+    const wrapper = scrollerRef.current;
+    if (wrapper) wrapper.scrollTop = top;
+  }, []);
+
+  const scrollToBottom = useCallback((immediate = true) => {
+    const wrapper = scrollerRef.current;
+    if (!wrapper) return;
+    scrollTo(wrapper.scrollHeight, immediate);
+  }, [scrollTo]);
+
+  return { bindScroller, scrollTo, scrollToBottom, lenisRef };
+}
+
 export function DocumentPreviewViewer({
   filePath,
   content,
@@ -158,13 +241,16 @@ export function DocumentPreviewViewer({
   onRestorePreviousVersion,
   canRestorePreviousVersion,
   setPreviewZoom,
-  setPreviewZoomAuto
+  setPreviewZoomAuto,
+  enableSpreadsheetTools = false
 }: DocumentPreviewViewerProps) {
   const docxContainerRef = useRef<HTMLDivElement | null>(null);
   // 真正的滚动容器。不能靠 parentElement 找：缩放“舞台”层包住内容后，
   // docxContainerRef.parentElement 是舞台（宽度 = 页宽 × zoom），会让适配测量
   // 进入反馈循环（fit ≈ 页宽×zoom/页宽），zoom 一路收敛到下限 50%。
   const docxScrollerRef = useRef<HTMLDivElement | null>(null);
+  // 惯性滚动（md/docx/pdf/slides/通用文档五个分支共用；表格/图片分支不挂）。
+  const smooth = usePreviewSmoothScroll();
   const pdfContainerRef = useRef<HTMLDivElement | null>(null);
   const [blobUrl, setBlobUrl] = useState("");
   const [contentReady, setContentReady] = useState(false);
@@ -342,9 +428,11 @@ export function DocumentPreviewViewer({
           if (!scroller) return;
           // 贴底才跟随：用户本来在底部（看最新追加）→ 跟到新内容；
           // 用户往上看了某一节 → 绝不挪动视口，改动只以高亮呈现。
+          // 滚动写入经 Lenis（挂载时）同步内部值，不与其变换层漂移。
           const atBottom =
             scroller.scrollHeight - previousScroll - scroller.clientHeight < 120;
-          scroller.scrollTop = atBottom ? scroller.scrollHeight : previousScroll;
+          if (atBottom) smooth.scrollToBottom();
+          else smooth.scrollTo(previousScroll);
         });
       })
       .catch((error) => {
@@ -390,7 +478,7 @@ export function DocumentPreviewViewer({
         const inViewport =
           rect.top >= 0 && rect.bottom <= (window.innerHeight || document.documentElement.clientHeight);
         if (!inViewport) {
-          element.scrollIntoView({ block: "center", behavior: "smooth" });
+          smoothScrollToCenter(element);
         }
         window.setTimeout(() => element.classList.remove("office-cell-flash"), 1700);
       }
@@ -422,7 +510,7 @@ export function DocumentPreviewViewer({
       const inViewport =
         rect.top >= 0 && rect.bottom <= (window.innerHeight || document.documentElement.clientHeight);
       if (!inViewport) {
-        element.scrollIntoView({ block: "center", behavior: "smooth" });
+        smoothScrollToCenter(element);
       }
     }
     docxMarkedRef.current = applied;
@@ -453,14 +541,36 @@ export function DocumentPreviewViewer({
     };
   }, [isSlides, content.dataBase64]);
 
+  // docx 变更跟随（挂了惯性滚动的分支）：以变更元素中心为锚滚动，经 Lenis
+  // 平滑滚动（浏览器原生 smooth 与 Lenis 变换层会打架）；表格分支未挂惯性，
+  // 保留原生 scrollIntoView。无惯性时回落 scrollIntoView 行为。
+  const smoothScrollToCenter = useCallback((element: HTMLElement | null | undefined, block: ScrollLogicalPosition = "center") => {
+    if (!element) return;
+    const lenis = smooth.lenisRef.current;
+    if (!lenis) {
+      element.scrollIntoView({ block, behavior: "smooth" });
+      return;
+    }
+    const wrapper = lenis.options.wrapper as HTMLElement | null;
+    if (!wrapper) return;
+    const wrapperRect = wrapper.getBoundingClientRect();
+    const rect = element.getBoundingClientRect();
+    if (block === "nearest") {
+      const inside = rect.top >= wrapperRect.top && rect.bottom <= wrapperRect.bottom;
+      if (inside) return;
+    }
+    const targetTop = lenis.targetScroll + (rect.top + rect.height / 2) - (wrapperRect.top + wrapperRect.height / (block === "center" ? 2 : 1));
+    lenis.scrollTo(targetTop, { duration: 0.6 });
+  }, [smooth.lenisRef]);
+
   // agent 正在写第 N 页时，滚动跟随并高亮该页卡片。
   useEffect(() => {
     if (!isSlides || activeSlide === null) return;
     const container = slidesContainerRef.current;
     if (!container) return;
     const target = container.querySelector(`[data-slide="${activeSlide}"]`);
-    target?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [activeSlide, isSlides, slidesData.length]);
+    smoothScrollToCenter(target as HTMLElement | null, "nearest");
+  }, [activeSlide, isSlides, slidesData.length, smoothScrollToCenter]);
 
   // docx 流式跟随：内容追加时滚到底部（office hint 存在 = agent 正在写）。
   useEffect(() => {
@@ -550,6 +660,7 @@ export function DocumentPreviewViewer({
       setActiveSheet(nextActive);
       setSheetRows(rows);
       setXlsxError("");
+      setContentReady(true);
     } else {
       setXlsxWorkbook(null);
       setActiveSheet("");
@@ -583,7 +694,7 @@ export function DocumentPreviewViewer({
             const paragraphs = docxContainerRef.current?.querySelectorAll("p");
             const element = paragraphs?.[(change.paragraph || 1) - 1];
             if (element) {
-              element.scrollIntoView({ block: "center", behavior: "smooth" });
+              smoothScrollToCenter(element);
               element.classList.add("office-cell-flash");
               window.setTimeout(() => element.classList.remove("office-cell-flash"), 1200);
             }
@@ -649,9 +760,42 @@ export function DocumentPreviewViewer({
     activeSheetRef.current = sheetName;
     setActiveSheet(sheetName);
     setSheetRows(getSheetData(xlsxWorkbook, sheetName));
+    setSheetQuery("");
+    setSheetSort(null);
     // 手动切表清除高亮：用户接管视图。
     setChangedCells(new Map());
   };
+
+  const [sheetQuery, setSheetQuery] = useState("");
+  const [sheetSort, setSheetSort] = useState<{ col: number; direction: "asc" | "desc" } | null>(null);
+
+  // 表内搜索 + 排序（首行作表头固定，数据行参与过滤/排序；空值恒排最后）。
+  const displayedSheetRows = useMemo(() => {
+    if (!enableSpreadsheetTools || sheetRows.length <= 1) return sheetRows;
+    const [header, ...data] = sheetRows;
+    const q = sheetQuery.trim().toLowerCase();
+    let next = q
+      ? data.filter((row) => row.some((cell) => String(cell ?? "").toLowerCase().includes(q)))
+      : data;
+    if (sheetSort) {
+      const { col, direction } = sheetSort;
+      const factor = direction === "asc" ? 1 : -1;
+      next = [...next].sort((a, b) => {
+        const va = a[col];
+        const vb = b[col];
+        const ea = va === null || va === undefined || va === "";
+        const eb = vb === null || vb === undefined || vb === "";
+        if (ea && eb) return 0;
+        if (ea) return 1;
+        if (eb) return -1;
+        const na = Number(va);
+        const nb = Number(vb);
+        if (va !== "" && vb !== "" && Number.isFinite(na) && Number.isFinite(nb)) return (na - nb) * factor;
+        return String(va).localeCompare(String(vb), "zh-Hans-CN", { numeric: true }) * factor;
+      });
+    }
+    return [header, ...next];
+  }, [enableSpreadsheetTools, sheetRows, sheetQuery, sheetSort]);
 
   const documents = useMemo(() => {
     if (!blobUrl) return [];
@@ -663,11 +807,11 @@ export function DocumentPreviewViewer({
   }, [blobUrl, ext, fileName]);
 
   useEffect(() => {
-    if (!isDocx && !isSpreadsheet && !isSlides && content.dataBase64) {
+    if (!isDocx && !isSpreadsheet && !isSlides) {
       const timer = window.setTimeout(() => setContentReady(true), 60);
       return () => window.clearTimeout(timer);
     }
-  }, [isDocx, isSpreadsheet, isSlides, content.dataBase64]);
+  }, [isDocx, isSpreadsheet, isSlides, content.dataBase64, content.modified]);
 
   // ── PDF：与 docx 同语义的一次到位适配。文档加载成功时直接从 pdf.js viewport
   // 读取首页原始宽度，配合滚动容器宽度立刻算出 fit 比例并回调工具栏；
@@ -743,6 +887,7 @@ export function DocumentPreviewViewer({
             <PreviewEmpty title="PDF 预览失败" description={pdfError} />
           ) : (
             <div
+              ref={smooth.bindScroller}
               className={cn(
                 "h-full min-h-0 overflow-auto bg-background px-3 py-3 transition-opacity duration-300 ease-out md:px-4",
                 contentReady ? "opacity-100" : "opacity-0"
@@ -805,7 +950,10 @@ export function DocumentPreviewViewer({
     const markdown = content.modified || content.original || (content.dataBase64 ? textFromBase64(content.dataBase64) : "");
     return (
       <PreviewShell>
-        <div className="h-full min-h-0 overflow-auto bg-background px-5 py-4 text-[13px] leading-6 md:px-7 md:py-5">
+        <div
+          ref={smooth.bindScroller}
+          className="h-full min-h-0 overflow-auto bg-background px-5 py-4 text-[13px] leading-6 md:px-7 md:py-5"
+        >
           {markdown.trim() ? (
             <MarkdownLite source={markdown} />
           ) : (
@@ -832,7 +980,10 @@ export function DocumentPreviewViewer({
             <PreviewEmpty title="DOCX 预览失败" description={docxError} />
           ) : (
             <div
-              ref={docxScrollerRef}
+              ref={(node) => {
+                docxScrollerRef.current = node;
+                smooth.bindScroller(node);
+              }}
               className={cn(
                 "h-full min-h-0 overflow-auto bg-background p-3 pb-5 transition-opacity duration-300 ease-out md:p-4",
                 contentReady ? "opacity-100" : "opacity-0"
@@ -892,7 +1043,10 @@ export function DocumentPreviewViewer({
         <div className="relative h-full min-h-0">
           {RestoreButton}
           <div
-          ref={slidesContainerRef}
+          ref={(node) => {
+            slidesContainerRef.current = node;
+            smooth.bindScroller(node);
+          }}
           className={cn(
             "h-full min-h-0 overflow-auto bg-background p-4 transition-opacity duration-300 ease-out",
             contentReady ? "opacity-100" : "opacity-0"
@@ -980,7 +1134,8 @@ export function DocumentPreviewViewer({
           <div
             ref={spreadsheetScrollRef}
             className={cn(
-              "h-full min-h-0 overflow-auto bg-background p-4 transition-opacity duration-300 ease-out",
+              "h-full min-h-0 overflow-auto bg-background transition-opacity duration-300 ease-out",
+              enableSpreadsheetTools ? "p-0" : "p-4",
               contentReady ? "opacity-100" : "opacity-0"
             )}
           >
@@ -1002,7 +1157,7 @@ export function DocumentPreviewViewer({
                 }}
                 variant="outline"
                 size="sm"
-                className="mb-3 max-w-full justify-start overflow-x-auto rounded-lg bg-muted/35 p-1"
+                className={cn("max-w-full justify-start overflow-x-auto rounded-lg bg-muted/35 p-1", enableSpreadsheetTools ? "mx-3 mt-2 mb-0" : "mb-3")}
               >
                 {xlsxWorkbook.SheetNames.map((sheetName: string) => (
                   <ToggleGroupItem
@@ -1025,8 +1180,31 @@ export function DocumentPreviewViewer({
                 ))}
               </ToggleGroup>
             )}
-            <div className="inline-block min-w-full overflow-hidden rounded-lg border border-border bg-card align-top">
-              <table className="min-w-full border-collapse bg-card font-mono text-xs text-card-foreground">
+            <div className={cn("inline-block min-w-full overflow-hidden align-top", enableSpreadsheetTools ? "border-b border-border" : "rounded-lg border border-border bg-card")}>
+              {enableSpreadsheetTools ? (
+                <div className="flex items-center gap-2 border-b border-border bg-muted/30 px-3 py-1.5 font-sans">
+                  <input
+                    value={sheetQuery}
+                    onChange={(event) => setSheetQuery(event.target.value)}
+                    placeholder="筛选当前工作表…"
+                    className="w-52 rounded-md border border-border bg-background px-2 py-1 text-xs outline-none focus:border-ring"
+                  />
+                  <span className="text-[11px] tabular-nums text-muted-foreground">
+                    {displayedSheetRows.length > 0 ? displayedSheetRows.length - 1 : 0} 行
+                    {sheetQuery.trim() && sheetRows.length > 0 ? ` / 共 ${sheetRows.length - 1} 行` : ""}
+                  </span>
+                  {sheetSort ? (
+                    <button
+                      type="button"
+                      onClick={() => setSheetSort(null)}
+                      className="ml-auto rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted"
+                    >
+                      清除排序
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              <table className={cn("min-w-full border-collapse text-card-foreground", enableSpreadsheetTools ? "bg-transparent font-sans text-[12px]" : "bg-card font-mono text-xs")}>
                 <tbody>
                   {(() => {
                     // 选区跟随：agent 正在操作的区域（仅当提示表 == 当前表）。
@@ -1034,42 +1212,65 @@ export function DocumentPreviewViewer({
                     const selectionActive = Boolean(
                       selection && content.office?.sheet === activeSheet
                     );
-                    return sheetRows.map((row: (string | number | null)[], rowIndex: number) => (
+                    return displayedSheetRows.map((row: (string | number | null)[], rowIndex: number) => (
                       <tr key={rowIndex}>
-                        <td className="sticky left-0 min-w-10 border border-border bg-muted px-2 py-1.5 text-center font-semibold text-muted-foreground">
+                        <td
+                          className={cn(
+                            "sticky left-0 border border-border bg-muted text-center tabular-nums text-muted-foreground",
+                            enableSpreadsheetTools
+                              ? "w-10 min-w-10 px-1 py-2.5 text-[10px] font-normal"
+                              : "min-w-10 px-2 py-1.5 font-semibold"
+                          )}
+                        >
                           {rowIndex + 1}
                         </td>
                         {row.map((cell: string | number | null, cellIndex: number) => {
                           const changeKey = `${rowIndex}:${cellIndex}`;
-                          const changed = changedCells.has(changeKey);
+                          const changed = !sheetSort && !sheetQuery ? changedCells.has(changeKey) : false;
                           const previousValue = changedCells.get(changeKey);
                           const inSelection = Boolean(
-                            selectionActive
+                            !sheetSort && !sheetQuery
+                            && selectionActive
                             && selection
                             && rowIndex >= selection.r1
                             && rowIndex <= selection.r2
                             && cellIndex >= selection.c1
                             && cellIndex <= selection.c2
                           );
+                          const sortedCol = enableSpreadsheetTools && rowIndex === 0 && sheetSort?.col === cellIndex;
                           return (
                             <td
                               key={cellIndex}
                               data-cell-mark={changed ? changeKey : undefined}
+                              onClick={enableSpreadsheetTools && rowIndex === 0 ? () => {
+                                setSheetSort((prev) =>
+                                  prev?.col !== cellIndex
+                                    ? { col: cellIndex, direction: "asc" }
+                                    : prev.direction === "asc"
+                                      ? { col: cellIndex, direction: "desc" }
+                                      : null
+                                );
+                              } : undefined}
                               className={cn(
-                                "min-w-20 max-w-80 truncate border border-border px-2 py-1.5 align-middle transition-colors duration-500",
+                                "truncate border border-border align-middle transition-colors duration-500",
+                                enableSpreadsheetTools ? "min-w-28 max-w-96 px-3 py-2.5" : "min-w-20 max-w-80 px-2 py-1.5",
                                 rowIndex === 0
-                                  ? "sticky top-0 bg-muted font-semibold text-foreground"
+                                  ? cn("sticky top-0 bg-muted font-medium text-foreground", enableSpreadsheetTools && "cursor-pointer select-none hover:bg-accent")
                                   : "bg-card text-foreground",
+                                sortedCol && "text-primary",
                                 changed && "office-cell-flash office-cell-mark",
                                 inSelection && "office-selection-cell"
                               )}
                               title={
-                                changed
-                                  ? `本轮已修改 · 原值：${previousValue ?? ""}`
-                                  : undefined
+                                rowIndex === 0 && enableSpreadsheetTools
+                                  ? "点击切换升序 / 降序 / 取消排序"
+                                  : changed
+                                    ? `本轮已修改 · 原值：${previousValue ?? ""}`
+                                    : undefined
                               }
                             >
                               {cell ?? ""}
+                              {sortedCol ? (sheetSort.direction === "asc" ? " ↑" : " ↓") : ""}
                             </td>
                           );
                         })}
@@ -1089,6 +1290,7 @@ export function DocumentPreviewViewer({
   return (
     <PreviewShell>
       <div
+        ref={smooth.bindScroller}
         className={cn(
           "h-full min-h-0 overflow-auto bg-background transition-opacity duration-300 ease-out [&_#proxy-renderer]:min-h-full [&_#react-doc-viewer]:min-h-full [&_#react-doc-viewer]:bg-transparent",
           contentReady ? "opacity-100" : "opacity-0"

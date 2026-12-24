@@ -103,9 +103,25 @@ export function TasksCalendarIcon(props: React.SVGProps<SVGSVGElement>): React.R
   );
 }
 
-/** 记忆 / 知识图谱导航图标：上二下一的分叉节点（与参考图一致） */
-export function MemoryOrbitIcon(props: React.SVGProps<SVGSVGElement>): React.ReactElement {
+/** 资料 / 资料库导航图标：单页文件（右上折角 + 两横一短文本行），用户裁决采用通用文件样式 */
+export function LibraryShelfIcon(props: React.SVGProps<SVGSVGElement>): React.ReactElement {
   return (
+    <svg aria-hidden="true" fill="none" height="20" viewBox="0 0 20 20" width="20" xmlns="http://www.w3.org/2000/svg" {...props}>
+      <path
+        d="M12.5 2.5H5A1.5 1.5 0 0 0 3.5 4v12A1.5 1.5 0 0 0 5 17.5h10A1.5 1.5 0 0 0 16.5 16V6.5L12.5 2.5Z"
+        stroke="currentColor"
+        strokeLinejoin="round"
+        strokeWidth="1.4"
+      />
+      <path d="M12.5 2.5v4h4" stroke="currentColor" strokeLinejoin="round" strokeWidth="1.4" />
+      <path d="M6.5 10.5h7" stroke="currentColor" strokeLinecap="round" strokeWidth="1.4" />
+      <path d="M6.5 13.5h4.5" stroke="currentColor" strokeLinecap="round" strokeWidth="1.4" />
+    </svg>
+  );
+}
+
+/** 记忆 / 知识图谱导航图标：上二下一的分叉节点（与参考图一致） */
+export function MemoryOrbitIcon(props: React.SVGProps<SVGSVGElement>): React.ReactElement {  return (
     <svg aria-hidden="true" fill="none" height="20" viewBox="0 0 20 20" width="20" xmlns="http://www.w3.org/2000/svg" {...props}>
       <circle cx="5.5" cy="5.2" r="2.15" stroke="currentColor" strokeWidth="1.4" />
       <circle cx="14.5" cy="5.2" r="2.15" stroke="currentColor" strokeWidth="1.4" />

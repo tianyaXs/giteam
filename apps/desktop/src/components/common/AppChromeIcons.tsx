@@ -5,6 +5,8 @@ import {
   Bot,
   Globe,
   FileDiff,
+  FileText,
+  HistoryIcon,
   ListChecksIcon,
   SparklesIcon,
   SquareTerminalIcon,
@@ -17,7 +19,7 @@ import { Button } from "@/components/ui/button";
 import layoutSidebarIconUrl from "./layout_sidebar_icon_159994.png";
 import layoutSidebarReverseIconUrl from "./layout_sidebar_reverse_icon_184859.png";
 
-export type RightPaneTab = "worktree" | "changes" | "review" | "terminal" | "skills" | "remoteRepos" | "browser" | "assetGraph" | "childSession";
+export type RightPaneTab = "worktree" | "changes" | "review" | "terminal" | "skills" | "remoteRepos" | "browser" | "assetGraph" | "childSession" | "filePreview" | "turnDiff";
 
 // 锚定页签（不可关闭、关闭他签后的回落目标）：terminal——审查/变更不再默认展开，
 // git 数据只在用户真正打开 git 类页签后加载（App 侧 gitPaneArmed 门）。
@@ -25,7 +27,7 @@ export const PINNED_RIGHT_PANE_TAB = "terminal" satisfies RightPaneTab;
 
 export type OptionalRightPaneTab = Exclude<RightPaneTab, typeof PINNED_RIGHT_PANE_TAB>;
 
-export const RIGHT_PANE_TAB_ORDER: RightPaneTab[] = ["changes", "worktree", "review", "terminal", "remoteRepos", "browser", "childSession"];
+export const RIGHT_PANE_TAB_ORDER: RightPaneTab[] = ["changes", "worktree", "review", "terminal", "remoteRepos", "browser", "childSession", "filePreview", "turnDiff"];
 
 export const RIGHT_PANE_TAB_ICONS: Record<RightPaneTab, LucideIcon> = {
   changes: ListChecksIcon,
@@ -39,6 +41,10 @@ export const RIGHT_PANE_TAB_ICONS: Record<RightPaneTab, LucideIcon> = {
   assetGraph: Waypoints,
   // 子会话页签是事件驱动的轻量阅读入口，使用 Bot 突出 agent 身份而不是常规工具模块。
   childSession: Bot,
+  // 附件/文档预览页签：事件驱动派生（点击附件卡打开），不属于用户可选模块。
+  filePreview: FileText,
+  // 回合改动页签：事件驱动派生（点回合汇总卡片打开），不属于用户可选模块。
+  turnDiff: HistoryIcon,
 };
 
 export function ShellPanelToggle(props: {

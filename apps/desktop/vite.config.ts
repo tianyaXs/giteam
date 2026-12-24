@@ -44,6 +44,20 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    // 本环境 FSEvents 高负载（cargo/rustc 并行 + launchd 每 15min 清 target）下系统性
+    // 丢 watcher 事件（实锤 7 次：磁盘新代码、服务旧版）。社区共识：awaitWriteFinish
+    // 只合并连写不治丢事件，治丢事件唯一可靠解 = usePolling 轮询兜底（fsevents 全程旁路）。
+    // 代价是 CPU：因此必须配 Tauri 官方模板同款 ignored——src-tauri（含 target/ 数万
+    // 编译产物）不进轮询面，轮询只扫真实源码。
+    watch: {
+      ignored: ["**/src-tauri/**"],
+      usePolling: true,
+      interval: 300,
+      awaitWriteFinish: {
+        stabilityThreshold: 300,
+        pollInterval: 50,
+      },
+    },
     proxy: {
       "/api": {
         target: "http://127.0.0.1:5100",

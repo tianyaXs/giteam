@@ -145,6 +145,19 @@ pub struct GitClonePluginResult {
     pub install_path: String,
 }
 
+/// 已启用插件的技能注入元数据：prompt 只注入名字与描述概览，技能清单
+/// 经 `plugin_skills` 工具按需查询，SKILL.md 详情由 agent 再按需读取。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnabledPlugin {
+    /// 插件名（清单 `name` 优先，回落目录名）。
+    pub name: String,
+    /// 清单 `description`（可能为空串）。
+    pub description: String,
+    /// 技能根目录（`<插件>/skills`，已确认存在）。
+    pub skills_dir: PathBuf,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CodexPluginManifest {
@@ -819,27 +832,316 @@ pub(crate) fn read_giteam_config(home: &Path) -> BTreeMap<String, bool> {
 /// 使 agent 能发现并调用安装插件的技能——否则市场卡片显示技能数、
 /// agent 却「看不见」这些技能。
 pub(crate) fn installed_plugin_skill_dirs() -> Vec<PathBuf> {
+    enabled_plugins()
+        .into_iter()
+        .map(|plugin| plugin.skills_dir)
+        .collect()
+}
+
+/// 全部已启用插件的注入元数据：prompt 概览块与 `plugin_skills` 工具共用。
+pub fn enabled_plugins() -> Vec<EnabledPlugin> {
     let Some(home) = home_dir() else {
         return Vec::new();
     };
     let config = read_giteam_config(&home);
-    installed_plugin_skill_dirs_in(&giteam_plugins_root(&home), &config)
+    let codex_enabled: BTreeMap<String, bool> = std::fs::read_to_string(codex_config_path(&home))
+        .map(|text| parse_codex_plugin_enabled(&text))
+        .unwrap_or_default();
+    let claude_installed = claude_installed_map(&home);
+    enabled_plugins_in(&home, &config, &codex_enabled, &claude_installed)
 }
 
-/// `installed_plugin_skill_dirs` 的参数化内核（便于测试，不依赖真实 HOME）。
-fn installed_plugin_skill_dirs_in(root: &Path, config: &BTreeMap<String, bool>) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    for (key, enabled) in config {
-        if !enabled || key.contains('@') || key.contains(':') {
+/// `enabled_plugins` 的参数化内核（便于测试，不依赖真实 HOME）。
+///
+/// 扫描面覆盖三类来源的已启用插件（回归：市场引用型插件如 Expo 在列表页
+/// 显示「引用已开启」，但技能从未进入注入面，agent 完全看不见）：
+/// - Giteam 安装：`~/.giteam/plugins/<裸名>/`，缺省启用，config 裸名开关可关闭；
+/// - Codex 缓存引用：`~/.codex/plugins/cache/<市场>/<插件>/<最新版本>/`，
+///   config `<name>@<market>` 开关优先，回落 Codex 自身 `plugins.*.enabled`，
+///   再缺省启用（与列表页判定一致）；
+/// - Claude 缓存引用：`~/.claude/plugins/cache/<市场>/<插件>/`，
+///   config 开关优先，回落 installed_plugins.json 是否在册。
+///
+/// 顺序即优先级：Giteam → Codex → Claude（同名插件先经 `seen_names` 去重，
+/// 只收一份技能目录，避免同名技能重复注入）。
+fn enabled_plugins_in(
+    home: &Path,
+    config: &BTreeMap<String, bool>,
+    codex_enabled: &BTreeMap<String, bool>,
+    claude_installed: &BTreeMap<String, ClaudeInstalledEntry>,
+) -> Vec<EnabledPlugin> {
+    let mut plugins = Vec::new();
+    let mut seen_names = std::collections::BTreeSet::new();
+
+    // Giteam 安装：枚举安装根目录（缺省启用，与列表页判定一致），显式
+    // config 裸名开关可关闭；icon-cache 等无 skills/ 的目录自然被过滤。
+    for (name, plugin_dir) in sorted_subdirs(&giteam_plugins_root(home)) {
+        if !seen_names.insert(name.clone()) {
             continue;
         }
-        let skills = root.join(key).join("skills");
-        if skills.is_dir() {
-            dirs.push(skills);
+        if config.get(&name).copied().unwrap_or(true) {
+            plugins.extend(build_enabled_plugin(&plugin_dir, &name));
         }
     }
-    dirs.sort();
-    dirs
+
+    // Codex 缓存：市场/插件/版本三层，版本取字典序最新（与列表页一致）。
+    // 同名插件可能同时存在于多个市场（如 expo 同步在 openai-curated 与
+    // openai-api-curated）：显式 config 开关命中任一全 id 即以该份为准，
+    // 否则回落 Codex 自身配置命中项，再缺省启用取首份。
+    let mut codex_by_name: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
+    for (marketplace, mkt_dir) in sorted_subdirs(&codex_plugins_root(home)) {
+        for (plugin_name, plugin_dir) in sorted_subdirs(&mkt_dir) {
+            let Some(version_dir) = sorted_subdirs(&plugin_dir).pop().map(|(_, dir)| dir) else {
+                continue;
+            };
+            codex_by_name
+                .entry(plugin_name.clone())
+                .or_default()
+                .push((format!("{plugin_name}@{marketplace}"), version_dir));
+        }
+    }
+    for (plugin_name, copies) in codex_by_name {
+        if !seen_names.insert(plugin_name.clone()) {
+            continue;
+        }
+        let chosen = copies
+            .iter()
+            .find(|(id, _)| config.contains_key(id))
+            .or_else(|| copies.iter().find(|(id, _)| codex_enabled.contains_key(id)))
+            .unwrap_or(&copies[0]);
+        let (id, dir) = (&chosen.0, &chosen.1);
+        let enabled = config
+            .get(id)
+            .copied()
+            .or_else(|| codex_enabled.get(id).copied())
+            .unwrap_or(true);
+        if enabled {
+            plugins.extend(build_enabled_plugin(dir, &plugin_name));
+        }
+    }
+
+    // Claude 缓存：市场/插件两层，无版本目录。
+    let mut claude_by_name: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
+    let claude_cache = claude_plugins_root(home).join("cache");
+    for (marketplace, mkt_dir) in sorted_subdirs(&claude_cache) {
+        for (plugin_name, plugin_dir) in sorted_subdirs(&mkt_dir) {
+            claude_by_name
+                .entry(plugin_name.clone())
+                .or_default()
+                .push((format!("{plugin_name}@{marketplace}"), plugin_dir));
+        }
+    }
+    for (plugin_name, copies) in claude_by_name {
+        if !seen_names.insert(plugin_name.clone()) {
+            continue;
+        }
+        let chosen = copies
+            .iter()
+            .find(|(id, _)| config.contains_key(id))
+            .unwrap_or(&copies[0]);
+        let (id, dir) = (&chosen.0, &chosen.1);
+        let enabled = config
+            .get(id)
+            .copied()
+            .unwrap_or(claude_installed.contains_key(id));
+        if enabled {
+            plugins.extend(build_enabled_plugin(dir, &plugin_name));
+        }
+    }
+
+    plugins
+}
+
+/// 插件目录 → 注入元数据（清单 `name`/`description`/`skills_dir` 优先，
+/// 目录名回落；`skills/` 不存在时返回 None 不收）。
+fn build_enabled_plugin(plugin_dir: &Path, name_fallback: &str) -> Option<EnabledPlugin> {
+    let manifest = parse_plugin_manifest(plugin_dir);
+    let skills_dir = manifest
+        .as_ref()
+        .and_then(|m| m.skills_dir.clone())
+        .map(|rel| plugin_dir.join(rel.trim_start_matches("./")))
+        .unwrap_or_else(|| plugin_dir.join("skills"));
+    if !skills_dir.is_dir() {
+        return None;
+    }
+    Some(EnabledPlugin {
+        name: manifest
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| name_fallback.to_string()),
+        description: manifest.map(|m| m.description).unwrap_or_default(),
+        skills_dir,
+    })
+}
+
+/// 会话目录下的已启用插件基线快照文件名：会话创建时写入，prompt 每轮
+/// diff 以感知「会话开始后新装/卸载的插件」（会话系统提示词里的插件概览
+/// 是创建时定死的，不会随安装更新）。
+pub const PLUGIN_BASELINE_FILE: &str = "plugins-baseline.json";
+
+/// 会话开始后的插件变更：相对基线新增（含元数据）与移除（裸名）。
+pub struct PluginDiff {
+    pub added: Vec<EnabledPlugin>,
+    pub removed: Vec<String>,
+    /// 基线文件缺失（改造前创建的旧会话 / 冷恢复残留）：已按当前集合建档。
+    pub baseline_missing: bool,
+}
+
+/// 读取基线快照（不存在/损坏返回 None）。
+fn read_plugin_baseline(path: &Path) -> Option<Vec<String>> {
+    read_json::<Vec<String>>(path)
+}
+
+/// 将当前已启用插件名（排序）写入基线快照；失败不阻塞调用方。
+pub fn write_plugin_baseline(path: &Path) {
+    let names: Vec<String> = enabled_plugins()
+        .into_iter()
+        .map(|plugin| plugin.name)
+        .collect();
+    if let Ok(json) = serde_json::to_vec_pretty(&names) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// 对比基线与当前已启用插件集合，返回变更（含技能元数据）。
+/// 基线缺失时按当前集合建档并返回 `baseline_missing: true`（调用方据此
+/// 不发通知，避免旧会话冷恢复首轮把全部插件误报为新增）。
+pub fn diff_enabled_plugins(baseline_path: &Path) -> PluginDiff {
+    let current = enabled_plugins();
+    let Some(baseline) = read_plugin_baseline(baseline_path) else {
+        write_plugin_baseline(baseline_path);
+        return PluginDiff {
+            added: Vec::new(),
+            removed: Vec::new(),
+            baseline_missing: true,
+        };
+    };
+    let baseline_set: std::collections::BTreeSet<&str> =
+        baseline.iter().map(String::as_str).collect();
+    // 先克隆当前名字集（独立于 `current` 的所有权），再按值消费 `current` 取新增。
+    let current_names: Vec<String> = current.iter().map(|p| p.name.clone()).collect();
+    let current_set: std::collections::BTreeSet<&str> =
+        current_names.iter().map(String::as_str).collect();
+    let added: Vec<EnabledPlugin> = current
+        .into_iter()
+        .filter(|plugin| !baseline_set.contains(plugin.name.as_str()))
+        .collect();
+    let removed: Vec<String> = baseline
+        .iter()
+        .filter(|name| !current_set.contains(name.as_str()))
+        .cloned()
+        .collect();
+    PluginDiff {
+        added,
+        removed,
+        baseline_missing: false,
+    }
+}
+
+/// 刷新插件变更通知（prompt 每轮调用）：diff 基线与当前集合，
+/// 有变更时更新基线并刷新 `sticky` 槽。返回当轮应注入的通知文本——
+/// sticky 设计让通知在连续多轮间保持稳定（无变化轮返回旧文本），
+/// 上游 runtime snapshot 指纹不变即不会重复追加快照。
+/// 基线缺失（旧会话首轮 / 冷恢复）时建档且不通知，避免全量误报。
+pub fn refresh_plugin_change_notice(
+    baseline_path: &Path,
+    sticky: &mut Option<String>,
+) -> Option<String> {
+    let diff = diff_enabled_plugins(baseline_path);
+    if diff.baseline_missing {
+        return sticky.clone();
+    }
+    if diff.added.is_empty() && diff.removed.is_empty() {
+        return sticky.clone();
+    }
+    write_plugin_baseline(baseline_path);
+    let notice = format_plugin_change_notice(&diff.added, &diff.removed);
+    *sticky = Some(notice.clone());
+    Some(notice)
+}
+
+/// 格式化插件变更通知（中文，与 runtime snapshot 其他段一致）。
+fn format_plugin_change_notice(added: &[EnabledPlugin], removed: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !added.is_empty() {
+        let items = added
+            .iter()
+            .map(|plugin| {
+                let count = collect_skill_frontmatters(&plugin.skills_dir).len();
+                let description = plugin.description.trim();
+                let description = if description.is_empty() {
+                    String::new()
+                } else if description.chars().count() > 60 {
+                    format!("，{}", description.chars().take(60).collect::<String>())
+                } else {
+                    format!("，{description}")
+                };
+                format!("{}（{} 个技能{}）", plugin.name, count, description)
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        parts.push(format!("新增 {items}"));
+    }
+    if !removed.is_empty() {
+        parts.push(format!("移除 {}", removed.join("、")));
+    }
+    format!(
+        "已启用插件自本会话开始后有变更：{}。需要插件技能时用 plugin_skills 工具按插件名查询技能清单，再按需读取对应 SKILL.md。",
+        parts.join("；")
+    )
+}
+
+/// 递归收集技能根目录下全部 SKILL.md 的 (name, description, 路径)。
+/// 插件详情页与 `plugin_skills` 工具共用。
+pub fn collect_skill_frontmatters(skills_root: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut items = Vec::new();
+    if !skills_root.is_dir() {
+        return items;
+    }
+    let mut stack = vec![skills_root.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for item in entries.filter_map(|e| e.ok()) {
+            let path = item.path();
+            if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+                let (name, description) = parse_skill_frontmatter(&path);
+                let name = name.unwrap_or_else(|| {
+                    path.parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                });
+                items.push((name, description, path));
+            } else if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    items
+}
+
+/// 列出目录下按名字排序的子目录（目录不存在返回空）。
+fn sorted_subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut result: Vec<(String, PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            )
+        })
+        .filter(|(_, path)| path.is_dir())
+        .collect();
+    result.sort();
+    result
 }
 
 /// Giteam 插件来源表：`~/.giteam/plugins/sources.json`，`<name> -> git url`。
@@ -2227,38 +2529,17 @@ pub fn plugin_detail(_repo_path: &str, plugin_id: &str) -> Result<PluginDetail, 
         .and_then(|m| m.skills_dir.clone())
         .map(|rel| dir.join(rel.trim_start_matches("./")))
         .unwrap_or_else(|| dir.join("skills"));
-    let mut skills = Vec::new();
-    if skills_root.is_dir() {
-        let mut stack = vec![skills_root];
-        while let Some(current) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&current) else {
-                continue;
-            };
-            for item in entries.filter_map(|e| e.ok()) {
-                let path = item.path();
-                if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
-                    let (name, description) = parse_skill_frontmatter(&path);
-                    let name = name.unwrap_or_else(|| {
-                        path.parent()
-                            .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    });
-                    let enabled = config
-                        .get(&format!("{}{}", super::skills::SKILL_CONFIG_PREFIX, name))
-                        .copied()
-                        .unwrap_or(true);
-                    skills.push(PluginSkillItem {
-                        name,
-                        description,
-                        enabled,
-                    });
-                } else if path.is_dir() {
-                    stack.push(path);
-                }
-            }
-        }
-    }
+    let mut skills: Vec<PluginSkillItem> = collect_skill_frontmatters(&skills_root)
+        .into_iter()
+        .map(|(name, description, _)| PluginSkillItem {
+            enabled: config
+                .get(&format!("{}{}", super::skills::SKILL_CONFIG_PREFIX, name))
+                .copied()
+                .unwrap_or(true),
+            name,
+            description,
+        })
+        .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
 
     // MCP 服务器名：`.mcp.json` 的顶层 keys。
@@ -2797,26 +3078,237 @@ enabled = false
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// 技能目录发现：只收启用的裸名安装记录，市场开关/前缀键/缺失目录排除。
+    /// 技能目录发现（Giteam 安装）：只收启用的裸名安装记录，
+    /// 市场开关/前缀键/缺失目录排除。
     /// 回归：安装插件后 agent「看不见」插件技能（skill_paths 未接入扫描面）。
     #[test]
     fn installed_plugin_skill_dirs_filters_config_keys() {
-        let root = temp_home();
-        for name in ["alpha", "beta", "gamma", "delta"] {
+        let home = temp_home();
+        let root = giteam_plugins_root(&home);
+        for name in ["alpha", "beta", "delta"] {
             fs::create_dir_all(root.join(name).join("skills")).unwrap();
         }
         let mut config = BTreeMap::new();
         config.insert("alpha".to_string(), true); // 启用的裸名安装 → 收入
         config.insert("beta".to_string(), false); // 已禁用 → 排除
-        config.insert("gamma@openai-curated".to_string(), true); // 市场开关 → 排除
+        config.insert("gamma@openai-curated".to_string(), true); // 市场开关：无安装目录 → 无影响
         config.insert("skill:review".to_string(), true); // 技能开关 → 排除
         config.insert("hooks-trust:azure".to_string(), true); // 前缀键 → 排除
         config.insert("delta".to_string(), true); // 目录无 skills/ → 排除
         fs::remove_dir_all(root.join("delta").join("skills")).unwrap();
         config.insert("absent".to_string(), true); // 目录不存在 → 排除
 
-        let dirs = installed_plugin_skill_dirs_in(&root, &config);
-        assert_eq!(dirs, vec![root.join("alpha").join("skills")]);
-        let _ = fs::remove_dir_all(&root);
+        let plugins = enabled_plugins_in(&home, &config, &BTreeMap::new(), &BTreeMap::new());
+        let names: Vec<String> = plugins.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(names, vec!["alpha"]);
+        assert_eq!(plugins[0].skills_dir, root.join("alpha").join("skills"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// 市场引用型插件（Codex 缓存）的技能也应进入注入面：缺省启用；
+    /// Giteam 同名安装优先并压过多市场同名副本；giteam config 引用关闭、
+    /// Codex 自身 `plugins.*.enabled=false` 均生效。
+    /// 回归：Expo 插件「引用已开启」但 agent 完全看不见其技能。
+    #[test]
+    fn installed_plugin_skill_dirs_includes_codex_cache_references() {
+        let home = temp_home();
+        let root = giteam_plugins_root(&home);
+        // Giteam 已安装同名 expo：应压过两份缓存副本。
+        fs::create_dir_all(root.join("expo").join("skills")).unwrap();
+        write_plugin(
+            &root.join("expo"),
+            r#"{"name":"expo","description":"Official Expo skills"}"#,
+        );
+        let cache = codex_plugins_root(&home);
+        for marketplace in ["openai-api-curated", "openai-curated"] {
+            fs::create_dir_all(
+                cache
+                    .join(marketplace)
+                    .join("expo")
+                    .join("b81fd9eb")
+                    .join("skills"),
+            )
+            .unwrap();
+        }
+        // dup：无任何显式开关的多市场同名副本 → 只收字典序首个市场的一份。
+        for marketplace in ["openai-api-curated", "openai-curated"] {
+            fs::create_dir_all(
+                cache
+                    .join(marketplace)
+                    .join("dup")
+                    .join("1.0.0")
+                    .join("skills"),
+            )
+            .unwrap();
+        }
+        // beta：Codex 自身 config.toml 标记禁用 → 排除。
+        fs::create_dir_all(
+            cache
+                .join("openai-curated")
+                .join("beta")
+                .join("1.0.0")
+                .join("skills"),
+        )
+        .unwrap();
+        // gone：giteam config 引用开关关闭 → 排除。
+        fs::create_dir_all(
+            cache
+                .join("openai-curated")
+                .join("gone")
+                .join("2.0.0")
+                .join("skills"),
+        )
+        .unwrap();
+
+        let mut config = BTreeMap::new();
+        config.insert("gone@openai-curated".to_string(), false);
+        let mut codex_enabled = BTreeMap::new();
+        codex_enabled.insert("beta@openai-curated".to_string(), false);
+
+        let plugins = enabled_plugins_in(&home, &config, &codex_enabled, &BTreeMap::new());
+        // expo 只收 Giteam 安装那份（描述来自清单）；dup 无开关时收字典序
+        // 首个市场副本；beta/gone 被开关排除。
+        let names: Vec<String> = plugins.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(names, vec!["expo", "dup"]);
+        assert_eq!(plugins[0].description, "Official Expo skills");
+        assert_eq!(plugins[0].skills_dir, root.join("expo").join("skills"));
+        assert_eq!(
+            plugins[1].skills_dir,
+            cache
+                .join("openai-api-curated")
+                .join("dup")
+                .join("1.0.0")
+                .join("skills")
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Claude 缓存引用：installed_plugins.json 在册才缺省启用，
+    /// 不在册的缓存目录不注入。
+    #[test]
+    fn installed_plugin_skill_dirs_follows_claude_installed_map() {
+        let home = temp_home();
+        let official = claude_plugins_root(&home)
+            .join("cache")
+            .join("claude-plugins-official");
+        fs::create_dir_all(official.join("rust-analyzer-lsp").join("skills")).unwrap();
+        fs::create_dir_all(official.join("ghost").join("skills")).unwrap();
+        let mut claude_installed = BTreeMap::new();
+        claude_installed.insert(
+            "rust-analyzer-lsp@claude-plugins-official".to_string(),
+            ClaudeInstalledEntry::default(),
+        );
+
+        let plugins = enabled_plugins_in(
+            &home,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &claude_installed,
+        );
+        let names: Vec<String> = plugins.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(names, vec!["rust-analyzer-lsp"]);
+        assert_eq!(
+            plugins[0].skills_dir,
+            official.join("rust-analyzer-lsp").join("skills")
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// 插件基线：无基线文件时（旧会话首轮 / 冷恢复）静默建档且不通知。
+    #[test]
+    fn refresh_notice_creates_missing_baseline_silently() {
+        let _guard = HOME_ENV_LOCK.lock().unwrap();
+        let home = temp_home();
+        std::env::set_var("GITEAM_PLUGINS_HOME", &home);
+        let session_dir = home.join("sessions").join("s1");
+        let baseline = session_dir.join(PLUGIN_BASELINE_FILE);
+        let mut sticky: Option<String> = None;
+        let notice = refresh_plugin_change_notice(&baseline, &mut sticky);
+        assert!(notice.is_none(), "建档轮不应发通知");
+        let names: Vec<String> = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
+        assert!(names.is_empty(), "空假 home 下当前集合为空");
+        let _ = fs::remove_dir_all(&home);
+        std::env::remove_var("GITEAM_PLUGINS_HOME");
+    }
+
+    /// 插件变更感知全链路：基线先行（模拟会话创建时集合），中途新增/移除
+    /// 插件 → 通知含增删与技能数；无变化轮 sticky 保持稳定（快照不抖动）。
+    #[test]
+    fn refresh_notice_reports_added_removed_and_sticks() {
+        let _guard = HOME_ENV_LOCK.lock().unwrap();
+        let home = temp_home();
+        std::env::set_var("GITEAM_PLUGINS_HOME", &home);
+        let root = home.join(".giteam/plugins");
+        let expo_dir = root.join("expo");
+        fs::create_dir_all(expo_dir.join("skills").join("expo-a")).unwrap();
+        // write_plugin 自建 .codex-plugin 目录（直接 fs::write 会因父目录缺失失败）。
+        write_plugin(&expo_dir, r#"{"name":"expo","description":"Official Expo skills"}"#);
+        fs::write(
+            expo_dir.join("skills/expo-a/SKILL.md"),
+            "---\nname: expo-a\ndescription: A skill\n---\n\nBody.\n",
+        )
+        .unwrap();
+
+        // 会话创建：记录基线 {expo}。
+        let session_dir = home.join("sessions").join("s1");
+        let baseline = session_dir.join(PLUGIN_BASELINE_FILE);
+        write_plugin_baseline(&baseline);
+        let mut sticky: Option<String> = None;
+        assert!(refresh_plugin_change_notice(&baseline, &mut sticky).is_none());
+
+        // 中途新装 spreadsheets：通知含新增与技能数。
+        let sheets_dir = root.join("spreadsheets");
+        write_plugin(&sheets_dir, r#"{"name":"spreadsheets","description":"Sheets"}"#);
+        fs::create_dir_all(sheets_dir.join("skills").join("sheet-a")).unwrap();
+        fs::write(
+            sheets_dir.join("skills/sheet-a/SKILL.md"),
+            "---\nname: sheet-a\ndescription: A sheet skill\n---\n\nBody.\n",
+        )
+        .unwrap();
+        let notice = refresh_plugin_change_notice(&baseline, &mut sticky)
+            .expect("有增应有通知");
+        assert!(notice.contains("新增 spreadsheets"));
+        assert!(notice.contains("1 个技能"));
+        assert!(notice.contains("plugin_skills"));
+        assert_eq!(sticky.as_deref(), Some(notice.as_str()));
+
+        // 无变化轮：sticky 原样返回（runtime snapshot 指纹稳定，不重复追加）。
+        let again = refresh_plugin_change_notice(&baseline, &mut sticky)
+            .expect("sticky 未清空应返回旧通知");
+        assert_eq!(again, notice);
+
+        // 基线里的插件被卸载 + 新增另一个：通知更新（移除 + 新增），sticky 换新。
+        fs::remove_dir_all(&sheets_dir).unwrap();
+        let tools_dir = root.join("tools");
+        write_plugin(&tools_dir, r#"{"name":"tools","description":"Tools"}"#);
+        fs::create_dir_all(tools_dir.join("skills")).unwrap();
+        let next = refresh_plugin_change_notice(&baseline, &mut sticky)
+            .expect("集合再变应出新通知");
+        assert!(next.contains("移除 spreadsheets"));
+        assert!(next.contains("新增 tools"));
+        assert_ne!(next, notice);
+        let _ = fs::remove_dir_all(&home);
+        std::env::remove_var("GITEAM_PLUGINS_HOME");
+    }
+
+    /// 基线缺失（改造前创建的旧会话）：已按当前集合建档，不把存量插件误报为新增。
+    #[test]
+    fn refresh_notice_survives_baseline_missing_with_existing_plugins() {
+        let _guard = HOME_ENV_LOCK.lock().unwrap();
+        let home = temp_home();
+        std::env::set_var("GITEAM_PLUGINS_HOME", &home);
+        let legacy = home.join(".giteam/plugins/legacy");
+        write_plugin(&legacy, r#"{"name":"legacy","description":"Old"}"#);
+        // EnabledPlugin 要求 skills 目录存在才收录（与真实插件一致）。
+        fs::create_dir_all(legacy.join("skills")).unwrap();
+        let session_dir = home.join("sessions").join("s2");
+        let baseline = session_dir.join(PLUGIN_BASELINE_FILE);
+        let mut sticky: Option<String> = None;
+        let notice = refresh_plugin_change_notice(&baseline, &mut sticky);
+        assert!(notice.is_none(), "首轮建档不通知");
+        let names: Vec<String> = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
+        assert_eq!(names, vec!["legacy".to_string()]);
+        let _ = fs::remove_dir_all(&home);
+        std::env::remove_var("GITEAM_PLUGINS_HOME");
     }
 }

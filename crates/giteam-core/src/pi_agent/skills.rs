@@ -17,7 +17,10 @@ use pi::config::Config as PiConfig;
 
 /// Skill 启用态的 config.json key 前缀（与插件引用开关共用同一份文件）。
 pub const SKILL_CONFIG_PREFIX: &str = "skill:";
-use pi::resources::{format_skills_for_prompt, load_skills, LoadSkillsOptions};
+
+/// pi load_skills 对 skill_paths 注入技能标记的 source 值（= 插件技能）。
+const PLUGIN_SKILL_SOURCE: &str = "path";
+use pi::resources::{format_skills_for_prompt, load_skills, LoadSkillsOptions, Skill};
 use serde::{Deserialize, Serialize};
 
 // ── 数据结构（对齐 pi 的 source 值域，透传 description 供前端展示） ──
@@ -172,6 +175,11 @@ fn pi_source_to_scope(source: &str) -> &'static str {
 ///
 /// 无可见 skill（全部被 `disable-model-invocation` 过滤或目录为空）时返回 `None`，
 /// 调用方据此保持 `SessionOptions.skills_prompt` 为 None、不污染 prompt。
+///
+/// 注入分两层：pi 目录技能（project/user/managed）保持全量清单（名字+描述+
+/// 路径）；插件技能（pi source="path"，giteam 经 skill_paths 注入的已启用
+/// 插件）只注入名字级清单——已启用插件可上百个、技能近千，全量描述动辄
+/// 数万 token，名字已足够 agent 判断相关性，需要时按分组路径读取 SKILL.md。
 fn format_loaded_skills(options: LoadSkillsOptions) -> Option<String> {
     let mut result = load_skills(options);
     let disabled = read_skill_enabled_map();
@@ -180,12 +188,57 @@ fn format_loaded_skills(options: LoadSkillsOptions) -> Option<String> {
             skill.disable_model_invocation = true;
         }
     }
-    let prompt = format_skills_for_prompt(&result.skills);
+    let (dir_skills, plugin_skills): (Vec<Skill>, Vec<Skill>) = result
+        .skills
+        .into_iter()
+        .filter(|skill| !skill.disable_model_invocation)
+        .partition(|skill| skill.source != PLUGIN_SKILL_SOURCE);
+    let mut prompt = format_skills_for_prompt(&dir_skills);
+    prompt.push_str(&format_plugins_overview(&plugin_skills));
     if prompt.trim().is_empty() {
         None
     } else {
         Some(prompt)
     }
+}
+
+/// 已启用插件的概览注入块（第一层）：只注入插件名 + 一句描述 + 可见技能数。
+/// 技能清单与 SKILL.md 路径不进 prompt——已启用插件可上百个、技能近千，
+/// 全量注入动辄数万 token；agent 用 `plugin_skills` 工具查询某插件的技能
+/// 清单（第二层），再按需 read SKILL.md 详情（第三层）。无可见插件技能时
+/// 返回空串。
+fn format_plugins_overview(visible_plugin_skills: &[Skill]) -> String {
+    let plugins = super::plugins::enabled_plugins();
+    let mut lines = vec![
+        String::new(),
+        "Enabled plugins provide extra skills, listed here by plugin name and description only. Call the plugin_skills tool with a plugin name to list its skills, then read the returned SKILL.md when a task matches.".to_string(),
+    ];
+    let mut listed = 0;
+    for plugin in plugins {
+        // 技能数按实际可见（skill:<name> 禁用不计入）统计；0 则整行不占 prompt。
+        let count = visible_plugin_skills
+            .iter()
+            .filter(|skill| skill.file_path.starts_with(&plugin.skills_dir))
+            .count();
+        if count == 0 {
+            continue;
+        }
+        let description = plugin.description.trim();
+        let suffix = if description.is_empty() {
+            String::new()
+        } else {
+            format!(": {description}")
+        };
+        lines.push(format!(
+            "  - {} ({} skills){}",
+            plugin.name, count, suffix
+        ));
+        listed += 1;
+    }
+    if listed == 0 {
+        return String::new();
+    }
+    lines.join("\n")
 }
 
 /// 注入点入口（`service.rs::into_sdk_options` → `SessionOptions.skills_prompt`）。
@@ -501,7 +554,11 @@ pub fn save_agent_skill_source_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// 概览层测试经 GITEAM_PLUGINS_HOME 注入假 home，env 进程级共享需串行。
+    static PLUGINS_HOME_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_repo(label: &str) -> PathBuf {
         let suffix = SystemTime::now()
@@ -620,6 +677,59 @@ mod tests {
         assert!(prompt.contains("a demo skill"));
         let _ = fs::remove_dir_all(repo);
         let _ = fs::remove_dir_all(agent);
+    }
+
+    /// 插件只注入概览层（插件名 + 描述 + 技能数），技能名字/描述/路径不进
+    /// prompt；pi 目录技能保持全量 XML。回归：插件可上百个，全量描述动辄
+    /// 数万 token 撑爆会话上下文。经 GITEAM_PLUGINS_HOME 走真实扫描链路。
+    #[test]
+    fn format_loaded_skills_overview_hides_plugin_skill_details() {
+        let _guard = PLUGINS_HOME_LOCK.lock().unwrap();
+        let repo = temp_repo("format-plugin");
+        let agent = temp_repo("format-plugin-agent");
+        let home = temp_repo("format-plugin-home");
+        let plugin_dir = home.join(".giteam/plugins").join("expo-test");
+        let plugin_skills = plugin_dir.join("skills");
+        for name in ["plugin-alpha", "plugin-beta"] {
+            let dir = plugin_skills.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: hidden detail of {name}\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(plugin_dir.join(".codex-plugin")).unwrap();
+        fs::write(
+            plugin_dir.join(".codex-plugin/plugin.json"),
+            r#"{"name":"expo-test","description":"Official Expo skills"}"#,
+        )
+        .unwrap();
+        write_minimal_skill(&repo, "demo-dir-skill", Some("a dir skill"));
+        std::env::set_var("GITEAM_PLUGINS_HOME", &home);
+        let options = LoadSkillsOptions {
+            cwd: repo.clone(),
+            agent_dir: agent.clone(),
+            home_dir: None,
+            skill_paths: vec![plugin_skills.clone()],
+            include_defaults: true,
+        };
+        let prompt = format_loaded_skills(options).expect("should emit prompt");
+        std::env::remove_var("GITEAM_PLUGINS_HOME");
+        // 目录技能保持全量 XML 清单
+        assert!(prompt.contains("<available_skills>"));
+        assert!(prompt.contains("<name>demo-dir-skill</name>"));
+        // 插件只出现在概览层：名字 + 描述 + 可见技能数，附 plugin_skills 指引
+        assert!(prompt.contains("Enabled plugins provide extra skills"));
+        assert!(prompt.contains("plugin_skills"));
+        assert!(prompt.contains("expo-test (2 skills): Official Expo skills"));
+        // 技能名字、frontmatter 描述、技能根路径都不进 prompt（按需下钻）
+        assert!(!prompt.contains("plugin-alpha"));
+        assert!(!prompt.contains("hidden detail"));
+        assert!(!prompt.contains(&plugin_skills.display().to_string()));
+        let _ = fs::remove_dir_all(repo);
+        let _ = fs::remove_dir_all(agent);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

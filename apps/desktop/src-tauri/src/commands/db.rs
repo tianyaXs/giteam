@@ -104,9 +104,25 @@ fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool, Stri
     Ok(false)
 }
 
-fn open_db(app_handle: &AppHandle) -> Result<Connection, String> {
+/// 应用生命周期长驻 client.db 连接（setup 时建立、永不关闭）。
+/// 只要这条连接存在，「最后一个连接关闭即清理 WAL/-shm」（wal.html §4）就
+/// 永不发生——命令级临时连接的开/关不再造成旁路文件闪现；本身纯闲置不持锁。
+pub struct PinnedClientDb(#[allow(dead_code)] pub std::sync::Mutex<Connection>);
+
+pub(crate) fn open_db(app_handle: &AppHandle) -> Result<Connection, String> {
     let path = db_path(app_handle)?;
     let conn = Connection::open(path).map_err(|e| format!("open sqlite failed: {e}"))?;
+    // 多进程共库基线（giteam-core / CLI 同库；配置对齐 asset_graph/store.rs）：
+    // WAL 读写不互斥且为持久设置（任一连接设置一次，其他连接自动继承），
+    // 设置失败仅降级回 rollback journal，不阻断打开。
+    if let Err(e) = conn.pragma_update(None, "journal_mode", "WAL") {
+        eprintln!("set journal_mode=WAL failed: {e}");
+    }
+    // busy_timeout / synchronous 非持久，须每连接设置。
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .map_err(|e| format!("set busy_timeout failed: {e}"))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| format!("set synchronous failed: {e}"))?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS review_records (
             id TEXT PRIMARY KEY,
@@ -143,6 +159,18 @@ fn open_db(app_handle: &AppHandle) -> Result<Connection, String> {
         );",
     )
     .map_err(|e| format!("migrate repositories failed: {e}"))?;
+    // DDL 与 giteam-core `library` 模块共享（save_to_library 打标侧同款建表）。
+    conn.execute_batch(giteam_core::pi_agent::library::LIBRARY_FILES_DDL)
+        .map_err(|e| format!("create library_files failed: {e}"))?;
+    for migration in giteam_core::pi_agent::library::LIBRARY_FILES_MIGRATIONS {
+        // 列已存在时 ALTER 报错属预期，静默跳过。
+        let _ = conn.execute_batch(migration);
+    }
+    // FTS5 正文全文索引（PR6 填充 content；表结构先就位）。
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts5(path, name, content);",
+    )
+    .map_err(|e| format!("migrate library_fts failed: {e}"))?;
 
     if !column_exists(&conn, "review_records", "repo_path")? {
         conn.execute_batch(

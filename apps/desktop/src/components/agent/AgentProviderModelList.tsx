@@ -86,24 +86,19 @@ export function AgentProviderModelList(props: AgentProviderModelListProps) {
                 )}
               </span>
             </Button>
-            <div className="flex shrink-0 flex-col items-end gap-0.5">
-              <Switch
-                checked={enabled}
-                aria-label={enabled ? "隐藏模型" : "显示模型"}
-                title={enabled ? "从模型选择器隐藏" : "在模型选择器中显示"}
-                disabled={!refNorm}
-                onClick={(event) => event.stopPropagation()}
-                onCheckedChange={(checked) => {
-                  if (!refNorm) return;
-                  if (checked === enabled) return;
-                  if (checked) props.onEnableModel(refNorm);
-                  else props.onHideModel(refNorm);
-                }}
-              />
-              <span className="text-[10px] leading-3 text-muted-foreground/70">
-                {enabled ? "显示中" : "已隐藏"}
-              </span>
-            </div>
+            <Switch
+              checked={enabled}
+              aria-label={enabled ? "隐藏模型" : "显示模型"}
+              title={enabled ? "从模型选择器隐藏" : "在模型选择器中显示"}
+              disabled={!refNorm}
+              onClick={(event) => event.stopPropagation()}
+              onCheckedChange={(checked) => {
+                if (!refNorm) return;
+                if (checked === enabled) return;
+                if (checked) props.onEnableModel(refNorm);
+                else props.onHideModel(refNorm);
+              }}
+            />
           </div>
         );
       })}

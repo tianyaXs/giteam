@@ -422,6 +422,10 @@ struct ManagedSession {
     tool_schema_tokens: Mutex<Option<(u64, u64)>>,
     /// 本轮 prompt 固定桶采样；assistant 完成 / 事件路径写入 contextBreakdown。
     pending_context_breakdown: Arc<Mutex<Option<PendingContextBreakdown>>>,
+    /// 插件变更 sticky 通知（内存侧）：变更时更新、保持到下次变更，随 runtime
+    /// snapshot 注入。冷恢复丢失后由 baseline diff 重新驱动，见 plugins.rs
+    /// refresh_plugin_change_notice。
+    plugin_change_notice: Mutex<Option<String>>,
 }
 
 /// 本轮 prompt 采样上下文分类占用所需的慢变输入（完成时再拼 billed 残差）。
@@ -865,6 +869,14 @@ impl PiAgentService {
             parent_session_id: parent_session_id.clone(),
             parent_tool_call_id: parent_tool_call_id.clone(),
         };
+        // 已启用插件基线：会话创建时记录当前集合，prompt 每轮 diff 以感知
+        // 会话中途新装/卸载的插件（系统提示词里的插件概览创建时定死）。
+        // 子/系统会话不注入插件概览，同步跳过。
+        if !matches!(session_kind.as_str(), "subagent" | "system") {
+            super::plugins::write_plugin_baseline(
+                &session_dir.join(super::plugins::PLUGIN_BASELINE_FILE),
+            );
+        }
         let managed = Arc::new(ManagedSession {
             repo_path,
             handle: AsyncMutex::new(handle),
@@ -882,6 +894,7 @@ impl PiAgentService {
             enabled_tools: Mutex::new(enabled_tools.clone()),
             tool_schema_tokens: Mutex::new(None),
             pending_context_breakdown: Arc::new(Mutex::new(None)),
+            plugin_change_notice: Mutex::new(None),
         });
         // 先写 catalog，再进 sessions map：list_sessions 轮询若夹在中间，
         // 会因无 record 默认 primary，把刚创建的子会话短暂漏进侧栏。
@@ -1366,9 +1379,37 @@ impl PiAgentService {
         // 动态段不再拼进用户正文：以 append-only Custom 注入，保护历史与 UI/抽取语义。
         // 被动 digest **不**按本轮 prompt 做相关性裁剪——相关性每轮都变会触发
         // 新快照追加，制造大量冗余条目；按需检索仍走 asset_context 工具。
-        let digest = (!matches!(session.session_kind.as_str(), "subagent" | "system"))
+        let is_plugin_aware = !matches!(session.session_kind.as_str(), "subagent" | "system");
+        let digest = is_plugin_aware
             .then(|| wrap_asset_graph_digest(&session.repo_path, Some(session_id), None))
             .flatten();
+        // 插件变更感知：基线在会话创建时记录（session_dir/plugins-baseline.json），
+        // 每轮 diff；会话中途新装/卸载的插件经 sticky 通知注入 runtime snapshot
+        // （通知保持稳定，runtime_context 投影按指纹去重、每次变更只追加一条）。
+        // 旧会话无基线时首轮静默建档不误报；no_session（无持久目录）与
+        // 子/系统会话跳过（后者本就不注入插件概览）。
+        let plugin_change = if is_plugin_aware {
+            self.records
+                .lock()
+                .ok()
+                .and_then(|records| {
+                    records
+                        .get(session_id)
+                        .map(|record| record.session_dir.clone())
+                })
+                .and_then(|session_dir| {
+                    let baseline_path = session_dir.join(super::plugins::PLUGIN_BASELINE_FILE);
+                    match session.plugin_change_notice.lock() {
+                        Ok(mut slot) => super::plugins::refresh_plugin_change_notice(
+                            &baseline_path,
+                            &mut slot,
+                        ),
+                        Err(_) => None,
+                    }
+                })
+        } else {
+            None
+        };
         // sandbox 策略文案随 permission preset 热切换：放 runtime 最前，跨轮 project 跳过重复写入。
         let sandbox_text = Some(
             super::sandbox_policy::resolve_with_mode(
@@ -1380,6 +1421,7 @@ impl PiAgentService {
         let runtime_snapshot = super::runtime_context::build_runtime_snapshot(
             sandbox_text.clone(),
             digest.clone(),
+            plugin_change.as_deref(),
             session.runtime_prompt.as_deref(),
         );
         // 采样本轮固定桶（工具 schema + 装配段），完成时再用 billed prompt 残差合成分类。
@@ -3172,6 +3214,7 @@ impl PiAgentService {
             enabled_tools: Mutex::new(record.enabled_tools.clone()),
             tool_schema_tokens: Mutex::new(None),
             pending_context_breakdown: Arc::new(Mutex::new(None)),
+            plugin_change_notice: Mutex::new(None),
         });
         let mut sessions = self
             .sessions
@@ -4130,6 +4173,7 @@ mod runtime_prompt_tests {
         let snapshot = build_runtime_snapshot(
             Some("SANDBOX".to_string()),
             Some("ASSET_DIGEST".to_string()),
+            None,
             Some("MODE_POLICY"),
         );
         let sandbox = snapshot.find("SANDBOX").expect("sandbox");
@@ -4159,7 +4203,7 @@ mod runtime_prompt_tests {
 
     #[test]
     fn empty_dynamic_sections_yield_empty_snapshot() {
-        assert_eq!(build_runtime_snapshot(None, None, None), "");
+        assert_eq!(build_runtime_snapshot(None, None, None, None), "");
     }
 }
 

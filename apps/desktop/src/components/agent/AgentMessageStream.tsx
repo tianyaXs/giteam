@@ -45,6 +45,7 @@ import type {
 import type { AppText } from "../../lib/generalSettings";
 import { useHighlightKeyword } from "../../lib/highlightKeyword";
 import { getAttachmentBadgeLabel, isImageAttachment } from "../../lib/imageAttachments";
+import { graphRefToFileAttachment } from "../../lib/resourceRefs";
 import {
   extractTaskDescription,
   dedupeVisibleSubagentTaskParts,
@@ -777,6 +778,8 @@ type AgentMessageStreamProps = {
   onOpenLocalDirectory?: (absolutePath: string) => void;
   onOpenToolFile: (target: AgentToolFileTarget) => void;
   onOpenBrowserUrl?: (url: string) => void;
+  /** `giteam://<kind>/<id>` 引用点击（资料模块：file/ 链接跳资料视图并高亮）。 */
+  onOpenRefLink?: (href: string) => void;
   onPreviewImageGroup: (images: AgentPreviewImage[], index: number) => void;
   onCopyAttachmentUri: (uri: string) => void;
   onOpenAttachment: (uri: string, filename?: string, mime?: string) => void;
@@ -2073,18 +2076,26 @@ function UserMessage({
 }) {
   const attachments = msg.attachments || [];
   const graphRefs = msg.graphRefs || [];
-  const hasAttachments = attachments.length > 0;
-  const hasGraphRefs = graphRefs.length > 0;
+  // 文件型引用派生成附件卡（与手动发文件同一 FileAttachmentChip 通道：
+  // 徽标+QuickLook 快照悬浮+点击预览）；目录/会话/解析不出路径的保留 pill。
+  const fileRefAttachments = graphRefs
+    .map((ref) => graphRefToFileAttachment(ref))
+    .filter((a): a is NonNullable<ReturnType<typeof graphRefToFileAttachment>> => a != null);
+  const refAttachmentIds = new Set(fileRefAttachments.map((a) => a.id));
+  const remainingRefs = graphRefs.filter((ref) => !refAttachmentIds.has(`attach-${ref.id}`));
+  const allAttachments = [...attachments, ...fileRefAttachments];
+  const hasAttachments = allAttachments.length > 0;
+  const hasGraphRefs = remainingRefs.length > 0;
   const hasContent = Boolean(msg.content.trim());
-  if (!hasContent && attachments.length === 0 && !hasGraphRefs) return null;
+  if (!hasContent && allAttachments.length === 0 && !hasGraphRefs) return null;
 
   return (
     <div className={cn("grid min-w-0 gap-2", (hasAttachments || hasGraphRefs) && "justify-items-end")}>
       {hasGraphRefs ? (
-        <MessageGraphContextRefs refs={graphRefs} className="justify-self-end" />
+        <MessageGraphContextRefs refs={remainingRefs} className="justify-self-end" />
       ) : null}
       <MessageAttachments
-        attachments={attachments}
+        attachments={allAttachments}
         className={hasAttachments ? "justify-self-end" : undefined}
         onPreviewImageGroup={onPreviewImageGroup}
         onCopyAttachmentUri={onCopyAttachmentUri}
@@ -2742,6 +2753,7 @@ export const AgentMessageStream = memo(function AgentMessageStream({
   onPreviewImageGroup,
   onCopyAttachmentUri,
   onOpenAttachment,
+  onOpenRefLink,
   activeSessionId,
   onStartReached,
   onAtBottomChange,
@@ -2776,36 +2788,43 @@ export const AgentMessageStream = memo(function AgentMessageStream({
   const [highlightMessageId, setHighlightMessageId] = useState("");
   /** 概览标尺高亮下标：滚动热路径只写 ref（蓝点由 navigator 组件自行消费），不经 React state。 */
   const navigatorActiveIndexRef = useRef(0);
-  /** atBottom 上次上报值：滚动热路径去重，值不变不上报。 */
-  const lastEmittedAtBottomRef = useRef(true);
+  /**
+   * atBottom 上报不再自设去重账本（曾挂载初值 true,与 App 侧状态失配且被去重永久
+   * 冻结——打开会话全程贴底、按钮却常驻,2026-12-24 探针实锤）。App 侧
+   * handleAgentAtBottomChange 的「值等返 prev」守卫就是唯一去重：上报直达,值等时
+   * 零 setState,滚动热路径每帧多一次函数调用可忽略。
+   */
   /** 本会话已完成过搜索定位：禁止随后的「滚到底唤醒」抢走视口。 */
   const locatedThisSessionRef = useRef(false);
   const scrollerElRef = useRef<HTMLElement | null>(null);
   const contentElRef = useRef<HTMLDivElement | null>(null);
   const lenisRef = useRef<Lenis | null>(null);
   /**
-   * DSH 同款贴底意图：默认 true。
-   * 取消只认读者输入造成的 scrollTop 偏离（observedTop 账本），不认程序写滚动。
+   * 滚动跟随按 MUI X Chat 官方模型收敛（https://mui.com/x/react-chat/behavior/scrolling）：
+   * isAtBottom = scrollHeight - scrollTop - clientHeight <= buffer，每帧全量重算的纯几何，
+   * 不是状态。旧增量账本（stickToBottom/observedTop/atBottom/lastFloor 的 grew/回缩分支）
+   * 在大内容+多面板下判定走叉（2026-12-24 用户裁决「不要叠补丁」），全删：
+   * - 程序写滚动天然免疫：写到 floor 就是几何贴底，无需记账区分读者/程序；
+   * - 读者上滚天然离底：距底超过 buffer 即暂停跟随，滚回 buffer 内自动恢复（MUI 标准）；
+   * - writingScrollRef 唯一职责=门住「顶部加载更早历史」：程序化滚动/搜索定位不该触发
+   *   prepend（MUI 历史加载同款语义——只认读者手势到顶）。
    */
-  const stickToBottomRef = useRef(true);
-  /** 最近一次程序化写入的 scrollTop；与当前 scrollTop 偏差才算读者输入。 */
-  const observedTopRef = useRef(0);
-  /** 程序化写滚动期间忽略 scroll 事件，避免被误判成读者上滚而清 stick。 */
   const writingScrollRef = useRef(false);
-  const atBottomRef = useRef(true);
   /**
-   * 只在 run busy 时持续追底。结束后收口/高度回缩再 pin，会把视口拽回
-   * 「user 贴底」的刚发送姿态；busy→idle 只钉一次终态位置。
+   * 读者上滚过（派生意图位，onScroll 每次 重算=离底即 true/回底即 false）。
+   * 纯几何模型漏的唯一场景：打开会话的初始定位后内容还在长（parts 回填/高亮/图片），
+   * 初始 pin 落在当时的 floor，随后内容长出数屏，几何读出「离底」→ 跟随与定时器兜底
+   * 全被拦，会话停在中部（2026-12-24 四面板替换会话实锤）。读者手势（非程序写入的
+   * scroll 且离底）是几何无法推断的唯一信号：置位后视口控制权归读者，回到底区自动
+   * 恢复跟随（MUI：resumes when you scroll back within it）。
    */
-  const activeSessionBusyRef = useRef(activeSessionBusy);
-  activeSessionBusyRef.current = activeSessionBusy;
+  const readerScrolledRef = useRef(false);
+  /** busy→idle 翻转检测：结束时只钉一次终态位置，之后不再追布局回缩。 */
   const prevSessionBusyRef = useRef(activeSessionBusy);
   /** 加载更早历史：保存可见行锚点，prepend 后校正。 */
   const prependAnchorRef = useRef<{ key: string; top: number } | null>(null);
   const firstRowKeyRef = useRef<string | null>(null);
   const loadingOlderRef = useRef(false);
-  /** 上一次可滚动下限（scrollHeight-clientHeight）；贴底保持用：区分内容增长 vs 回缩。 */
-  const lastFloorRef = useRef(0);
   /**
    * 概览标尺进度：scrollTop / maxScroll ∈ [0,1]，存在 ref 里。
    * 帆船 Y 与蓝点高亮共用这一轴：船每帧读 ref，蓝点 = progress 映射到消息下标。
@@ -2821,18 +2840,32 @@ export const AgentMessageStream = memo(function AgentMessageStream({
    * 同一回合内首锚一次固定，remap 前后 key 不变，占位原地过渡；回合收尾清账。
    */
   const streamKeyByTurnRef = useRef(new Map<string, string>());
-  const FOLLOW_THRESHOLD = 24;
+  // 贴底 buffer：距底 ≤64px 视为贴底（MUI 默认 150，取小半档降低读者上滚被拽回的劫持感，
+  // 又足以容忍一次流式增长的瞬时 delta）。isAtBottom 唯一真值：每帧全量重算。
+  const FOLLOW_THRESHOLD = 64;
+
+  const readAtBottom = useCallback((): boolean => {
+    const sc = scrollerElRef.current;
+    if (!sc) return true;
+    const floor = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    return floor - sc.scrollTop <= FOLLOW_THRESHOLD;
+  }, []);
 
   const canStickPin = () =>
-    stickToBottomRef.current
+    (!readerScrolledRef.current || readAtBottom())
     && !pendingLocateIdRef.current
     && !locatedThisSessionRef.current;
 
   const flowTop = (row: HTMLElement, scrollport: HTMLElement) =>
     row.getBoundingClientRect().top - scrollport.getBoundingClientRect().top;
 
-  // atBottom 上报去重：滚动中连续多帧值不变（中间区域恒 false），重复上报会让 App 侧
-  // 每帧跑两趟 setState（引用稳定后虽会 bail，但函数调用仍每帧发生）。
+  /**
+   * atBottom 上报「值变才出组件」（哨兵账本）。与上一版被删的固定初值账本不同：
+   * 初值 null=首值必发、会话切换时重置回 null,不会失配冻结;App 侧「值等返 prev」
+   * 守卫仍在,双层保险。几何每帧都重算,同值上报在滚动/流式热路径上是纯重复,
+   * 哨兵省掉每帧的跨组件函数调用与 Map 比较。
+   */
+  const lastEmittedAtBottomRef = useRef<boolean | null>(null);
   const emitAtBottom = useCallback(
     (next: boolean) => {
       if (lastEmittedAtBottomRef.current === next) return;
@@ -2842,24 +2875,20 @@ export const AgentMessageStream = memo(function AgentMessageStream({
     []
   );
 
-  /** 程序化滚动：一律走 Lenis（有实例）或原生 scrollTop，并记账 observedTop。 */
+  /** 程序化滚动：一律走 Lenis（有实例）或原生 scrollTop；writingScroll 只门 load-older。 */
   const writeScrollTop = useCallback((top: number, immediate = true) => {
     const sc = scrollerElRef.current;
     if (!sc) return;
     const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
     const clamped = Math.max(0, Math.min(top, max));
-    // 先记账目标，再写滚动：Lenis/原生 scroll 事件同步触发时不会误判成读者输入。
     writingScrollRef.current = true;
-    observedTopRef.current = clamped;
     try {
       const lenis = lenisRef.current;
       if (lenis) {
         lenis.resize();
         lenis.scrollTo(clamped, { immediate });
-        observedTopRef.current = lenis.actualScroll;
       } else {
         sc.scrollTop = clamped;
-        observedTopRef.current = sc.scrollTop;
       }
     } finally {
       writingScrollRef.current = false;
@@ -2871,8 +2900,6 @@ export const AgentMessageStream = memo(function AgentMessageStream({
     if (!sc) return;
     prependAnchorRef.current = null;
     writeScrollTop(sc.scrollHeight, immediate);
-    stickToBottomRef.current = true;
-    atBottomRef.current = true;
     // 尺标进度/蓝点一律走 sync（progress 同轴），避免贴底时另写一套下标。
     syncNavigatorFromScrollRef.current();
     emitAtBottom(true);
@@ -2904,6 +2931,12 @@ export const AgentMessageStream = memo(function AgentMessageStream({
   const openLocalFile = useCallback((absolutePath: string) => {
     onOpenAttachment(localPathToFileUrl(absolutePath), filenameFromPath(absolutePath));
   }, [onOpenAttachment]);
+  const openRefLink = useCallback(
+    (href: string) => {
+      onOpenRefLink?.(href);
+    },
+    [onOpenRefLink]
+  );
   const renderMarkdown = (source: string, streaming = false) => (
     <MarkdownLite
       source={source}
@@ -2915,6 +2948,7 @@ export const AgentMessageStream = memo(function AgentMessageStream({
       onOpenWorkspaceDirectory={onOpenWorkspaceDirectory}
       onOpenLocalDirectory={onOpenLocalDirectory}
       onOpenLocalFile={openLocalFile}
+      onOpenRefLink={openRefLink}
     />
   );
   // 派生链 memo 化：renderRows→mergedRenderRows→visibleRenderRows 每步都是 O(消息数) 的
@@ -3346,8 +3380,8 @@ export const AgentMessageStream = memo(function AgentMessageStream({
 
   const handleNavigatorJump = useCallback(
     (index: number, behavior: "smooth" | "auto") => {
-      stickToBottomRef.current = false;
-      atBottomRef.current = false;
+      // 跳转=读者接管视口（同读者上滚）：置意图位，随后内容渲染/图片加载的 RO 不得拽回底部。
+      readerScrolledRef.current = true;
       const stableKey = rowsWithTurnSummary[index]?.stableKey;
       if (!stableKey) return;
       const total = rowsWithTurnSummary.length;
@@ -3399,10 +3433,14 @@ export const AgentMessageStream = memo(function AgentMessageStream({
 
   // 侧栏同款：wrapper+content 都就绪后再挂 Lenis；layout 阶段装，避免微任务时序装不上。
   useLayoutEffect(() => {
-    if (sessionLoading || messages.length === 0) return;
+    if (sessionLoading || messages.length === 0) {
+      return;
+    }
     const wrapper = scrollerElRef.current;
     const content = contentElRef.current;
-    if (!wrapper || !content) return;
+    if (!wrapper || !content) {
+      return;
+    }
 
     const reduceMotionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     let lenis: Lenis | null = null;
@@ -3411,7 +3449,9 @@ export const AgentMessageStream = memo(function AgentMessageStream({
       lenis?.destroy();
       lenis = null;
       lenisRef.current = null;
-      if (reduceMotionQuery?.matches || !smoothScroll) return;
+      if (reduceMotionQuery?.matches || !smoothScroll) {
+        return;
+      }
       lenis = new Lenis({
         wrapper,
         content,
@@ -3437,44 +3477,43 @@ export const AgentMessageStream = memo(function AgentMessageStream({
     const onScroll = () => {
       const sc = scrollerElRef.current;
       if (!sc) return;
-      const floor = Math.max(0, sc.scrollHeight - sc.clientHeight);
       if (writingScrollRef.current) {
-        observedTopRef.current = sc.scrollTop;
+        // 程序写入中（可能是 Lenis 动画的中间帧）：只同步尺标，不判贴底不上报——
+        // 终态由写入完成后的 scroll 事件重判。
         syncNavigatorFromScrollRef.current();
         return;
       }
-      const movedByReader = Math.abs(sc.scrollTop - Math.min(observedTopRef.current, floor)) > 0.5;
-      const isAtBottom = movedByReader
-        ? floor - sc.scrollTop <= FOLLOW_THRESHOLD + 1
-        : atBottomRef.current;
-      if (movedByReader) {
-        stickToBottomRef.current = isAtBottom;
-        atBottomRef.current = isAtBottom;
-        emitAtBottom(isAtBottom);
-        if (!isAtBottom && sc.scrollTop <= 80 && !loadingOlderRef.current) {
-          loadingOlderRef.current = true;
-          const rows = contentElRef.current?.querySelectorAll<HTMLElement>("[data-message-id]");
-          if (rows && rows.length > 0) {
-            const viewport = sc.getBoundingClientRect();
-            let anchor: HTMLElement | null = null;
-            for (const row of rows) {
-              const rect = row.getBoundingClientRect();
-              if (rect.bottom > viewport.top + 8 && rect.top < viewport.bottom) {
-                anchor = row;
-                break;
-              }
-            }
-            if (anchor?.dataset.messageId) {
-              prependAnchorRef.current = {
-                key: anchor.dataset.messageId,
-                top: flowTop(anchor, sc)
-              };
+      const floor = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      // 唯一真值：距底几何。读者上滚离底、滚回贴底，都直接从这行读出。
+      const isAtBottom = floor - sc.scrollTop <= FOLLOW_THRESHOLD;
+      // 读者意图位派生：手势离底=接管视口（跟随暂停），回到底区=交还（跟随恢复）。
+      readerScrolledRef.current = !isAtBottom;
+      emitAtBottom(isAtBottom);
+      // 读者手势滚到顶：记 prepend 锚点并加载更早历史。程序写入（writingScroll）与
+      // 搜索定位不触发——定位到首行不等于读者在翻历史。
+      if (!isAtBottom && sc.scrollTop <= 80 && !loadingOlderRef.current
+        && !pendingLocateIdRef.current && !locatedThisSessionRef.current) {
+        loadingOlderRef.current = true;
+        const rows = contentElRef.current?.querySelectorAll<HTMLElement>("[data-message-id]");
+        if (rows && rows.length > 0) {
+          const viewport = sc.getBoundingClientRect();
+          let anchor: HTMLElement | null = null;
+          for (const row of rows) {
+            const rect = row.getBoundingClientRect();
+            if (rect.bottom > viewport.top + 8 && rect.top < viewport.bottom) {
+              anchor = row;
+              break;
             }
           }
-          onStartReachedRef.current();
+          if (anchor?.dataset.messageId) {
+            prependAnchorRef.current = {
+              key: anchor.dataset.messageId,
+              top: flowTop(anchor, sc)
+            };
+          }
         }
+        onStartReachedRef.current();
       }
-      observedTopRef.current = sc.scrollTop;
       syncNavigatorFromScrollRef.current();
       onRangeChangedRef.current();
     };
@@ -3488,24 +3527,15 @@ export const AgentMessageStream = memo(function AgentMessageStream({
     const onResize = () => {
       lenisRef.current?.resize();
       const sc = scrollerElRef.current;
-      const floor = sc ? Math.max(0, sc.scrollHeight - sc.clientHeight) : 0;
-      const grew = floor > lastFloorRef.current + 1;
-      lastFloorRef.current = floor;
-      // 仅 busy 追高；收口后的 Resize（思考/工具收起）再 pin 会跳回 user 贴底。
-      if (
-        activeSessionBusyRef.current
-        && stickToBottomRef.current
-        && !pendingLocateIdRef.current
-        && !locatedThisSessionRef.current
-      ) {
+      if (!sc) return;
+      // MUI 统一规则，原三分支（busy 追高/grew 贴底保持/回缩重判）合为一条：
+      // 内容几何已变 → 几何重判贴底 → 贴底则跟随（跟随覆盖增长也覆盖被 clamp 的回缩：
+      // 回缩时读者贴底则 scrollTop 已被钳在新 floor，pin 是 no-op；读者离底则不 pin，
+      // 「回缩绝不拽人」的历史教训由几何天然满足）。离底则仅上报，不干预视口。
+      if (canStickPin()) {
         pinToBottom(true);
-      } else if (grew && atBottomRef.current && !pendingLocateIdRef.current && !locatedThisSessionRef.current) {
-        // 贴底保持：非 busy 下内容增高（图片/代码高亮/收口渲染）把底部推远时，WebKit
-        // 没有 Chrome 的贴底 anchoring，视口留在原地——视觉上最后一条消息还在，距底却
-        // 超过阈值，一次滚动事件就上报 atBottom=false，「拉到最新」按钮误显。此刻读者
-        // 仍贴底（atBottomRef），跟着增长贴底即可。只认增长：回缩绝不 pin（历史教训）。
-        writeScrollTop(floor, true);
       } else {
+        emitAtBottom(readAtBottom());
         syncNavigatorFromScrollRef.current();
       }
     };
@@ -3528,18 +3558,20 @@ export const AgentMessageStream = memo(function AgentMessageStream({
   useEffect(() => {
     if (prevActiveSessionRef.current === activeSessionId) return;
     prevActiveSessionRef.current = activeSessionId;
-    stickToBottomRef.current = true;
     locatedThisSessionRef.current = false;
+    readerScrolledRef.current = false;
     pinToBottom(true);
   }, [activeSessionId, pinToBottom]);
 
-  // 发送 / 拉到最新：恢复贴底。
+  // 发送 / 拉到最新：无条件滚底（MUI 规则第一条——用户自己的发送总是滚底，即便
+  // 此刻在读历史）。定时器兜住发送后乐观行+占位的逐帧布局，随后的流式增长由
+  // RO 跟随循环接住。
   const prevStickResetRef = useRef(stickResetSignal);
   useEffect(() => {
     if (stickResetSignal === prevStickResetRef.current) return;
     prevStickResetRef.current = stickResetSignal;
-    stickToBottomRef.current = true;
     locatedThisSessionRef.current = false;
+    readerScrolledRef.current = false;
     pinToBottom(true);
     const timers = [32, 80, 160].map((ms) => window.setTimeout(() => pinToBottom(true), ms));
     return () => timers.forEach((t) => window.clearTimeout(t));
@@ -3571,18 +3603,16 @@ export const AgentMessageStream = memo(function AgentMessageStream({
     ? rowsWithTurnSummary.findIndex((row) => rowMatchesMessageId(row, pendingLocateId))
     : -1;
 
-  // 切会话：清高亮与贴底账本。
+  // 切会话：清定位态与 prepend 锚（贴底与否由新会话几何自然判定）；
+  // 上报哨兵重置为「未上报」，新会话首值必发（App 键控 map 是按 sid 的新条目）。
   const prevSessionIdRef = useRef(activeSessionId);
   if (prevSessionIdRef.current !== activeSessionId) {
     prevSessionIdRef.current = activeSessionId;
     locatedThisSessionRef.current = false;
+    readerScrolledRef.current = false;
     firstRowKeyRef.current = null;
     prependAnchorRef.current = null;
-    stickToBottomRef.current = true;
-    atBottomRef.current = true;
-    // 上报账本与新会话的贴底初值（true）对齐：否则旧会话的 false 会让新会话第一次
-    // 上滚被去重跳过，App 侧追底状态关不掉（流式时被强制拉底）。
-    lastEmittedAtBottomRef.current = true;
+    lastEmittedAtBottomRef.current = null;
   }
 
   useEffect(() => {
@@ -3596,9 +3626,8 @@ export const AgentMessageStream = memo(function AgentMessageStream({
     if (rowsWithTurnSummary.length === 0) return;
     const idx = pendingLocateIndex;
     if (idx < 0) return;
+    // 定位=读者在看历史：随后到内容增长的 RO 不再跟随抢视口（locatedThisSession 守卫）。
     locatedThisSessionRef.current = true;
-    stickToBottomRef.current = false;
-    atBottomRef.current = false;
     setHighlightMessageId(id);
     setMessageOpenState((prev) => {
       const next = { ...prev, [id]: true };
@@ -3728,14 +3757,16 @@ export const AgentMessageStream = memo(function AgentMessageStream({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingLocateId, pendingLocateIndex, sessionLoading]);
 
-  // 切会话 / 加载完成：滚到底（不跟 length——收口并行走数变化时再 pin 会误跳）。
+  // 切会话 / 加载完成：滚到底。这是「打开会话=初始定位到最新」的意图语义（MUI：
+  // 打开会话即进底部），不走几何判定——此刻 scroller 里还是上一会话的残留 DOM，
+  // 几何不可信。首次无条件 pin；定时器兜逐帧布局，期间读者已上滚（读者手势离底
+  // 置意图位）则不拽；内容后续增长（parts 回填/高亮）由 RO 的 canStickPin 持续跟随。
   useEffect(() => {
     if (sessionLoading || rowsWithTurnSummary.length === 0) return;
     if (pendingLocateId || locatedThisSessionRef.current) return;
-    if (!stickToBottomRef.current) return;
     pinToBottom(true);
     const timers = [64, 200, 420].map((ms) => window.setTimeout(() => {
-      if (!pendingLocateIdRef.current && !locatedThisSessionRef.current && stickToBottomRef.current) {
+      if (canStickPin()) {
         pinToBottom(true);
       }
     }, ms));
@@ -3832,7 +3863,7 @@ export const AgentMessageStream = memo(function AgentMessageStream({
                 <MessageShell
                   isAssistant={row.isAssistant}
                   todoItems={row.todoItems}
-                  userHasAttachments={!row.isAssistant && Boolean(row.msg.attachments?.length)}
+                  userHasAttachments={!row.isAssistant && Boolean(row.msg.attachments?.length || (row.msg.graphRefs || []).some((ref) => graphRefToFileAttachment(ref)))}
                   highlight={Boolean(highlightMessageId) && rowMatchesMessageId(row, highlightMessageId)}
                   highlightKeyword={highlightKeyword}
                   locateMessageId={row.stableKey}

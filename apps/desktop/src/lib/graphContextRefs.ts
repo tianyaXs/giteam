@@ -64,13 +64,16 @@ export function formatGraphContextBlock(refs: GraphContextRef[]): string {
   if (refs.length === 0) return "";
   const lines: string[] = [
     "<graph_context>",
-    "The user pinned the following asset-graph nodes as explicit context. Prefer these facts when answering; call asset_context/asset_search only if you need more.",
+    "The user explicitly attached the following resources (asset-graph nodes, library files/artifacts, workspace paths, or sessions) as context. Prefer these facts when answering; use the file tools to read any referenced path when needed.",
   ];
   let used = lines.join("\n").length;
   for (const ref of refs) {
+    // 多行 snippet 逐行加两空格缩进（解析器按缩进续行识别归属）；原多行内容
+    // 顶格会被误认为下一条 ref 或块尾，反解析只剩首行（往返测试实证）。
+    const snippetLines = ref.snippet ? ref.snippet.split("\n").map((l) => l.trim()).filter(Boolean) : [];
     const chunk = [
       `- [${ref.typeLabel}] ${ref.label} (node_id=${ref.nodeId}, type=${ref.nodeType})`,
-      ref.snippet ? `  snippet: ${ref.snippet}` : null,
+      snippetLines.length > 0 ? `  snippet: ${snippetLines.join("\n  ")}` : null,
     ]
       .filter(Boolean)
       .join("\n");
@@ -213,7 +216,9 @@ export function stripInjectedUserPromptBlocks(content: string): string {
   return collapseDisplayWhitespace(value);
 }
 
-/** 从 `<graph_context>` 块反解析 chip（历史消息回放用）。 */
+/** 从 `<graph_context>` 块反解析 chip（历史消息回放用）。
+ *  snippet 支持多行：首行 `  snippet: …`，续行是两空格缩进的原文行
+ *  （formatGraphContextBlock 以 `  snippet: ${snippet}` 直接内插多行字符串）。 */
 export function parseGraphContextBlock(content: string): GraphContextRef[] {
   const match = content.match(/<graph_context>([\s\S]*?)<\/graph_context>/i);
   if (!match) return [];
@@ -225,10 +230,21 @@ export function parseGraphContextBlock(content: string): GraphContextRef[] {
     if (!item) continue;
     const [, typeLabel, label, nodeId, nodeType] = item;
     let snippet: string | undefined;
-    const next = lines[i + 1]?.trim();
-    if (next?.startsWith("snippet:")) {
-      snippet = next.slice("snippet:".length).trim();
-      i += 1;
+    const next = lines[i + 1] ?? "";
+    if (next.trimStart().startsWith("snippet:")) {
+      const firstLine = next.trim().slice("snippet:".length).trim();
+      const continuation: string[] = [];
+      let j = i + 2;
+      // 缩进续行属于本条 snippet；空行或顶格行（下一条 `- [` 或块尾）终止。
+      while (j < lines.length) {
+        const raw = lines[j];
+        if (!raw.trim()) break;
+        if (!/^\s{2,}\S/.test(raw)) break;
+        continuation.push(raw.trim());
+        j += 1;
+      }
+      snippet = [firstLine, ...continuation].filter(Boolean).join("\n") || undefined;
+      i = j - 1;
     }
     refs.push({
       id: `gref-${nodeId}`,

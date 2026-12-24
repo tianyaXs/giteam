@@ -1,8 +1,23 @@
 import { normalizeModelRef, resolveProviderAliasWithNames } from "../../lib/agentModels";
 import { isOpenAICompatibleProviderId } from "../../lib/agentProviderCatalog";
+import { resolveProviderBrandIcon } from "../../lib/providerBrandIcons";
 import { PlusIcon } from "../icons";
 import { AgentProviderModelList } from "./AgentProviderModelList";
 import { AddProviderDialog } from "../settings/AddProviderDialog";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger
+} from "../ui/context-menu";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle
+} from "../ui/alert-dialog";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
@@ -10,6 +25,27 @@ import { Input } from "../ui/input";
 import { ScrollArea } from "../ui/scroll-area";
 import { cn } from "@/lib/utils";
 import { useEffect, useMemo, useState } from "react";
+
+/**
+ * 供应商品牌标：命中品牌表→logo；未收录的自定义供应商→首字符圆角块
+ * （与 composer 收缩态徽章同一回退语义）。列表行与详情标题行共用。
+ * translate-y 视觉补偿：品牌 SVG 画布留白偏下（鲸鱼/K 字形不占满 viewBox），
+ * 与文字行盒基线效应叠加后 logo 视觉重心偏上，统一下移约 6% 归位行内视觉中心。
+ */
+function ProviderBrandMark({ providerId, size = 16 }: { providerId: string; size?: number }) {
+  const Icon = resolveProviderBrandIcon(providerId);
+  if (Icon) return <Icon size={size} className="shrink-0 translate-y-[6%]" />;
+  const label = providerId.trim().charAt(0).toUpperCase() || "?";
+  return (
+    <span
+      aria-hidden
+      className="flex shrink-0 items-center justify-center rounded-[25%] bg-muted font-semibold text-muted-foreground"
+      style={{ width: size, height: size, fontSize: Math.max(9, size * 0.55) }}
+    >
+      {label}
+    </span>
+  );
+}
 
 type AgentProviderSettingsPanelProps = {
   providerSearch: string;
@@ -19,7 +55,6 @@ type AgentProviderSettingsPanelProps = {
   selectedProvider: string;
   connectedProviders: string[];
   providerNames: Record<string, string>;
-  modelCountsByProvider: Record<string, number>;
   modelsByProvider: Record<string, string[]>;
   configuredModelsByProvider: Record<string, string[]>;
   configuredModelNamesByProvider: Record<string, Record<string, string>>;
@@ -68,7 +103,6 @@ export function AgentProviderSettingsPanel({
   selectedProvider,
   connectedProviders,
   providerNames,
-  modelCountsByProvider,
   modelsByProvider,
   configuredModelsByProvider,
   configuredModelNamesByProvider,
@@ -104,6 +138,8 @@ export function AgentProviderSettingsPanel({
   getProviderDisplayName,
 }: AgentProviderSettingsPanelProps) {
   const [confirmRemoveFor, setConfirmRemoveFor] = useState("");
+  /** 右键删除的待确认实例 id（AlertDialog 确认；与详情头两步确认互不干扰）。 */
+  const [contextRemoveId, setContextRemoveId] = useState("");
   // 「新增供应商」改为弹窗承载：内嵌认识阶段前的配置流程，不再占用右栏区域。
   const [addDialogOpen, setAddDialogOpen] = useState(false);
 
@@ -159,17 +195,6 @@ export function AgentProviderSettingsPanel({
     }
     return count;
   }, [enabledModels, hiddenModels, pool, providerId]);
-
-  function setAllModelsVisible(visible: boolean) {
-    if (!providerId) return;
-    for (const modelId of filteredModels) {
-      const ref = normalizeModelRef(`${providerId}/${modelId}`);
-      if (!ref) continue;
-      const on = enabledModels.has(ref) && !hiddenModels.has(ref);
-      if (visible && !on) onEnableModel(ref);
-      if (!visible && on) onHideModel(ref);
-    }
-  }
 
   useEffect(() => {
     setConfirmRemoveFor("");
@@ -236,29 +261,39 @@ export function AgentProviderSettingsPanel({
             ) : (
               configuredList.map((id) => {
                 const selected = selectedProvider === id;
-                const count = modelCountsByProvider[id] || 0;
-                return (
+                const removable = canRemoveCustomProvider(id);
+                const row = (
                   <button
-                    key={`configured-${id}`}
                     type="button"
                     className={cn(
-                      "flex w-full flex-col gap-1 rounded-lg px-3 py-2.5 text-left transition-colors",
+                      "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition-colors",
                       selected
                         ? "bg-muted text-foreground ring-1 ring-black/8 dark:bg-background dark:ring-white/10"
                         : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
                     )}
                     onClick={() => onSelectProvider(id, connectedProviders.includes(id))}
                   >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <span className="size-1.5 shrink-0 rounded-full bg-[var(--success)]" aria-hidden />
-                      <span className="truncate text-[13px] font-semibold leading-5 text-foreground">
-                        {getProviderDisplayName(id)}
-                      </span>
-                    </span>
-                    <span className="truncate pl-3.5 text-[11px] leading-4 text-muted-foreground">
-                      {getProviderTag(id)} · {count} 模型
+                    <ProviderBrandMark providerId={id} size={16} />
+                    <span className="truncate text-[13px] font-semibold leading-5 text-foreground">
+                      {getProviderDisplayName(id)}
                     </span>
                   </button>
+                );
+                // 内置供应商不可删,不挂右键菜单;自定义实例右键→删除确认弹窗。
+                if (!removable) return <div key={`configured-${id}`}>{row}</div>;
+                return (
+                  <ContextMenu key={`configured-${id}`}>
+                    <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
+                    <ContextMenuContent>
+                      <ContextMenuItem
+                        className="text-destructive focus:text-destructive"
+                        disabled={removingProvider === id}
+                        onSelect={() => setContextRemoveId(id)}
+                      >
+                        删除供应商
+                      </ContextMenuItem>
+                    </ContextMenuContent>
+                  </ContextMenu>
                 );
               })
             )}
@@ -281,7 +316,10 @@ export function AgentProviderSettingsPanel({
               <div className="flex items-start justify-between gap-4">
                 <div className="min-w-0">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <h3 className="m-0 truncate text-[17px] font-semibold leading-7 text-foreground">{providerName}</h3>
+                    <h3 className="m-0 flex min-w-0 items-center gap-2 text-[17px] font-semibold leading-7 text-foreground">
+                      <ProviderBrandMark providerId={providerId} size={20} />
+                      <span className="truncate">{providerName}</span>
+                    </h3>
                     <Badge variant="success">已连接</Badge>
                     <span className="text-[11px] text-muted-foreground">{getProviderTag(providerId)}</span>
                   </div>
@@ -375,24 +413,6 @@ export function AgentProviderSettingsPanel({
               <div className="flex flex-wrap items-center gap-2 px-0.5">
                 <span className="text-[12px] font-medium text-foreground">模型列表</span>
                 <div className="ml-auto flex items-center gap-1.5">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    className="h-7 px-2 text-[12px] text-muted-foreground"
-                    disabled={filteredModels.length === 0}
-                    onClick={() => setAllModelsVisible(true)}
-                  >
-                    全部显示
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    className="h-7 px-2 text-[12px] text-muted-foreground"
-                    disabled={filteredModels.length === 0}
-                    onClick={() => setAllModelsVisible(false)}
-                  >
-                    全部隐藏
-                  </Button>
                   <Input
                     className="h-8 w-[min(200px,36vw)] border-transparent bg-muted/50 px-2.5 text-[12px] shadow-none focus-visible:border-border"
                     placeholder="搜索模型…"
@@ -424,6 +444,39 @@ export function AgentProviderSettingsPanel({
           </div>
         )}
       </section>
+
+      {/* 右键删除确认：Tauri WebView 无原生 confirm，AlertDialog 与设置页插件删除同款。 */}
+      <AlertDialog
+        open={contextRemoveId !== ""}
+        onOpenChange={(open) => {
+          if (!open) setContextRemoveId("");
+        }}
+      >
+        <AlertDialogContent className="w-[min(420px,calc(100vw-32px))]">
+          <AlertDialogTitle>删除供应商？</AlertDialogTitle>
+          <AlertDialogDescription>
+            将移除 {getProviderDisplayName(contextRemoveId)} 的配置与模型启用记录，该操作不可撤销。
+          </AlertDialogDescription>
+          <div className="mt-4 flex justify-end gap-2">
+            <AlertDialogCancel asChild>
+              <Button type="button" variant="outline">取消</Button>
+            </AlertDialogCancel>
+            <AlertDialogAction asChild>
+              <Button
+                type="button"
+                variant="destructive"
+                disabled={removingProvider === contextRemoveId}
+                onClick={() => {
+                  onRemoveCustomProvider(contextRemoveId);
+                  setContextRemoveId("");
+                }}
+              >
+                确认删除
+              </Button>
+            </AlertDialogAction>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* 新增供应商弹窗：内嵌认识阶段前的配置流程（选服务商 → 凭据 → 选默认模型）。 */}
       <AddProviderDialog

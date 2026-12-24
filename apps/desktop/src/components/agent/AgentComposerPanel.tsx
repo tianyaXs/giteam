@@ -1,5 +1,6 @@
 import * as React from "react";
 import {
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -7,6 +8,11 @@ import {
   type ChangeEventHandler,
   type RefObject
 } from "react";
+import {
+  ResourceMentionMenu,
+  refreshResourceIndex,
+  type ResourceMentionOption
+} from "../library/ResourceMentionMenu";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   type AgentThinkingLevel,
@@ -42,6 +48,9 @@ import {
   type AgentPermissionPreset
 } from "../../lib/agentPermissionPresets";
 import type { DeepAgentComposerOptions } from "../deep-agent-composer/DeepAgentComposerEngine";
+// 按需子路径导入（default 导出）。主入口聚合全部 375 个图标会把 vite build 的
+// rollup 模块图撑爆 4GB 堆（2026-12-24 实测 OOM），子路径只进引用到的图标目录。
+import { resolveProviderBadgeFromModelRef } from "../../lib/providerBrandIcons";
 import { renderDocumentThumbnail } from "../../lib/documentThumbnail";
 import { invoke } from "../../lib/platform";
 import { FullAccessRiskDialog } from "./FullAccessRiskDialog";
@@ -67,6 +76,9 @@ type SlashCommandOption = {
   description?: string;
   source: "builtin" | "command" | "skill";
 };
+
+/** 供应商徽章素材解析复用共享品牌表（lib/providerBrandIcons）。 */
+const resolveProviderBadge = resolveProviderBadgeFromModelRef;
 
 type AgentModelDisplay = {
   label: string;
@@ -135,6 +147,8 @@ type AgentComposerPanelProps = {
   onAddEngineAttachments: (attachments: AgentAttachment[]) => void;
   /** 引擎内编辑器文本变化同步宿主草稿/斜杠状态。 */
   captureDraft: (text: string) => void;
+  /** 外部草稿预填（投递/队列取回等）：宿主键控草稿 ≠ 引擎内部文本时注入一次。 */
+  draftText?: string;
   /** Deep Agent Composer 提交（文本 + 附件）。 */
   onComposerSubmit: (payload: {
     text: string;
@@ -148,6 +162,16 @@ type AgentComposerPanelProps = {
   onSendQueuedFollowUpNow?: (id: string) => void;
   /** 空态建议 chips 点击回填(并聚焦输入框)。 */
   onFillPrompt?: (text: string) => void;
+  /** `@` 全资源引用：选中资料/产物/工作区/会话候选 → 生成定位 chip（复用 graphRefs 通道）。 */
+  onAddResourceRef?: (ref: GraphContextRef) => void;
+  /** `@` 面板「会话」分组候选（侧栏主会话摘要）。 */
+  mentionSessions?: Array<{ id: string; title: string; updatedAt: number; repoPath?: string }>;
+  /** 当前会话 id（从 @ 会话候选中排除自身）。 */
+  mentionCurrentSessionId?: string;
+  /** 当前面板工作区根目录与文件/目录候选（供 @ 引用工作区资源）。 */
+  mentionWorkspaceRoot?: string;
+  mentionWorkspaceFiles?: string[];
+  mentionWorkspaceDirs?: string[];
   /** 最近一次 assistant 单次 usage（官方 Context 组件）。 */
   contextUsage?: AgentChatUsage | null;
   /** 上下文分类占用（chars÷4 估计）。 */
@@ -215,6 +239,7 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
     activeSessionBusy,
     onPrimaryAction,
     captureDraft,
+    draftText,
     onAddEngineAttachments,
     onComposerSubmit,
     queuedFollowUps = [],
@@ -222,6 +247,12 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
     onEditQueuedFollowUp,
     onSendQueuedFollowUpNow,
     onFillPrompt,
+    onAddResourceRef,
+    mentionSessions = [],
+    mentionCurrentSessionId = "",
+    mentionWorkspaceRoot = "",
+    mentionWorkspaceFiles = [],
+    mentionWorkspaceDirs = [],
     contextUsage,
     contextBreakdown,
     contextWindow
@@ -294,6 +325,27 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
   };
   const [emptyGrowUpOffset, setEmptyGrowUpOffset] = useState(0);
   const [draftSeed, setDraftSeed] = useState<{ text: string; key: number } | null>(null);
+  const draftSeedKeyRef = useRef(0);
+  const liveDraftRef = useRef("");
+  // 外部预填（投递/队列取回/会话切换）：宿主键控草稿与引擎内部文本是两个真相。
+  // 守卫两层：①prop 跨渲染未变 → 跳过（App setState 未提交的中间渲染里 prop 滞后
+  // 于 liveDraftRef 是回声竞态，不是外部写入，注入会把用户刚打的字洗掉）；
+  // ②prop 与引擎实况同值 → 跳过（引擎打字经 onDraftChange 已回流）。空串也注入——
+  // 切到空草稿会话必须清掉上一会话残留文本，否则输入框有字、发送钮却 disabled。
+  const prevDraftTextRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const next = draftText ?? "";
+    const prev = prevDraftTextRef.current;
+    prevDraftTextRef.current = next;
+    if (prev !== null && next === prev) return;
+    if (liveDraftRef.current === next) return;
+    draftSeedKeyRef.current += 1;
+    liveDraftRef.current = next;
+    setDraftSeed({ text: next, key: draftSeedKeyRef.current });
+  }, [draftText]);
+  const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
+  const mentionOptionCountRef = useRef(0);
   const [themeTokens, setThemeTokens] = useState<Record<string, string>>(() => readHostThemeTokens());
 
   useLayoutEffect(() => {
@@ -337,9 +389,14 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
       ? [activeModel]
       : [];
 
+  // 收缩态徽章的供应商身份：品牌图标优先，未收录 provider 回退首字符。
+  const providerBadge = useMemo(() => resolveProviderBadge(activeModel || models[0] || ""), [activeModel, models]);
+
   const composerOptions = useMemo<DeepAgentComposerOptions>(() => ({
     models,
     selectedModel: activeModel || models[0],
+    providerIcon: providerBadge.icon,
+    providerBadgeLabel: providerBadge.label,
     value: toDeepAgentThinking(activeThinkingLevel),
     busy: activeSessionBusy,
     stopping: false,
@@ -348,6 +405,10 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
     draftText: draftSeed?.text,
     draftTextKey: draftSeed?.key,
     onDraftChange: (text: string) => {
+      liveDraftRef.current = text;
+      const match = text.match(/(?:^|\s)@([^\s@]*)$/);
+      setMention(match ? { start: match.index! + (match[0].startsWith("@") ? 0 : 1), end: text.length, query: match[1] } : null);
+      setMentionActiveIndex(0);
       captureDraft(text);
     },
     themeTokens,
@@ -419,6 +480,7 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
   }), [
     activeModel,
     activeSessionBusy,
+    providerBadge,
     activeThinkingLevel,
     autoAcceptPermissions,
     onApplyPermissionPreset,
@@ -443,6 +505,53 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
     themeTokens,
     thinkingLevelOptions
   ]);
+
+  // 打开 @ 面板时后台刷新资料索引；Shadow DOM 引擎吃掉 keydown → 在 window capture 阶段接管。
+  const mentionSelectRef = useRef<ResourceMentionOption | null>(null);
+  const pickMentionRef = useRef<((option: ResourceMentionOption) => void) | null>(null);
+  pickMentionRef.current = (option: ResourceMentionOption) => {
+    const activeMention = mention;
+    if (!activeMention) return;
+    const base = liveDraftRef.current || "";
+    const next = `${base.slice(0, activeMention.start)}@${option.title} ${base.slice(activeMention.end)}`;
+    liveDraftRef.current = next;
+    draftSeedKeyRef.current += 1;
+    setDraftSeed({ text: next, key: draftSeedKeyRef.current });
+    setMention(null);
+    captureDraft(next);
+    onAddResourceRef?.(option.toRef());
+  };
+
+  useEffect(() => {
+    if (!mention) return undefined;
+    void refreshResourceIndex();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setMention(null);
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        event.stopPropagation();
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        const maxIndex = Math.max(0, mentionOptionCountRef.current - 1);
+        setMentionActiveIndex((prev) => Math.min(maxIndex, Math.max(0, prev + delta)));
+        return;
+      }
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        const selected = mentionSelectRef.current;
+        if (selected) {
+          event.preventDefault();
+          event.stopPropagation();
+          pickMentionRef.current?.(selected);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [Boolean(mention)]);
 
   const previewStrip = (
     <AnimatePresence initial={false}>
@@ -490,7 +599,29 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
   const composerCard = (
     <div ref={hostRef} className="relative z-40 w-full min-w-0 overflow-visible">
       {previewStrip}
-      <DeepAgentComposer options={composerOptions} className="relative z-40 w-full min-w-0 overflow-visible" />
+      <div className="relative">
+        {mention ? (
+          <ResourceMentionMenu
+            query={mention.query}
+            activeIndex={mentionActiveIndex}
+            onActiveIndexChange={setMentionActiveIndex}
+            onActiveOptionChange={(option) => {
+              mentionSelectRef.current = option;
+            }}
+            onOptionCountChange={(count) => {
+              mentionOptionCountRef.current = count;
+            }}
+            onPick={(option) => pickMentionRef.current?.(option)}
+            onClose={() => setMention(null)}
+            sessions={mentionSessions}
+            currentSessionId={mentionCurrentSessionId}
+            workspaceRoot={mentionWorkspaceRoot}
+            workspaceFiles={mentionWorkspaceFiles}
+            workspaceDirs={mentionWorkspaceDirs}
+          />
+        ) : null}
+        <DeepAgentComposer options={composerOptions} className="relative z-40 w-full min-w-0 overflow-visible" />
+      </div>
     </div>
   );
 
