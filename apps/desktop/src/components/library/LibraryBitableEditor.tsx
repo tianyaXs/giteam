@@ -610,7 +610,7 @@ export function LibraryBitableEditor({
               if (e.key === "Escape") title.stopEdit();
             }}
             aria-label="表格大标题"
-            className="w-full rounded-md border border-[var(--nav-icon-active)] bg-transparent px-1 py-0.5 text-[18px] font-semibold leading-[1.4] tracking-tight outline-none"
+            className="w-full rounded-md border border-transparent bg-transparent px-1 py-0.5 text-[18px] font-semibold leading-[1.4] tracking-tight outline-none"
           />
         ) : (
           <button

@@ -45,19 +45,16 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const name = `Giteam ${tag}`;
-            const body = `## 本版重点（0.3.14）
+            const body = `## 本版重点（0.3.15）
 
-            - 输入框模型徽章显示供应商品牌图标，一眼识别当前使用的模型服务商
-            - 设置 → 模型：供应商列表与详情显示品牌 logo，自定义供应商自动使用 OpenAI 图标
-            - 设置 → 模型：自定义供应商支持右键删除，删除前二次确认
-            - 设置 → 模型：界面更清爽，移除冗余标记与批量按钮
-            - 多窗口更稳定：切换或替换窗口中的会话时始终停在最新消息，「拉到最新」按钮更可靠
+            - macOS 流畅度修复：记忆图谱拖动、缩放不再一顿一顿，切换桌面或从其他应用切回不再白屏
+            - 多维表格与表格：标题点击进入编辑时边框更干净，视觉更统一
 
             ## 说明
 
             - 打开 **设置 → 关于** 即可安装，或在下方下载对应平台安装包
             - Windows 建议安装 Git for Windows
-            - 详细说明见 \`docs/releases/desktop-v0.3.14.md\``;
+            - 详细说明见 \`docs/releases/desktop-v0.3.15.md\``;
 
             let release;
             try {

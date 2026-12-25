@@ -392,14 +392,15 @@ export function LibrarySheetEditor({
               if (e.key === "Escape") title.stopEdit();
             }}
             aria-label="表格大标题"
-            className="w-full rounded-md border border-[var(--nav-icon-active)] bg-transparent px-1 py-0.5 text-[18px] font-semibold outline-none"
+            className="w-full rounded-md border border-transparent bg-transparent px-1 py-0.5 text-[18px] font-semibold tracking-tight outline-none"
           />
         ) : (
           <button
             type="button"
             onClick={title.startEdit}
             title="点击修改标题"
-            className="block max-w-full truncate rounded px-1 text-left text-[18px] font-semibold tracking-tight hover:bg-[var(--nav-item-hover-bg)]"
+            // 幽灵边框占位：与编辑态 input 同几何（border+px+py），进编辑只有边框透明→可见，零位移。
+            className="block max-w-full truncate rounded-md border border-transparent px-1 py-0.5 text-left text-[18px] font-semibold tracking-tight hover:bg-[var(--nav-item-hover-bg)]"
           >
             {baseName}
           </button>

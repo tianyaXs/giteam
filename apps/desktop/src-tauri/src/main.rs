@@ -235,6 +235,25 @@ fn main() {
     // Updater 用 rename 安装；TMPDIR 与 .app 跨卷会触发 Cross-device link (os error 18)。
     align_temp_dir_with_app_volume();
 
+    // macOS App Nap 抑制(全生命周期):Tahoe 的窗口节能判定会把本 app 的 WKWebView
+    // DisplayLink 压到 ~10Hz(记忆图谱等 rAF 驱动渲染「一顿一顿」、切 Space 回来白屏,
+    // 同根症状)。实测同机 wry 最小栈恒定全速而本 app 前台 10Hz、声明 activity 后恢复
+    // 68-72Hz 且切 Space 回来不再粘滞。NSActivityUserInitiated(0x00FFFFFF | 1<<20)
+    // | NSActivityLatencyCritical(0xFF<<32);token 不释放,进程存活即有效。
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::class;
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        unsafe {
+            let pi: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+            let opts: u64 = (0x00FFFFFFu64 | (1u64 << 20)) | (0xFFu64 << 32);
+            let reason = objc2_foundation::ns_string!("render-smoothness");
+            let token: *mut AnyObject = msg_send![pi, beginActivityWithOptions: opts reason: reason];
+            std::mem::forget(token);
+        }
+    }
+
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .manage(commands::watch::GitWorktreeWatcherState::default())
